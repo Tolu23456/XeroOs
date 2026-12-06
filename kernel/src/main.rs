@@ -9,9 +9,13 @@ extern crate alloc;
 mod macros;
 
 mod arch;
+mod bench;
 mod console;
+mod cpu;
 mod memory;
+mod smp;
 mod sync;
+mod thread;
 mod time;
 
 use core::panic::PanicInfo;
@@ -24,7 +28,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     console::init();
 
     println!();
-    println!("xero: M2 -- interrupts");
+    println!("xero: M3 -- threads & SMP");
     println!("  multiboot magic : {magic:#010x}");
     println!("  multiboot info  : {mbi:#010x}");
     println!("  cpu mode        : x86_64 long mode");
@@ -35,13 +39,21 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
 
     memory::init(mbi);
 
+    // Interrupts stay disabled through scheduler and AP bring-up. The timer is
+    // armed before the AP starts but is not delivered until `time::start`.
     arch::x86_64::interrupts::init();
+    thread::init();
     time::init();
+    smp::init();
+    time::start();
 
-    println!("xero: alive");
-    println!();
+    thread::spawn("worker-a", bench::worker, 0);
+    thread::spawn("worker-b", bench::worker, 1);
+    thread::spawn("monitor", bench::monitor, 0);
 
-    arch::halt_loop()
+    // The boot context is finished; idle takes over and the timer rotates the
+    // workers. The monitor prints the final probes and `xero: alive`.
+    thread::start_cpu()
 }
 
 #[panic_handler]

@@ -86,10 +86,17 @@ extern "C" {
     static isr_table: [u64; 256];
 }
 
-/// Load the IDT and verify that a software breakpoint reaches the dispatcher.
+/// Load the IDT on this CPU and verify that a software breakpoint reaches the
+/// dispatcher. Called once on the boot CPU.
 pub fn init() {
+    load();
+    self_test();
+}
+
+/// Load the shared IDT on this CPU. The boot CPU must have run `init` first.
+pub fn load() {
     // SAFETY: the table is the generated stub table; the IDT and pointer are
-    // writable statics and we are single-threaded at boot.
+    // writable statics.
     unsafe {
         let table = &isr_table;
         let idt = core::ptr::addr_of_mut!(IDT);
@@ -106,8 +113,6 @@ pub fn init() {
             options(readonly, nostack, preserves_flags)
         );
     }
-
-    self_test();
 }
 
 fn self_test() {

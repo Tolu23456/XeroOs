@@ -173,6 +173,16 @@ pub fn free_frame(addr: usize) {
     ALLOCATOR.lock().free(addr);
 }
 
+/// Permanently reserve every frame touched by `[start, start + len)`.
+///
+/// Used for low-memory structures the firmware does not describe, such as the
+/// AP bring-up trampoline.
+pub fn reserve(start: usize, len: usize) {
+    let first = start / FRAME_SIZE;
+    let last = (start + len).div_ceil(FRAME_SIZE);
+    ALLOCATOR.lock().reserve_range(first, last);
+}
+
 pub struct Stats {
     pub total: usize,
     pub used: usize,

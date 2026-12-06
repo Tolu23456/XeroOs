@@ -28,7 +28,9 @@ make test    # boot headless, assert on serial output
 
 ## Current state
 
-**M2 — interrupts.** Multiboot v1 → long mode, identity-mapped paging, bitmap
-frame allocator, 1 MiB kernel heap, 256-entry IDT with generated stubs and
-exception diagnostics, local APIC, and a one-shot timer calibrated against the
-ACPI PM timer. Boot self-tests cover memory, `int3`, and timer delivery.
+**M3 — threads and SMP.** Multiboot v1 → long mode, identity-mapped paging,
+bitmap frame allocator, 1 MiB kernel heap, 256-entry IDT, local APIC, one-shot
+timer, preemptive kernel threads with per-CPU round-robin run queues, and a
+second CPU brought online through an INIT-SIPI trampoline. Boot self-tests cover
+memory, `int3`, timer delivery, preemption, SMP progress, and a context-switch
+benchmark.

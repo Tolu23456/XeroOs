@@ -97,7 +97,8 @@ publish.
    64-bit GDT, and jumps to the payload entry.
 3. `kernel/entry64.S` loads the flat data segments, switches to its own stack,
    clears `.bss`, enables SSE, and calls the Rust `kernel_main`.
-4. `kernel_main` brings up serial, then memory, the IDT, and the timer.
+4. `kernel_main` brings up serial, then memory, the IDT, the scheduler, the
+   timer, and the second CPU.
 5. Later: ACPI parsing, per-domain page tables, IPC, and the first user-space
    `init`.
 
@@ -135,12 +136,52 @@ The higher-half switch and per-domain page tables arrive with M4.
   PIC is masked. The timer is calibrated against the ACPI PM timer
   (3.579545 MHz, q35 port `0x608`) over a 10 ms window.
 - **Timer:** vector `0x40`, one-shot, divide by 1. Each expiry increments a
-  tick, sends EOI, and re-arms for 100 ms. This is the tickless skeleton: the
-  handler chooses the next deadline; a deadline queue replaces the fixed
-  interval when scheduling arrives.
+  global and per-CPU tick, sends EOI, re-arms for 10 ms, and asks the scheduler
+  for a new thread. This is the tickless skeleton: the handler chooses the next
+  deadline; a deadline queue replaces the fixed interval when sleeping arrives.
 
-Still to come: TSS/IST for double faults, XMM save/restore in the stubs, and
-FADT parsing to replace the hard-coded PM timer port.
+Still to come: TSS/IST for double faults, XMM save/restore in the stubs, FADT
+parsing to replace the hard-coded PM timer port, and a deadline queue.
+
+## Threads and SMP (M3)
+
+- **Threads:** a `Thread` owns a saved `Context` (callee-saved registers, stack
+  pointer, RFLAGS), an ID, a name, a state, and a 16 KiB heap-allocated kernel
+  stack. A new thread starts at an assembly trampoline that pops its entry
+  point, moves its argument from `r12` to `rdi`, enables interrupts, and calls
+  it. Returning from an entry terminates the thread.
+- **Scheduling:** each CPU has its own run queue and idle thread. The timer
+  handler calls `schedule`, which requeues the running thread, pops the next
+  ready one, and switches. A thread can also call `yield_now`. Threads are
+  pinned to the CPU that created them in M3.
+- **Preemption:** `schedule` runs inside the timer interrupt. The preempted
+  thread's entire interrupt frame stays on its kernel stack; switching back
+  resumes inside the handler and `iretq` returns to the interrupted code.
+- **Locks:** a spinlock disables local interrupts while held and restores the
+  saved RFLAGS on drop, so a timer tick cannot preempt a thread that owns a
+  kernel lock. Nested locks restore the state that was active when each lock
+  was taken.
+- **Per-CPU state:** one `PerCpu` per CPU in a fixed array; `IA32_GS_BASE`
+  points at the active entry, so `current()` is one `rdmsr`. Run queues, tick
+  counts, switch counts, and the current/idle thread pointers are per-CPU.
+- **Boot context:** the BSP's initial stack is registered as a real thread, so
+  the timer can preempt it before the scheduler starts. Once the boot thread
+  has spawned the workers, it abandons itself and enters the idle thread.
+- **AP bring-up:** the BSP copies a real-mode trampoline to physical `0x7000`,
+  patches in the kernel PML4, an AP stack, the Rust entry point, and the CPU
+  index, then sends INIT-SIPI-SIPI to the next local APIC. The AP walks
+  real → protected → long mode, installs its per-CPU state and the shared IDT,
+  starts its LAPIC timer, and runs its own scheduler. Its GDT keeps the same
+  selector layout as the IDT (`0x08` 64-bit code, `0x10` data, `0x18` 32-bit
+  bring-up code).
+- **Benchmarks:** three CPU-bound workers (two on the BSP, one on the AP) prove
+  preemption and SMP progress; two yielder threads measure a scheduler round
+  trip. On QEMU/KVM the round trip is a few hundred nanoseconds.
+
+The M3 limits are deliberate: threads are pinned, stacks are not reclaimed on
+exit, APIC IDs are assumed to be 0 and 1, there is no TLB shootdown, and the
+timer period is approximate. Load balancing, stack reclamation, MADT parsing,
+and a deadline queue come later.
 
 ## Isolation invariants (tested, not promised)
 
@@ -186,6 +227,9 @@ shutdown hook.
 | small open+read+close | 5–10 µs |
 
 Measured against Linux on the same VM from M3 onward. No benchmark, no claim.
+
+M3's yield benchmark measures roughly 0.2–0.6 µs per context switch on
+QEMU/KVM. That is a scheduler round trip, not a full user/kernel switch.
 
 ## Compatibility roadmap
 

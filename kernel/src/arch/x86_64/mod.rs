@@ -1,4 +1,5 @@
 pub mod apic;
+pub mod context;
 pub mod interrupts;
 pub mod port;
 
@@ -52,6 +53,32 @@ pub fn read_cr2() -> u64 {
         asm!("mov {}, cr2", out(reg) value, options(nomem, nostack, preserves_flags));
     }
     value
+}
+
+/// Read RFLAGS and disable maskable interrupts. The returned value can be
+/// handed to `restore_interrupts`.
+#[must_use]
+pub fn save_and_disable_interrupts() -> u64 {
+    let flags: u64;
+    // SAFETY: pushing and popping RFLAGS is balanced, and clearing IF at CPL0
+    // is always legal.
+    unsafe {
+        asm!("pushfq", "pop {}", "cli", out(reg) flags, options(nomem));
+    }
+    flags
+}
+
+/// Restore RFLAGS saved by `save_and_disable_interrupts`.
+///
+/// # Safety
+/// `flags` must come from a previous `save_and_disable_interrupts` on the same
+/// CPU and the caller must not be in a context where re-enabling interrupts is
+/// unsafe (for example, inside an interrupt gate before `iretq`).
+pub unsafe fn restore_interrupts(flags: u64) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        asm!("push {}", "popfq", in(reg) flags, options(nomem));
+    }
 }
 
 /// Enable maskable interrupts.

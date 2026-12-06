@@ -1,0 +1,84 @@
+//! Per-CPU state.
+//!
+//! Every CPU owns one `PerCpu` in a fixed array. The address of the active
+//! entry is kept in `IA32_GS_BASE`, so `current()` is one `rdmsr` and works from
+//! interrupt context without a lock. Fields that are written by another CPU
+//! (bring-up) are atomics; the run queue has its own spinlock.
+
+use alloc::collections::VecDeque;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+
+use crate::sync::SpinLock;
+use crate::thread::Thread;
+
+pub const MAX_CPUS: usize = 8;
+
+/// `IA32_GS_BASE`: base of the GS segment in kernel mode.
+const IA32_GS_BASE: u32 = 0xC000_0101;
+
+#[repr(C, align(64))]
+pub struct PerCpu {
+    pub id: AtomicU32,
+    pub apic_id: AtomicU32,
+    /// The thread currently executing on this CPU.
+    pub current: AtomicPtr<Thread>,
+    /// The fallback thread that halts when the run queue is empty.
+    pub idle: AtomicPtr<Thread>,
+    pub run_queue: SpinLock<VecDeque<usize>>,
+    pub ticks: AtomicU64,
+    pub switches: AtomicU64,
+    pub online: AtomicBool,
+}
+
+impl PerCpu {
+    const fn new() -> Self {
+        Self {
+            id: AtomicU32::new(0),
+            apic_id: AtomicU32::new(0),
+            current: AtomicPtr::new(core::ptr::null_mut()),
+            idle: AtomicPtr::new(core::ptr::null_mut()),
+            run_queue: SpinLock::new(VecDeque::new()),
+            ticks: AtomicU64::new(0),
+            switches: AtomicU64::new(0),
+            online: AtomicBool::new(false),
+        }
+    }
+}
+
+static CPUS: [PerCpu; MAX_CPUS] = [const { PerCpu::new() }; MAX_CPUS];
+
+/// Point this CPU's GS base at its `PerCpu` and record its identity.
+pub fn init(id: usize) -> &'static PerCpu {
+    assert!(id < MAX_CPUS, "cpu id {id} out of range");
+    let cpu = &CPUS[id];
+    cpu.id.store(id as u32, Ordering::Relaxed);
+    // SAFETY: the address is a live static and this runs on the CPU it names.
+    unsafe {
+        crate::arch::x86_64::wrmsr(IA32_GS_BASE, cpu as *const PerCpu as u64);
+    }
+    cpu
+}
+
+/// The `PerCpu` of the calling CPU.
+pub fn current() -> &'static PerCpu {
+    // SAFETY: every CPU installs a valid `PerCpu` pointer before using this.
+    let ptr = unsafe { crate::arch::x86_64::rdmsr(IA32_GS_BASE) } as *const PerCpu;
+    unsafe { &*ptr }
+}
+
+pub fn by_id(id: usize) -> &'static PerCpu {
+    &CPUS[id]
+}
+
+pub fn online_count() -> usize {
+    CPUS.iter()
+        .filter(|cpu| cpu.online.load(Ordering::Acquire))
+        .count()
+}
+
+/// Total context switches across all CPUs.
+pub fn total_switches() -> u64 {
+    CPUS.iter()
+        .map(|cpu| cpu.switches.load(Ordering::Relaxed))
+        .sum()
+}

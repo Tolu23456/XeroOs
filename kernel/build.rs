@@ -13,6 +13,14 @@ fn main() {
         "entry64.S",
     );
 
+    // AP bring-up trampoline (copied to low memory at runtime).
+    assemble(
+        &cc,
+        &manifest.join("ap_trampoline.S"),
+        &out.join("ap_trampoline.o"),
+        "ap_trampoline.S",
+    );
+
     // Generate one interrupt stub per vector. Vectors that push an error code
     // on the CPU's behalf must not push a dummy one.
     let isr_src = out.join("interrupts.S");
@@ -65,6 +73,7 @@ fn main() {
         manifest.join("kernel.ld").display()
     );
     println!("cargo:rerun-if-changed=entry64.S");
+    println!("cargo:rerun-if-changed=ap_trampoline.S");
     println!("cargo:rerun-if-changed=kernel.ld");
 }
 

@@ -7,11 +7,16 @@
 //! Because the kernel still runs on its identity map, every table frame is
 //! directly addressable at its physical address.
 //!
-//! M1 is single-threaded (only the boot CPU is running), so the walk helpers
-//! take no paging lock. SMP will add one alongside per-domain address spaces.
+//! M3 serialises page-table walks with a spinlock. The lock also disables
+//! interrupts, so a timer tick cannot preempt a thread in the middle of a walk.
+//! TLB shootdown for other CPUs is still a later concern: M3 only adds mappings
+//! before an AP starts using them.
+
+static PAGING: SpinLock<()> = SpinLock::new(());
 
 use crate::arch::x86_64::{invlpg, read_cr3, write_cr3};
 use crate::memory::frame;
+use crate::sync::SpinLock;
 
 pub const PRESENT: u64 = 1 << 0;
 pub const WRITABLE: u64 = 1 << 1;
@@ -110,12 +115,20 @@ unsafe fn split_huge(pd: *mut PageTable, index: usize) {
     }
 }
 
+/// Physical address of the kernel's PML4. The kernel is identity mapped, so
+/// this is also the virtual address of the table.
+pub fn pml4_phys() -> usize {
+    core::ptr::addr_of!(PML4) as usize
+}
+
 /// Map one 4 KiB page. `virt` and `phys` must be 4 KiB aligned.
 pub fn map_page(virt: usize, phys: usize, flags: u64) {
     assert_eq!(virt & 0xFFF, 0, "map_page: unaligned virtual address");
     assert_eq!(phys & 0xFFF, 0, "map_page: unaligned physical address");
 
-    // SAFETY: the kernel page tables are valid and we hold no aliasing lock.
+    let _guard = PAGING.lock();
+
+    // SAFETY: the kernel page tables are valid and the paging lock is held.
     unsafe {
         let root = pml4();
         let pdpt = next_table(root, (virt >> 39) & 0x1FF, true)
@@ -139,7 +152,9 @@ pub fn map_page(virt: usize, phys: usize, flags: u64) {
 pub fn unmap_page(virt: usize) -> Option<usize> {
     assert_eq!(virt & 0xFFF, 0, "unmap_page: unaligned virtual address");
 
-    // SAFETY: the kernel page tables are valid.
+    let _guard = PAGING.lock();
+
+    // SAFETY: the kernel page tables are valid and the paging lock is held.
     unsafe {
         let root = pml4();
         let pdpt = next_table(root, (virt >> 39) & 0x1FF, false)?;
@@ -165,7 +180,9 @@ pub fn unmap_page(virt: usize) -> Option<usize> {
 
 /// Translate a virtual address using the kernel page tables.
 pub fn translate(virt: usize) -> Option<usize> {
-    // SAFETY: the kernel page tables are valid.
+    let _guard = PAGING.lock();
+
+    // SAFETY: the kernel page tables are valid and the paging lock is held.
     unsafe {
         let root = pml4();
         let e4 = (*root).entries[(virt >> 39) & 0x1FF];

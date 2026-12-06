@@ -1,0 +1,129 @@
+//! M3 scheduler self-tests and benchmarks.
+//!
+//! Phase 1 runs three CPU-bound workers (two on the BSP, one on the AP) for
+//! 500 ms. None of them yields, so progress proves timer preemption and that
+//! both CPUs are scheduling independently.
+//!
+//! Phase 2 runs two yielder threads that bounce the CPU between each other.
+//! The last one to finish reports the cost of a scheduler round trip.
+
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use crate::arch::x86_64::apic;
+use crate::thread;
+use crate::time;
+
+pub const WORKERS: usize = 3;
+const BENCH_YIELDS: u64 = 50_000;
+
+pub static WORK: [AtomicU64; WORKERS] = [const { AtomicU64::new(0) }; WORKERS];
+
+static STOP: AtomicBool = AtomicBool::new(false);
+static BENCH_START: AtomicBool = AtomicBool::new(false);
+static BENCH_DONE: AtomicU64 = AtomicU64::new(0);
+static BENCH_START_PM: AtomicU32 = AtomicU32::new(0);
+
+/// CPU-bound worker. It never calls `yield_now`, so only preemption can rotate
+/// it with the other threads on its CPU.
+pub extern "C" fn worker(arg: usize) -> ! {
+    let slot = arg % WORKERS;
+    while !STOP.load(Ordering::Relaxed) {
+        WORK[slot].fetch_add(1, Ordering::Relaxed);
+    }
+    thread::exit()
+}
+
+/// Cooperative yielder used to measure a scheduler round trip.
+extern "C" fn yielder(_arg: usize) -> ! {
+    while !BENCH_START.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+
+    // The first yielder to start records the baseline.
+    let now = apic::pm_ticks();
+    let _ = BENCH_START_PM.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
+
+    for _ in 0..BENCH_YIELDS {
+        thread::yield_now();
+    }
+
+    let finished = BENCH_DONE.fetch_add(1, Ordering::AcqRel);
+    if finished == 1 {
+        // Last one out computes the result.
+        let start = BENCH_START_PM.load(Ordering::Acquire);
+        let elapsed = apic::pm_elapsed(start) as u64;
+        let elapsed_us = elapsed.saturating_mul(1_000_000) / apic::PM_FREQ;
+        let switches = BENCH_YIELDS * 2;
+        let ns = elapsed_us.saturating_mul(1000) / switches.max(1);
+        println!(
+            "    bench  : {} switches, {} us, {} ns/switch",
+            switches, elapsed_us, ns
+        );
+        println!("xero: alive");
+    }
+
+    thread::exit()
+}
+
+pub extern "C" fn monitor(_arg: usize) -> ! {
+    // Phase 1: sample preemption for 50 ticks (500 ms at the 10 ms tick).
+    let start_ticks = time::ticks();
+    let start_pm = apic::pm_ticks();
+    let pm_timeout = apic::PM_FREQ as u32 / 2;
+
+    while time::ticks().wrapping_sub(start_ticks) < 50 {
+        if apic::pm_elapsed(start_pm) > pm_timeout {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+
+    let elapsed_ticks = time::ticks().wrapping_sub(start_ticks);
+    let bsp_work = WORK[0].load(Ordering::Relaxed) + WORK[1].load(Ordering::Relaxed);
+    let ap_work = WORK[2].load(Ordering::Relaxed);
+    let switches = crate::cpu::total_switches();
+
+    println!(
+        "  scheduler       : {} ticks, {} switches",
+        elapsed_ticks, switches
+    );
+    println!(
+        "  work            : bsp {} (2 threads), ap {} (1 thread)",
+        bsp_work, ap_work
+    );
+    println!(
+        "  cpus            : 0/apic {}, 1/apic {}",
+        crate::cpu::by_id(0).apic_id.load(Ordering::Relaxed),
+        crate::cpu::by_id(1).apic_id.load(Ordering::Relaxed),
+    );
+
+    if crate::cpu::online_count() >= 2 {
+        println!("    smp    : ok ({} CPUs online)", crate::cpu::online_count());
+    } else {
+        println!("    smp    : FAIL");
+    }
+    if WORK[0].load(Ordering::Relaxed) > 0 && WORK[1].load(Ordering::Relaxed) > 0 {
+        println!("    threads: ok (both BSP workers ran)");
+    } else {
+        println!("    threads: FAIL");
+    }
+    if ap_work > 0 {
+        println!("    apwork : ok (AP worker ran)");
+    } else {
+        println!("    apwork : FAIL");
+    }
+    if switches > 0 {
+        println!("    preempt: ok ({} switches)", switches);
+    } else {
+        println!("    preempt: FAIL");
+    }
+
+    // Stop the CPU-bound workers and hand the BSP to the yielder pair.
+    STOP.store(true, Ordering::Release);
+    thread::spawn("yield-a", yielder, 0);
+    thread::spawn("yield-b", yielder, 0);
+    BENCH_START.store(true, Ordering::Release);
+
+    // The last yielder prints the benchmark and `xero: alive`.
+    thread::exit()
+}

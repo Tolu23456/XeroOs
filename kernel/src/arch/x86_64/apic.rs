@@ -21,6 +21,8 @@ const PAGE_CACHE_DISABLE: u64 = 1 << 4;
 const REG_ID: usize = 0x020;
 const REG_EOI: usize = 0x0B0;
 const REG_SVR: usize = 0x0F0;
+const REG_ICR_LOW: usize = 0x300;
+const REG_ICR_HIGH: usize = 0x310;
 const REG_LVT_TIMER: usize = 0x320;
 const REG_TIMER_INIT: usize = 0x380;
 const REG_TIMER_CURRENT: usize = 0x390;
@@ -34,7 +36,7 @@ pub(crate) const PM_FREQ: u64 = 3_579_545;
 const PM_TIMER_PORT: u16 = 0x608;
 
 /// Re-arm interval. A real scheduler will replace this with a deadline queue.
-pub const TICK_MS: u64 = 100;
+pub const TICK_MS: u64 = 10;
 
 static TICKS_PER_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -51,6 +53,42 @@ fn write(offset: usize, value: u32) {
 pub(crate) fn pm_ticks() -> u32 {
     // SAFETY: the ACPI PM timer is a read-only I/O port on q35.
     unsafe { inl(PM_TIMER_PORT) & 0x00FF_FFFF }
+}
+
+/// Ticks elapsed on the 24-bit ACPI PM timer since `start`, wrap-safe.
+pub(crate) fn pm_elapsed(start: u32) -> u32 {
+    pm_ticks().wrapping_sub(start) & 0x00FF_FFFF
+}
+
+/// This CPU's local APIC ID.
+pub fn id() -> u32 {
+    read(REG_ID) >> 24
+}
+
+/// Send an INIT IPI to `dest`.
+pub fn send_init(dest: u32) {
+    send_ipi(dest, 0x0000_4500);
+}
+
+/// Send a startup IPI that begins the target at `vector << 12`.
+pub fn send_sipi(dest: u32, vector: u8) {
+    send_ipi(dest, 0x0000_4600 | vector as u32);
+}
+
+fn send_ipi(dest: u32, low: u32) {
+    write(REG_ICR_HIGH, dest << 24);
+    write(REG_ICR_LOW, low);
+
+    // Wait for the delivery-status bit to clear. The APIC clears it when the
+    // IPI has been handed to the bus.
+    let mut spins = 0u32;
+    while read(REG_ICR_LOW) & (1 << 12) != 0 {
+        core::hint::spin_loop();
+        spins = spins.wrapping_add(1);
+        if spins == 1_000_000 {
+            break;
+        }
+    }
 }
 
 /// Enable the LAPIC, calibrate the timer, and start the first one-shot.
@@ -88,6 +126,23 @@ pub fn init() {
         TICKS_PER_MS.load(Ordering::Relaxed),
         TICK_MS,
     );
+}
+
+/// Bring up the local APIC on a non-boot CPU. The BSP has already mapped the
+/// APIC page and calibrated `TICKS_PER_MS`.
+pub fn init_ap() {
+    // SAFETY: MSR 0x1B is the APIC base MSR.
+    let base = unsafe { rdmsr(APIC_BASE_MSR) };
+    if base & APIC_ENABLE == 0 {
+        // SAFETY: setting the global APIC enable bit is architecturally defined.
+        unsafe { wrmsr(APIC_BASE_MSR, base | APIC_ENABLE) };
+    }
+
+    // The APIC page is already mapped by the BSP in the shared page tables.
+    write(REG_SVR, 0x100 | SPURIOUS_VECTOR);
+    write(REG_TIMER_DIVIDE, 0xB);
+    write(REG_LVT_TIMER, TIMER_VECTOR | (1 << 16)); // masked while arming
+    start_one_shot_ms(TICK_MS);
 }
 
 fn calibrate() {
