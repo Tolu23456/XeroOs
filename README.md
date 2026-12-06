@@ -28,7 +28,7 @@ make test    # boot headless, assert on serial output
 
 ## Current state
 
-**M1 — memory.** Multiboot v1 → 32-bit protected mode → long mode, identity map
-of the first 1 GiB, serial console, panic handler, bitmap frame allocator,
-4-level paging with huge-page splitting, a 1 MiB kernel heap, and boot
-self-tests for all three.
+**M2 — interrupts.** Multiboot v1 → long mode, identity-mapped paging, bitmap
+frame allocator, 1 MiB kernel heap, 256-entry IDT with generated stubs and
+exception diagnostics, local APIC, and a one-shot timer calibrated against the
+ACPI PM timer. Boot self-tests cover memory, `int3`, and timer delivery.

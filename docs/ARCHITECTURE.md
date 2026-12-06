@@ -97,9 +97,9 @@ publish.
    64-bit GDT, and jumps to the payload entry.
 3. `kernel/entry64.S` loads the flat data segments, switches to its own stack,
    clears `.bss`, enables SSE, and calls the Rust `kernel_main`.
-4. `kernel_main` brings up serial, then memory, interrupts, scheduling.
-5. Later: ACPI parsing, interrupts, per-domain page tables, IPC, and the first
-   user-space `init`.
+4. `kernel_main` brings up serial, then memory, the IDT, and the timer.
+5. Later: ACPI parsing, per-domain page tables, IPC, and the first user-space
+   `init`.
 
 ## Memory (M1)
 
@@ -120,6 +120,27 @@ publish.
   page; `Vec` push/read through the heap.
 
 The higher-half switch and per-domain page tables arrive with M4.
+
+## Interrupts and time (M2)
+
+- **IDT:** 256 entries, each pointing at a generated assembly stub. Vectors
+  that push a CPU error code (8, 10–14, 17, 21, 29, 30) leave it in place;
+  every other stub pushes a zero. A common stub saves the general-purpose
+  registers, aligns the stack for the SysV call, invokes `interrupt_dispatch`,
+  restores the registers, and executes `iretq`.
+- **Exceptions:** fatal exceptions print the vector, RIP, error code, and CR2
+  (page fault) over the panic serial path, then halt. `int3` is the boot
+  self-test: it must reach the dispatcher and return.
+- **LAPIC:** the APIC page is mapped uncached at `0x4000_0000`; the legacy 8259
+  PIC is masked. The timer is calibrated against the ACPI PM timer
+  (3.579545 MHz, q35 port `0x608`) over a 10 ms window.
+- **Timer:** vector `0x40`, one-shot, divide by 1. Each expiry increments a
+  tick, sends EOI, and re-arms for 100 ms. This is the tickless skeleton: the
+  handler chooses the next deadline; a deadline queue replaces the fixed
+  interval when scheduling arrives.
+
+Still to come: TSS/IST for double faults, XMM save/restore in the stubs, and
+FADT parsing to replace the hard-coded PM timer port.
 
 ## Isolation invariants (tested, not promised)
 

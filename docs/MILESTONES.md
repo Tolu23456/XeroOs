@@ -7,7 +7,7 @@ promise; it is an artifact.
 |---|-----------|-----------|
 | M0 | Boot to Rust | Long mode reached, serial prints, `make test` passes |
 | M1 | Memory | Frame allocator, paging API, kernel heap, boot self-tests pass |
-| M2 | Interrupts | IDT, APIC, one-shot timer, tickless skeleton |
+| M2 | Interrupts | IDT, exception dispatch, LAPIC, one-shot timer, self-tests pass |
 | M3 | Threads & SMP | Context switch, per-CPU run queues, second vCPU online, benchmarks |
 | M4 | Domains | Per-domain page tables, syscall entry, address-space switching |
 | M5 | Capabilities & IPC | Handle tables, rights, endpoints, fastpath send/receive |

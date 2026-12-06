@@ -38,3 +38,22 @@ pub unsafe fn inb(port: u16) -> u8 {
     }
     value
 }
+
+/// Read a 32-bit word from an I/O port.
+///
+/// # Safety
+/// The caller must own `port` and the read must be legal for the device.
+#[inline]
+pub unsafe fn inl(port: u16) -> u32 {
+    let value: u32;
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        asm!(
+            "in eax, dx",
+            out("eax") value,
+            in("dx") port,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    value
+}

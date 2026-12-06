@@ -12,6 +12,7 @@ mod arch;
 mod console;
 mod memory;
 mod sync;
+mod time;
 
 use core::panic::PanicInfo;
 
@@ -23,7 +24,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     console::init();
 
     println!();
-    println!("xero: M1 -- memory");
+    println!("xero: M2 -- interrupts");
     println!("  multiboot magic : {magic:#010x}");
     println!("  multiboot info  : {mbi:#010x}");
     println!("  cpu mode        : x86_64 long mode");
@@ -33,6 +34,9 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     }
 
     memory::init(mbi);
+
+    arch::x86_64::interrupts::init();
+    time::init();
 
     println!("xero: alive");
     println!();
@@ -44,6 +48,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
 fn panic(info: &PanicInfo) -> ! {
     // Panic may fire while the console lock is held, so use an unlocked path.
     console::force_print(format_args!("xero: PANIC: {info}\n"));
+    arch::x86_64::disable_interrupts();
     arch::halt_loop()
 }
 

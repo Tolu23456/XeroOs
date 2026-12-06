@@ -1,0 +1,128 @@
+//! Local APIC and its one-shot timer.
+//!
+//! The APIC page is mapped at `APIC_VIRT` (uncached) and the timer is
+//! calibrated against the ACPI PM timer. Each expiry re-arms one shot; the
+//! kernel decides the next deadline, which is the skeleton a real tickless
+//! scheduler will use.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::arch::x86_64::port::{inl, outb};
+use crate::arch::x86_64::{rdmsr, wrmsr};
+use crate::memory::{map_page, WRITABLE};
+
+const APIC_BASE_MSR: u32 = 0x1B;
+const APIC_ENABLE: u64 = 1 << 11;
+
+/// The APIC page is above the identity map, so it gets a dedicated mapping.
+const APIC_VIRT: usize = 0x4000_0000;
+const PAGE_CACHE_DISABLE: u64 = 1 << 4;
+
+const REG_ID: usize = 0x020;
+const REG_EOI: usize = 0x0B0;
+const REG_SVR: usize = 0x0F0;
+const REG_LVT_TIMER: usize = 0x320;
+const REG_TIMER_INIT: usize = 0x380;
+const REG_TIMER_CURRENT: usize = 0x390;
+const REG_TIMER_DIVIDE: usize = 0x3E0;
+
+const TIMER_VECTOR: u32 = 0x40;
+const SPURIOUS_VECTOR: u32 = 0xFF;
+
+/// ACPI PM timer: 3.579545 MHz, 24-bit, at the q35 PM base + 8.
+pub(crate) const PM_FREQ: u64 = 3_579_545;
+const PM_TIMER_PORT: u16 = 0x608;
+
+/// Re-arm interval. A real scheduler will replace this with a deadline queue.
+pub const TICK_MS: u64 = 100;
+
+static TICKS_PER_MS: AtomicU64 = AtomicU64::new(0);
+
+fn read(offset: usize) -> u32 {
+    // SAFETY: `offset` is a valid APIC register and the page is mapped.
+    unsafe { core::ptr::read_volatile((APIC_VIRT + offset) as *const u32) }
+}
+
+fn write(offset: usize, value: u32) {
+    // SAFETY: `offset` is a valid APIC register and the page is mapped.
+    unsafe { core::ptr::write_volatile((APIC_VIRT + offset) as *mut u32, value) }
+}
+
+pub(crate) fn pm_ticks() -> u32 {
+    // SAFETY: the ACPI PM timer is a read-only I/O port on q35.
+    unsafe { inl(PM_TIMER_PORT) & 0x00FF_FFFF }
+}
+
+/// Enable the LAPIC, calibrate the timer, and start the first one-shot.
+pub fn init() {
+    // Mask the legacy 8259 PIC: this kernel uses the LAPIC timer.
+    // SAFETY: the PIC I/O ports are fixed and no other driver owns them.
+    unsafe {
+        outb(0x21, 0xFF);
+        outb(0xA1, 0xFF);
+    }
+
+    // SAFETY: MSR 0x1B is the APIC base MSR.
+    let base = unsafe { rdmsr(APIC_BASE_MSR) };
+    let phys = (base & 0x0000_000F_FFFF_F000) as usize;
+    if base & APIC_ENABLE == 0 {
+        // SAFETY: setting the global APIC enable bit is architecturally defined.
+        unsafe { wrmsr(APIC_BASE_MSR, base | APIC_ENABLE) };
+    }
+
+    map_page(APIC_VIRT, phys, WRITABLE | PAGE_CACHE_DISABLE);
+
+    // Enable the LAPIC and give it a spurious vector.
+    write(REG_SVR, 0x100 | SPURIOUS_VECTOR);
+
+    // Divide by 1 and keep the timer masked while calibrating.
+    write(REG_TIMER_DIVIDE, 0xB);
+    write(REG_LVT_TIMER, TIMER_VECTOR | (1 << 16));
+
+    calibrate();
+    start_one_shot_ms(TICK_MS);
+
+    println!("  lapic id        : {}", read(REG_ID) >> 24);
+    println!(
+        "  timer           : {} ticks/ms, one-shot {} ms",
+        TICKS_PER_MS.load(Ordering::Relaxed),
+        TICK_MS,
+    );
+}
+
+fn calibrate() {
+    write(REG_TIMER_INIT, u32::MAX);
+    let start_pm = pm_ticks();
+    let start_lapic = read(REG_TIMER_CURRENT);
+    let target = (PM_FREQ / 100) as u32; // 10 ms of PM time
+
+    let mut spins = 0u64;
+    while pm_ticks().wrapping_sub(start_pm) < target {
+        core::hint::spin_loop();
+        spins += 1;
+        if spins > 1_000_000 {
+            // PM timer is unavailable; assume a nominal 100 MHz LAPIC timer.
+            TICKS_PER_MS.store(100_000, Ordering::Relaxed);
+            return;
+        }
+    }
+
+    let end_lapic = read(REG_TIMER_CURRENT);
+    let elapsed = start_lapic.wrapping_sub(end_lapic) as u64;
+    TICKS_PER_MS.store((elapsed / 10).max(1), Ordering::Relaxed);
+}
+
+/// Program the next one-shot expiry.
+pub fn start_one_shot_ms(ms: u64) {
+    let ticks = TICKS_PER_MS
+        .load(Ordering::Relaxed)
+        .saturating_mul(ms)
+        .min(u32::MAX as u64) as u32;
+    write(REG_TIMER_INIT, ticks);
+    write(REG_LVT_TIMER, TIMER_VECTOR); // one-shot, unmasked
+}
+
+/// Acknowledge the in-service interrupt.
+pub fn eoi() {
+    write(REG_EOI, 0);
+}
