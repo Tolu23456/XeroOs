@@ -34,6 +34,11 @@ pub extern "C" fn worker(arg: usize) -> ! {
     thread::exit()
 }
 
+/// Exits immediately, so the monitor can watch the reaper reclaim it.
+extern "C" fn ephemeral(_arg: usize) -> ! {
+    thread::exit()
+}
+
 /// Cooperative yielder used to measure a scheduler round trip.
 extern "C" fn yielder(_arg: usize) -> ! {
     while !BENCH_START.load(Ordering::Acquire) {
@@ -86,6 +91,14 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         core::hint::spin_loop();
     }
 
+    // The ring-3 fault thread should have run and been killed by now.
+    let fault_start = time::ticks();
+    while crate::arch::x86_64::interrupts::user_faults() == 0
+        && time::ticks().wrapping_sub(fault_start) < 50
+    {
+        core::hint::spin_loop();
+    }
+
     let elapsed_ticks = time::ticks().wrapping_sub(start_ticks);
     let bsp_work = WORK[0].load(Ordering::Relaxed) + WORK[1].load(Ordering::Relaxed);
     let ap_work = WORK[2].load(Ordering::Relaxed);
@@ -124,6 +137,31 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         println!("    preempt: ok ({} switches)", switches);
     } else {
         println!("    preempt: FAIL");
+    }
+    if crate::arch::x86_64::interrupts::user_faults() > 0 {
+        println!("    userfault: ok (thread killed)");
+    } else {
+        println!("    userfault: FAIL");
+    }
+
+    // Spawn a batch of threads that exit at once, then wait for the reaper to
+    // bring the live count back down.
+    let before = thread::live_count();
+    for _ in 0..4 {
+        thread::spawn("ephemeral", ephemeral, 0);
+    }
+    let reap_start = time::ticks();
+    while thread::live_count() > before && time::ticks().wrapping_sub(reap_start) < 50 {
+        core::hint::spin_loop();
+    }
+    if thread::live_count() <= before {
+        println!(
+            "    reap   : ok ({} -> {} live)",
+            before + 4,
+            thread::live_count()
+        );
+    } else {
+        println!("    reap   : FAIL ({} live)", thread::live_count());
     }
 
     // Stop the CPU-bound workers and hand the BSP to the yielder pair.

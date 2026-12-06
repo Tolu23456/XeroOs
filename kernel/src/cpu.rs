@@ -30,6 +30,10 @@ pub struct PerCpu {
     pub current: AtomicPtr<Thread>,
     /// The fallback thread that halts when the run queue is empty.
     pub idle: AtomicPtr<Thread>,
+    /// A dead thread whose stack and record can be freed once another thread
+    /// runs on this CPU. Set by `thread_exit`/`start_cpu`, drained by the
+    /// scheduler. Threads are pinned, so the reaper runs on the same CPU.
+    pub reap: AtomicPtr<Thread>,
     pub run_queue: SpinLock<VecDeque<usize>>,
     pub ticks: AtomicU64,
     pub switches: AtomicU64,
@@ -44,6 +48,7 @@ impl PerCpu {
             apic_id: AtomicU32::new(0),
             current: AtomicPtr::new(core::ptr::null_mut()),
             idle: AtomicPtr::new(core::ptr::null_mut()),
+            reap: AtomicPtr::new(core::ptr::null_mut()),
             run_queue: SpinLock::new(VecDeque::new()),
             ticks: AtomicU64::new(0),
             switches: AtomicU64::new(0),

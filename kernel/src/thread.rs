@@ -5,11 +5,12 @@
 //! also give up the CPU with `yield_now`. Threads are pinned to the CPU that
 //! created them in M3; load balancing comes later.
 //!
-//! Stacks come from the kernel heap for now. That is enough for the handful of
-//! threads M3 creates and keeps the allocator work out of the scheduler. A
-//! dedicated stack arena replaces it when thread destruction arrives.
+//! Stacks come from the kernel heap. When a thread exits, its record is parked
+//! on the per-CPU `reap` slot; the next thread to run on that CPU frees the
+//! stack and the record. Freeing from the exiting thread itself would release
+//! the stack it is still standing on, so the handoff is deliberate.
 
-use alloc::alloc::{alloc, Layout};
+use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
@@ -51,6 +52,14 @@ unsafe impl Sync for Thread {}
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Threads whose record is still allocated. Drops when a dead thread is reaped.
+static LIVE: AtomicU64 = AtomicU64::new(0);
+
+/// Number of threads whose record is still allocated.
+pub fn live_count() -> u64 {
+    LIVE.load(Ordering::Relaxed)
+}
+
 fn create(cpu_id: usize, name: &'static str, entry: extern "C" fn(usize) -> !, arg: usize) -> *mut Thread {
     let layout = Layout::from_size_align(STACK_SIZE, 16).expect("invalid stack layout");
     // SAFETY: the layout has a non-zero size.
@@ -71,7 +80,61 @@ fn create(cpu_id: usize, name: &'static str, entry: extern "C" fn(usize) -> !, a
         switches: AtomicU64::new(0),
     });
 
+    LIVE.fetch_add(1, Ordering::Relaxed);
     Box::into_raw(thread)
+}
+
+/// Free a dead thread's stack and record.
+///
+/// # Safety
+/// The thread must be dead and no CPU may still be executing on its stack.
+unsafe fn reap(thread: *mut Thread) {
+    if thread.is_null() {
+        return;
+    }
+    // SAFETY: the caller guarantees the thread is dead and unreferenced.
+    unsafe {
+        let thread = Box::from_raw(thread);
+        if let Some(layout) = thread.stack_layout {
+            dealloc(thread.stack as *mut u8, layout);
+        }
+        // `thread` drops here, releasing the record.
+    }
+    LIVE.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Free the previous thread this CPU switched away from, if it died.
+///
+/// Called by the scheduler with interrupts disabled. The pending thread is
+/// never the current one: `thread_exit` parks itself and then switches away, so
+/// by the time another thread drains the slot it is running on a different
+/// stack.
+fn reap_pending() {
+    let cpu = cpu::current();
+    let current = cpu.current.load(Ordering::Relaxed);
+    let pending = cpu.reap.load(Ordering::Relaxed);
+    if pending.is_null() || pending == current {
+        return;
+    }
+    if cpu
+        .reap
+        .compare_exchange(pending, core::ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        // SAFETY: `pending` is dead and this CPU is not running on it.
+        unsafe { reap(pending) };
+    }
+}
+
+/// Deterministic check of the free path, run once before the scheduler starts.
+pub fn self_test() {
+    let before = live_count();
+    let thread = create(0, "reap-test", idle_entry, 0);
+    assert_eq!(live_count(), before + 1, "teardown: create did not count");
+    // SAFETY: the thread was never scheduled, so nothing runs on its stack.
+    unsafe { reap(thread) };
+    assert_eq!(live_count(), before, "teardown: reap did not count");
+    println!("    teardown: ok");
 }
 
 /// Create the boot thread and this CPU's idle thread. Interrupts must still be
@@ -92,6 +155,7 @@ pub fn init() {
         cpu: AtomicU32::new(0),
         switches: AtomicU64::new(0),
     });
+    LIVE.fetch_add(1, Ordering::Relaxed);
     cpu.current.store(Box::into_raw(boot), Ordering::Relaxed);
 
     let idle = create(0, "idle", idle_entry, 0);
@@ -148,6 +212,7 @@ pub fn schedule() {
     crate::arch::x86_64::disable_interrupts();
 
     let cpu = cpu::current();
+    reap_pending();
     let prev = cpu.current.load(Ordering::Relaxed);
     if prev.is_null() {
         return;
@@ -194,6 +259,10 @@ pub fn schedule() {
             core::ptr::addr_of!((*next).context),
         );
     }
+
+    // We are running again, on this thread's own stack. If the thread that
+    // switched to us had died, its stack is now free.
+    reap_pending();
 }
 
 /// Abandon the boot context and enter this CPU's idle thread. Never returns.
@@ -201,10 +270,12 @@ pub fn start_cpu() -> ! {
     crate::arch::x86_64::disable_interrupts();
 
     let cpu = cpu::current();
+    reap_pending();
     let prev = cpu.current.load(Ordering::Relaxed);
     if !prev.is_null() {
         // SAFETY: the boot context is live but about to be abandoned.
         unsafe { (*prev).state.store(State::Dead as u8, Ordering::Relaxed) };
+        cpu.reap.store(prev, Ordering::Release);
     }
 
     let idle = cpu.idle.load(Ordering::Relaxed);
@@ -238,10 +309,13 @@ pub extern "C" fn thread_exit() -> ! {
     crate::arch::x86_64::disable_interrupts();
 
     let cpu = cpu::current();
+    reap_pending();
     let prev = cpu.current.load(Ordering::Relaxed);
     if !prev.is_null() {
         // SAFETY: the current thread is live.
         unsafe { (*prev).state.store(State::Dead as u8, Ordering::Relaxed) };
+        // Park it; the next thread to run here frees the stack and record.
+        cpu.reap.store(prev, Ordering::Release);
     }
 
     schedule();

@@ -7,7 +7,7 @@
 //! `interrupt_dispatch` with a pointer to the saved frame.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The register state saved by `isr_common`, in increasing stack address.
 #[repr(C)]
@@ -81,6 +81,12 @@ struct IdtPointer {
 static mut IDT: [IdtEntry; 256] = [IdtEntry::zeroed(); 256];
 static mut IDT_POINTER: IdtPointer = IdtPointer { limit: 0, base: 0 };
 static BREAKPOINT_HIT: AtomicBool = AtomicBool::new(false);
+static USER_FAULTS: AtomicU64 = AtomicU64::new(0);
+
+/// Faults taken from ring 3 and resolved by killing the faulting thread.
+pub fn user_faults() -> u64 {
+    USER_FAULTS.load(Ordering::Relaxed)
+}
 
 extern "C" {
     static isr_table: [u64; 256];
@@ -169,6 +175,18 @@ fn fatal_exception(frame: &InterruptFrame, vector: u64) -> ! {
         14 => "page fault",
         _ => "exception",
     };
+
+    // A fault from ring 3 kills only the offending thread. The rest of the
+    // system keeps running; the scheduler reaps the dead thread's stack.
+    if frame.cs & 3 == 3 {
+        USER_FAULTS.fetch_add(1, Ordering::Relaxed);
+        let cr2 = crate::arch::x86_64::read_cr2();
+        crate::console::force_print(format_args!(
+            "xero: user fault: {name} (vector {vector}) at rip={:#x} cr2={:#x}, killing thread\n",
+            frame.rip, cr2,
+        ));
+        crate::thread::exit();
+    }
 
     if vector == 14 {
         crate::console::force_print(format_args!(

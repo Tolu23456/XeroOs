@@ -61,6 +61,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     arch::x86_64::interrupts::init();
     sys::self_test();
     thread::init();
+    thread::self_test();
     time::init();
     smp::init();
     // The AP trampoline is finished; from here the kernel reaches physical
@@ -72,6 +73,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     thread::spawn("worker-b", bench::worker, 1);
     thread::spawn("monitor", bench::monitor, 0);
     thread::spawn("ring3", sys::ring3_test, 0);
+    thread::spawn("ring3-fault", sys::ring3_fault, 0);
 
     // The boot context is finished; idle takes over and the timer rotates the
     // workers. The monitor prints the final probes and `xero: alive`.

@@ -160,6 +160,39 @@ pub extern "C" fn ring3_test(_arg: usize) -> ! {
     }
 }
 
+/// Enter ring 3 at an unmapped address. The first instruction fetch faults, and
+/// the fault handler must kill this thread without disturbing the rest of the
+/// system. No user frames are allocated, so nothing leaks.
+pub extern "C" fn ring3_fault(_arg: usize) -> ! {
+    const UNMAPPED: usize = 0x50_0000;
+
+    let cpu = crate::cpu::current().id.load(Ordering::Relaxed) as usize;
+    let top = kstack_top();
+    crate::arch::x86_64::gdt::set_rsp0(cpu, top as u64);
+
+    let frame = (top - 64) as *mut u64;
+    // SAFETY: the dedicated stack is writable and large enough for the frame.
+    unsafe {
+        frame.add(0).write(UNMAPPED as u64);
+        frame.add(1).write(0x23); // user code selector
+        frame.add(2).write(0x202); // IF=1
+        frame.add(3).write(UNMAPPED as u64); // user RSP, also unmapped
+        frame.add(4).write(0x1B); // user data selector
+    }
+
+    crate::arch::x86_64::disable_interrupts();
+    // SAFETY: the frame is built and this never returns to the kernel thread.
+    unsafe {
+        asm!(
+            "swapgs",
+            "mov rsp, {frame}",
+            "iretq",
+            frame = in(reg) frame,
+            options(noreturn)
+        );
+    }
+}
+
 #[no_mangle]
 extern "C" fn ring3_done() -> ! {
     // SAFETY: the user pages are no longer executing.

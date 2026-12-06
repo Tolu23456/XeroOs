@@ -192,6 +192,15 @@ hard-coded PM timer port, and a deadline queue.
   ring-0 return on the dedicated kernel stack, and the thread frees the user
   frames and exits. This exercises the TSS stack switch, `swapgs`, the DPL3
   gate, and the user page-table bits end to end.
+- **Faults kill the thread, not the kernel:** an exception whose saved CS says
+  ring 3 increments a user-fault counter and calls `thread::exit` instead of
+  halting. The rest of the system keeps running and the scheduler reaps the
+  dead thread. Kernel-mode faults still halt. A second smoke test enters ring 3
+  at an unmapped address and proves the kill path; the monitor waits for the
+  counter and reports `userfault: ok`.
+- **Reaper test:** the monitor spawns four threads that exit immediately and
+  waits for the live-thread count to fall back, so the teardown path is
+  exercised at runtime rather than only in the deterministic free-path check.
 
 ## Threads and SMP (M3)
 
@@ -216,6 +225,12 @@ hard-coded PM timer port, and a deadline queue.
   points at the active entry and a self-pointer at offset 0 makes `current()`
   a single `gs:[0]` load instead of an `rdmsr`. Run queues, tick counts, switch
   counts, and the current/idle thread pointers are per-CPU.
+- **Teardown:** a thread that exits marks itself dead and parks its record on
+  the per-CPU `reap` slot, then switches away. The next thread to run on that
+  CPU frees the dead thread's heap stack and record, so a thread never frees
+  the stack it is standing on. Threads are pinned, so the reaper runs on the
+  same CPU that ran the dead thread. The boot context is parked the same way
+  when `start_cpu` hands the BSP to idle.
 - **Boot context:** the BSP's initial stack is registered as a real thread, so
   the timer can preempt it before the scheduler starts. Once the boot thread
   has spawned the workers, it abandons itself and enters the idle thread.
@@ -235,11 +250,10 @@ hard-coded PM timer port, and a deadline queue.
   trip, reported in both nanoseconds and TSC cycles. On QEMU/KVM the round trip
   is roughly 150–220 ns after the hot-path pass (down from 250–450 ns).
 
-The M3 limits are deliberate: threads are pinned, stacks are not reclaimed on
-exit, APIC IDs are assumed to be 0 and 1, the TLB shootdown is one global
-broadcast with no address range, and the timer period is approximate. Load
-balancing, stack reclamation, MADT parsing, ranged shootdowns, and a deadline
-queue come later.
+The M3 limits are deliberate: threads are pinned, APIC IDs are assumed to be 0
+and 1, the TLB shootdown is one global broadcast with no address range, and the
+timer period is approximate. Load balancing, MADT parsing, ranged shootdowns,
+and a deadline queue come later.
 
 ## Isolation invariants (tested, not promised)
 
