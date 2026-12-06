@@ -1,0 +1,191 @@
+//! Endpoints: the first inter-domain communication primitive.
+//!
+//! An endpoint is a bounded message queue with two wait lists. `send` hands the
+//! message straight to a blocked receiver when there is one (the fast path),
+//! otherwise it appends to the queue, and blocks the sender only when the queue
+//! is full. `recv` takes from the queue, waking a blocked sender, and blocks the
+//! receiver when the queue is empty.
+//!
+//! All endpoint state is under one lock. The wait lists hold raw thread
+//! pointers, but a thread only appears there while it is blocked inside a
+//! syscall that still owns an `Arc` to the endpoint, so the pointer cannot
+//! outlive the wait entry.
+
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::sync::SpinLock;
+use crate::thread::{self, Thread};
+
+/// Words in one message. The first word is conventionally a tag.
+pub const MESSAGE_WORDS: usize = 4;
+pub type Message = [u64; MESSAGE_WORDS];
+
+/// Default queue depth. A full queue blocks the sender rather than dropping
+/// messages, so this bounds memory, not correctness.
+pub const DEFAULT_CAPACITY: usize = 8;
+
+struct State {
+    queue: VecDeque<Message>,
+    receivers: VecDeque<*mut Thread>,
+    senders: VecDeque<*mut Thread>,
+}
+
+// SAFETY: every pointer in `State` is only dereferenced by the holder of the
+// endpoint lock, and a thread stays alive while it is parked in a wait list.
+unsafe impl Send for State {}
+
+pub struct Endpoint {
+    state: SpinLock<State>,
+    capacity: usize,
+}
+
+impl Endpoint {
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "endpoint: zero capacity");
+        Self {
+            state: SpinLock::new(State {
+                queue: VecDeque::new(),
+                receivers: VecDeque::new(),
+                senders: VecDeque::new(),
+            }),
+            capacity,
+        }
+    }
+
+    /// Number of messages waiting in the queue.
+    pub fn queued(&self) -> usize {
+        self.state.lock().queue.len()
+    }
+}
+
+/// Send one message. Blocks while the queue is full and no receiver is ready.
+pub fn send(endpoint: &Endpoint, message: Message) {
+    loop {
+        let mut state = endpoint.state.lock();
+
+        // Fast path: hand the message directly to a blocked receiver.
+        if let Some(receiver) = state.receivers.pop_front() {
+            // SAFETY: the receiver is a live, blocked thread; `deliver` wakes it.
+            unsafe { thread::deliver(receiver, message) };
+            return;
+        }
+
+        if state.queue.len() < endpoint.capacity {
+            state.queue.push_back(message);
+            return;
+        }
+
+        let current = thread::current();
+        // SAFETY: `current` is the calling thread, which is running right now.
+        unsafe { thread::block(current) };
+        state.senders.push_back(current);
+        drop(state);
+        SEND_BLOCKS.fetch_add(1, Ordering::Relaxed);
+        thread::schedule();
+    }
+}
+
+/// Receive one message. Blocks while the queue is empty.
+pub fn recv(endpoint: &Endpoint) -> Message {
+    loop {
+        // A sender may have handed the message to us directly.
+        if let Some(message) = thread::take_ipc() {
+            return message;
+        }
+
+        let mut state = endpoint.state.lock();
+        if let Some(message) = state.queue.pop_front() {
+            if let Some(sender) = state.senders.pop_front() {
+                // SAFETY: the sender is a live, blocked thread.
+                unsafe { thread::wake(sender) };
+            }
+            return message;
+        }
+
+        let current = thread::current();
+        // SAFETY: `current` is the calling thread, which is running right now.
+        unsafe { thread::block(current) };
+        state.receivers.push_back(current);
+        drop(state);
+        thread::schedule();
+    }
+}
+
+/// Report whether the queue is full, for tests.
+pub fn is_full(endpoint: &Endpoint) -> bool {
+    let state = endpoint.state.lock();
+    state.queue.len() >= endpoint.capacity
+}
+
+static TEST_ENDPOINT: SpinLock<Option<Arc<Endpoint>>> = SpinLock::new(None);
+static SEND_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static RECEIVED: AtomicU64 = AtomicU64::new(0);
+static BLOCKING_DONE: AtomicBool = AtomicBool::new(false);
+
+/// How many senders have blocked because an endpoint queue was full.
+pub fn send_blocks() -> u64 {
+    SEND_BLOCKS.load(Ordering::Relaxed)
+}
+
+/// Whether the blocking send/receive test has completed.
+pub fn blocking_done() -> bool {
+    BLOCKING_DONE.load(Ordering::Acquire)
+}
+
+/// Spawn a sender and a receiver that force the full-queue path.
+///
+/// The queue holds one message. The sender sends two, so its second send must
+/// block until the receiver drains the first. The receiver waits until the
+/// sender has blocked (or sent the first message), so the order in which the
+/// two threads are scheduled does not matter.
+pub fn spawn_blocking_test() {
+    *TEST_ENDPOINT.lock() = Some(Arc::new(Endpoint::new(1)));
+    crate::thread::spawn("ipc-block", blocker_entry, 0);
+    crate::thread::spawn("ipc-drain", drainer_entry, 0);
+}
+
+fn test_endpoint() -> Arc<Endpoint> {
+    TEST_ENDPOINT
+        .lock()
+        .as_ref()
+        .expect("ipc: blocking test endpoint missing")
+        .clone()
+}
+
+extern "C" fn blocker_entry(_arg: usize) -> ! {
+    let endpoint = test_endpoint();
+    send(&endpoint, [1, 0, 0, 0]);
+    send(&endpoint, [2, 0, 0, 0]);
+    thread::exit()
+}
+
+extern "C" fn drainer_entry(_arg: usize) -> ! {
+    let endpoint = test_endpoint();
+    while SEND_BLOCKS.load(Ordering::Relaxed) == 0 && RECEIVED.load(Ordering::Relaxed) == 0 {
+        thread::yield_now();
+    }
+    let first = recv(&endpoint);
+    let second = recv(&endpoint);
+    assert_eq!(first[0], 1, "ipc: first blocking message");
+    assert_eq!(second[0], 2, "ipc: second blocking message");
+    RECEIVED.store(2, Ordering::Release);
+    BLOCKING_DONE.store(true, Ordering::Release);
+    thread::exit()
+}
+
+/// Deterministic check of queue accounting, without blocking.
+pub fn self_test() {
+    let endpoint = Endpoint::new(2);
+    assert_eq!(endpoint.queued(), 0, "ipc: fresh queue");
+    assert!(!is_full(&endpoint), "ipc: fresh queue reported full");
+    send(&endpoint, [1, 2, 3, 4]);
+    send(&endpoint, [5, 6, 7, 8]);
+    assert_eq!(endpoint.queued(), 2, "ipc: queue depth");
+    assert!(is_full(&endpoint), "ipc: full queue not reported");
+    assert_eq!(recv(&endpoint), [1, 2, 3, 4], "ipc: first message");
+    assert_eq!(recv(&endpoint), [5, 6, 7, 8], "ipc: second message");
+    assert_eq!(endpoint.queued(), 0, "ipc: drained queue");
+    println!("    ipc    : ok (queue)");
+}

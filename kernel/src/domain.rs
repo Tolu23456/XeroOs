@@ -19,6 +19,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use crate::cap::{Cap, Rights, EACCES, EBADF};
 use crate::memory::{
     alloc_frame, copy_entry, create_root, free_frame, map_kernel_trampoline, map_page_in,
     pml4_phys, translate_in, unmap_page_in, USER, WRITABLE,
@@ -36,6 +37,9 @@ pub struct Region {
     /// Virtual base when the run is mapped into this domain.
     pub virt: Option<usize>,
 }
+
+/// Size of a domain's capability table.
+pub const MAX_HANDLES: usize = 64;
 
 /// A resource-accounting domain.
 ///
@@ -56,6 +60,8 @@ pub struct Domain {
     root: AtomicUsize,
     /// KPTI root used in ring 3: user mappings plus the kernel trampoline.
     user_root: AtomicUsize,
+    /// Capability handles. Index 0 in the table is handle 1; zero is invalid.
+    handles: SpinLock<Vec<Option<Cap>>>,
     focus_seq: AtomicU64,
     reclaimed: AtomicUsize,
     kernel: bool,
@@ -78,6 +84,7 @@ impl Domain {
             tables: SpinLock::new(Vec::new()),
             root: AtomicUsize::new(0),
             user_root: AtomicUsize::new(0),
+            handles: SpinLock::new((0..MAX_HANDLES).map(|_| None).collect()),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
             kernel: false,
@@ -97,6 +104,7 @@ impl Domain {
             tables: SpinLock::new(Vec::new()),
             root: AtomicUsize::new(pml4_phys()),
             user_root: AtomicUsize::new(pml4_phys()),
+            handles: SpinLock::new((0..MAX_HANDLES).map(|_| None).collect()),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
             kernel: true,
@@ -126,6 +134,51 @@ impl Domain {
     /// KPTI PML4 physical address (user + trampoline), used in ring 3.
     pub fn user_root(&self) -> usize {
         self.user_root.load(Ordering::Acquire)
+    }
+
+    /// Put `object` in the first free handle slot with `rights`.
+    ///
+    /// Returns the 1-based handle, or `None` when the table is full.
+    pub fn install_cap(&self, object: Arc<crate::cap::Object>, rights: Rights) -> Option<u64> {
+        let mut table = self.handles.lock();
+        for (index, slot) in table.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(Cap::new(object, rights));
+                return Some(index as u64 + 1);
+            }
+        }
+        None
+    }
+
+    /// Look up a handle and require `required` rights.
+    pub fn cap(&self, handle: u64, required: Rights) -> Result<Cap, u64> {
+        if handle == 0 {
+            return Err(EBADF);
+        }
+        let table = self.handles.lock();
+        let cap = table
+            .get((handle - 1) as usize)
+            .and_then(Option::as_ref)
+            .ok_or(EBADF)?;
+        if !cap.allows(required) {
+            return Err(EACCES);
+        }
+        Ok(cap.clone())
+    }
+
+    /// Drop a handle. Returns whether it named a live capability.
+    pub fn close_cap(&self, handle: u64) -> bool {
+        if handle == 0 {
+            return false;
+        }
+        let mut table = self.handles.lock();
+        match table.get_mut((handle - 1) as usize) {
+            Some(slot) if slot.is_some() => {
+                *slot = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Allocate a page-table frame and remember it for teardown.
@@ -379,6 +432,13 @@ impl Domain {
             let mut tables = self.tables.lock();
             core::mem::take(&mut *tables)
         };
+        // Dropping the capabilities may release the last reference to an
+        // endpoint or another object this domain held.
+        let caps = {
+            let mut handles = self.handles.lock();
+            core::mem::take(&mut *handles)
+        };
+        drop(caps);
 
         let mut freed = 0;
         for region in regions {

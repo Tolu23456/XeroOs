@@ -12,9 +12,11 @@ mod macros;
 
 mod arch;
 mod bench;
+mod cap;
 mod console;
 mod cpu;
 mod domain;
+mod ipc;
 mod memory;
 mod smp;
 mod sync;
@@ -79,6 +81,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     sys::self_test();
     thread::init();
     thread::self_test();
+    ipc::self_test();
     time::init();
     smp::init();
     // The AP trampoline is finished; from here the kernel reaches physical
@@ -111,6 +114,32 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     thread::spawn_in(ring3_fault, "ring3-fault", sys::ring3_fault, 0);
     thread::spawn_in(ring3_nx, "ring3-nx", sys::ring3_nx, 0);
     thread::spawn_in(init, "init", sys::user_init, 0);
+
+    // Two domains share one endpoint through different capabilities: the
+    // server gets RECV, the client gets SEND. Neither can do the other's job.
+    let endpoint = Arc::new(cap::Object::Endpoint(ipc::Endpoint::new(
+        ipc::DEFAULT_CAPACITY,
+    )));
+    let ipc_server = Arc::new(
+        domain::Domain::with_address_space(5, "ipc-server", 64, 128)
+            .expect("ipc-server: address space"),
+    );
+    let ipc_client = Arc::new(
+        domain::Domain::with_address_space(6, "ipc-client", 64, 128)
+            .expect("ipc-client: address space"),
+    );
+    let server_handle = ipc_server
+        .install_cap(endpoint.clone(), cap::Rights::RECV | cap::Rights::GRANT)
+        .expect("ipc-server: receive handle");
+    let client_handle = ipc_client
+        .install_cap(endpoint, cap::Rights::SEND | cap::Rights::GRANT)
+        .expect("ipc-client: send handle");
+    thread::spawn_in(ipc_server, "ipc-server", sys::ipc_server, server_handle as usize);
+    thread::spawn_in(ipc_client, "ipc-client", sys::ipc_client, client_handle as usize);
+
+    // A kernel-side test forces the full-queue path so blocking is proven even
+    // when the user programs happen to use the fast path.
+    ipc::spawn_blocking_test();
 
     // The boot context is finished; idle takes over and the timer rotates the
     // workers. The monitor prints the final probes and `xero: alive`.

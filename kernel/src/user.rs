@@ -92,6 +92,37 @@ pub fn copy_from_user(ptr: usize, len: usize, buf: &mut [u8]) -> Result<usize, u
     Ok(len)
 }
 
+/// Copy `buf` into a validated, writable user range.
+///
+/// Returns `EFAULT`/`EINVAL` on a rejected range. Interrupts are off only for
+/// the copy, and `AC` is cleared before they come back on.
+pub fn copy_to_user(ptr: usize, buf: &[u8]) -> Result<(), u64> {
+    validate(ptr, buf.len(), true)?;
+    if buf.is_empty() {
+        return Ok(());
+    }
+
+    let flags = crate::arch::x86_64::save_and_disable_interrupts();
+    let smap = crate::arch::x86_64::smap_enabled();
+    if smap {
+        // SAFETY: SMAP is on and the range was just validated as writable.
+        unsafe { crate::arch::x86_64::stac() };
+    }
+    // SAFETY: every page in the range is present, user-accessible, and
+    // writable; the domain is single-threaded, so its tables cannot change.
+    unsafe {
+        core::ptr::copy_nonoverlapping(buf.as_ptr(), ptr as *mut u8, buf.len());
+    }
+    if smap {
+        // SAFETY: balances the STAC above.
+        unsafe { crate::arch::x86_64::clac() };
+    }
+    // SAFETY: `flags` came from this CPU and we are back on the same stack.
+    unsafe { crate::arch::x86_64::restore_interrupts(flags) };
+
+    Ok(())
+}
+
 /// Deterministic checks of the range validator.
 pub fn self_test() {
     let domain = crate::domain::Domain::with_address_space(20, "userptr", 64, 128)

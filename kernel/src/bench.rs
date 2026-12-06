@@ -168,6 +168,27 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         println!("    init   : FAIL");
     }
 
+    // One user domain must be able to send to another through a capability.
+    let ipc_start = time::ticks();
+    while !crate::sys::ipc_done() && time::ticks().wrapping_sub(ipc_start) < 50 {
+        core::hint::spin_loop();
+    }
+    if crate::sys::ipc_done() {
+        println!("    ipc    : ok (client -> server)");
+    } else {
+        println!("    ipc    : FAIL");
+    }
+
+    let block_start = time::ticks();
+    while !crate::ipc::blocking_done() && time::ticks().wrapping_sub(block_start) < 50 {
+        core::hint::spin_loop();
+    }
+    if crate::ipc::blocking_done() && crate::ipc::send_blocks() > 0 {
+        println!("    ipc    : ok (blocking)");
+    } else {
+        println!("    ipc    : FAIL (blocking)");
+    }
+
     // Spawn a batch of threads that exit at once, then wait for the reaper to
     // bring the live count back down.
     let before = thread::live_count();

@@ -83,10 +83,11 @@ user-space service.
 | `Job` | A budget tree: quotas, accounting, kill scope |
 | `Domain` | An isolated component: address space + handles + namespace |
 
-Objects are referenced only through **handles** in a per-domain table. A handle
-is `index:16 | generation:16`; rights are a bitflag set. There is no global
-name for an object other than the namespace entry that a service chooses to
-publish.
+Objects are referenced only through **handles** in a per-domain table. Today a
+handle is a 1-based index into a 64-entry table; a generation tag is planned so
+a stale handle cannot alias a reused slot. Rights are a bitflag set. There is no
+global name for an object other than the namespace entry that a service chooses
+to publish.
 
 ## Boot path
 
@@ -276,6 +277,39 @@ hard-coded PM timer port, and a deadline queue.
 - **Reaper test:** the monitor spawns four threads that exit immediately and
   waits for the live-thread count to fall back, so the teardown path is
   exercised at runtime rather than only in the deterministic free-path check.
+
+## Capabilities and IPC (M5)
+
+- **Handles:** a domain owns a fixed 64-entry table. A handle is a 1-based
+  index; each entry pairs an `Arc<Object>` with a `Rights` mask (`SEND`, `RECV`,
+  `GRANT`, `CONTROL`). A lookup that misses returns `EBADF`; a live handle
+  without the requested right returns `EACCES`. There is no global object name.
+- **Object lifetime:** closing a handle clears its slot. The object is freed
+  when the last `Arc` goes away, which happens when every holding domain has
+  closed it or been destroyed.
+- **Endpoint:** a bounded queue (default eight messages) of four `u64` words.
+  If a receiver is blocked, `send` hands the message directly to that thread and
+  wakes it; otherwise it appends to the queue. A full queue blocks the sender,
+  and `recv` wakes a blocked sender when it drains one. An empty queue blocks
+  the receiver.
+- **Blocking:** `send`/`recv` register the calling thread on the endpoint and
+  call `schedule`, which leaves a `Blocked` thread out of the run queue until a
+  wake transitions it back to `Ready` and pushes it onto its pinned CPU. The
+  endpoint lock covers the queue and both wait lists; a blocked syscall still
+  holds the endpoint `Arc`, so the object outlives the wait.
+- **Syscalls:** `SYS_ENDPOINT_CREATE` (3), `SYS_SEND` (4), `SYS_RECV` (5), and
+  `SYS_CLOSE` (6). `SYS_SEND` takes four words in registers; `SYS_RECV` copies
+  four words to a validated user pointer.
+- **Bootstrap:** the kernel installs `RECV|GRANT` in the server domain and
+  `SEND|GRANT` in the client domain, then passes each handle in `rdi`. The
+  client sends a tagged message and the server prints on receipt. Both then
+  attempt the operation they were not granted and must see `EACCES`, so the
+  monitor's `ipc: ok` proves the rights split, not just message delivery.
+- **Init check:** `init` creates an endpoint, closes it, and checks that the
+  closed handle returns `EBADF`; the monitor reports `endpoint handle ok`.
+- **Blocking proof:** a kernel sender and receiver share a one-slot endpoint.
+  The sender's second message blocks until the receiver drains the first, so
+  `ipc: ok (blocking)` exercises the wake path independently of the user test.
 
 ## Threads and SMP (M3)
 

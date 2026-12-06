@@ -8,10 +8,14 @@
 //! address space, and ring 3 executes on the domain's KPTI root, which has no
 //! direct map. A fault or an exit returns through the full root.
 
+use alloc::sync::Arc;
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::arch::x86_64::interrupts::InterruptFrame;
+use crate::cap::{Object, Rights, EBADF, ENOMEM};
+use crate::domain::Domain;
+use crate::ipc::{self, Endpoint};
 
 /// No-op syscall used to prove the entry path.
 pub const SYS_PING: u64 = 0;
@@ -19,20 +23,53 @@ pub const SYS_PING: u64 = 0;
 pub const SYS_EXIT: u64 = 1;
 /// Write `rdi`/`rsi` (user pointer and length) to the console.
 pub const SYS_WRITE: u64 = 2;
+/// Create an endpoint and return a handle carrying SEND|RECV|GRANT.
+pub const SYS_ENDPOINT_CREATE: u64 = 3;
+/// Send one message: `rdi` handle, `rsi`/`rdx`/`r10`/`r8` words.
+pub const SYS_SEND: u64 = 4;
+/// Receive one message: `rdi` handle, `rsi` user pointer to four words.
+pub const SYS_RECV: u64 = 5;
+/// Close a handle: `rdi` handle.
+pub const SYS_CLOSE: u64 = 6;
 
 const CODE_VIRT: usize = 0x40_0000;
 const STACK_VIRT: usize = 0x80_0000;
 
 /// The first real user program, linked at `CODE_VIRT`.
 static INIT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/init.bin"));
+/// IPC test programs. Each is linked at `CODE_VIRT` but runs in its own domain.
+static IPC_SERVER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ipc_server.bin"));
+static IPC_CLIENT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ipc_client.bin"));
 
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
+static IPC_SERVER_DONE: AtomicBool = AtomicBool::new(false);
+static IPC_CLIENT_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Whether the ring-3 init program has exited.
 pub fn init_done() -> bool {
     INIT_DONE.load(Ordering::Acquire)
+}
+
+/// Whether both IPC test programs have exited.
+pub fn ipc_done() -> bool {
+    IPC_SERVER_DONE.load(Ordering::Acquire) && IPC_CLIENT_DONE.load(Ordering::Acquire)
+}
+
+/// The calling thread's domain.
+fn current_domain() -> &'static Domain {
+    // SAFETY: the thread holds its domain's `Arc` for its whole lifetime.
+    unsafe { &*crate::thread::current_domain_ptr() }
+}
+
+/// Flatten a message into the little-endian byte layout `copy_to_user` expects.
+fn message_bytes(message: &[u64; 4]) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    for (i, word) in message.iter().enumerate() {
+        bytes[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    bytes
 }
 
 // Reached by `iretq` after SYS_EXIT changed the frame to a ring-0 return. The
@@ -72,11 +109,57 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     Err(code) => code,
                 };
         }
+        SYS_ENDPOINT_CREATE => {
+            let endpoint = Arc::new(Object::Endpoint(Endpoint::new(ipc::DEFAULT_CAPACITY)));
+            frame.rax = match current_domain().install_cap(endpoint, Rights::ALL) {
+                Some(handle) => handle,
+                None => ENOMEM,
+            };
+        }
+        SYS_SEND => {
+            let message = [frame.rsi, frame.rdx, frame.r10, frame.r8];
+            frame.rax = match current_domain().cap(frame.rdi, Rights::SEND) {
+                Ok(cap) => match cap.object.endpoint() {
+                    Some(endpoint) => {
+                        ipc::send(endpoint, message);
+                        0
+                    }
+                    None => EBADF,
+                },
+                Err(code) => code,
+            };
+        }
+        SYS_RECV => {
+            frame.rax = match current_domain().cap(frame.rdi, Rights::RECV) {
+                Ok(cap) => match cap.object.endpoint() {
+                    Some(endpoint) => {
+                        let message = ipc::recv(endpoint);
+                        match crate::user::copy_to_user(frame.rsi as usize, &message_bytes(&message))
+                        {
+                            Ok(()) => 0,
+                            Err(code) => code,
+                        }
+                    }
+                    None => EBADF,
+                },
+                Err(code) => code,
+            };
+        }
+        SYS_CLOSE => {
+            frame.rax = if current_domain().close_cap(frame.rdi) {
+                0
+            } else {
+                EBADF
+            };
+        }
         SYS_EXIT => {
             RING3_OK.store(true, Ordering::Release);
             // SAFETY: the current thread owns its domain for its lifetime.
-            if unsafe { (*crate::thread::current_domain_ptr()).name } == "init" {
-                INIT_DONE.store(true, Ordering::Release);
+            match unsafe { (*crate::thread::current_domain_ptr()).name } {
+                "init" => INIT_DONE.store(true, Ordering::Release),
+                "ipc-server" => IPC_SERVER_DONE.store(true, Ordering::Release),
+                "ipc-client" => IPC_CLIENT_DONE.store(true, Ordering::Release),
+                _ => {}
             }
             // Return to ring 0 instead of back to user. CS=0x08 makes the ISR
             // epilogue skip the CR3 switch and `swapgs`, leaving CR3 on the
@@ -125,10 +208,11 @@ pub fn self_test() {
 /// Build a ring-3 frame on the current thread's kernel stack and drop to CPL3
 /// through this thread's KPTI root. Never returns.
 ///
-/// `rip` and `rsp` are user virtual addresses. The kernel image, including this
-/// stack, is mapped supervisor-only in the KPTI root, so the switch is safe
-/// until `iretq`.
-fn enter_user(rip: usize, rsp: usize) -> ! {
+/// `rip` and `rsp` are user virtual addresses; `arg` arrives in `rdi`, the
+/// first syscall argument register. The kernel image, including this stack, is
+/// mapped supervisor-only in the KPTI root, so the switch is safe until
+/// `iretq`.
+fn enter_user(rip: usize, rsp: usize, arg: usize) -> ! {
     let cpu = crate::cpu::current().id.load(Ordering::Relaxed) as usize;
     let top = crate::thread::current_stack_top();
     assert!(top != 0, "ring3: no kernel stack");
@@ -162,8 +246,10 @@ fn enter_user(rip: usize, rsp: usize) -> ! {
         asm!(
             "swapgs",
             "mov rsp, {frame}",
+            "mov rdi, {arg}",
             "iretq",
             frame = in(reg) frame,
+            arg = in(reg) arg,
             options(noreturn)
         );
     }
@@ -214,7 +300,7 @@ pub extern "C" fn ring3_test(_arg: usize) -> ! {
         core::ptr::copy_nonoverlapping(program.as_ptr(), dst, program.len());
     }
 
-    enter_user(CODE_VIRT, STACK_VIRT + 4096 - 16)
+    enter_user(CODE_VIRT, STACK_VIRT + 4096 - 16, 0)
 }
 
 /// Enter ring 3 at an unmapped address in this thread's domain. The first
@@ -222,7 +308,7 @@ pub extern "C" fn ring3_test(_arg: usize) -> ! {
 /// without disturbing the rest of the system. No user frames are mapped.
 pub extern "C" fn ring3_fault(_arg: usize) -> ! {
     const UNMAPPED: usize = 0x50_0000;
-    enter_user(UNMAPPED, UNMAPPED)
+    enter_user(UNMAPPED, UNMAPPED, 0)
 }
 
 /// Enter ring 3 with an executable code page and a no-execute stack, then jump
@@ -253,23 +339,24 @@ pub extern "C" fn ring3_nx(_arg: usize) -> ! {
         core::ptr::copy_nonoverlapping(program.as_ptr(), dst, program.len());
     }
 
-    enter_user(CODE_VIRT, STACK_VIRT + 4096 - 16)
+    enter_user(CODE_VIRT, STACK_VIRT + 4096 - 16, 0)
 }
 
-/// Load the embedded init image into this thread's domain and run it in ring 3.
-pub extern "C" fn user_init(_arg: usize) -> ! {
+/// Map `image` at `CODE_VIRT`, give the thread a two-page NX stack, and enter
+/// ring 3 with `arg` in `rdi`.
+fn run_image(image: &[u8], arg: usize) -> ! {
     let domain = crate::thread::current_domain_ptr();
     // SAFETY: the current thread owns this domain for its whole lifetime.
     let domain = unsafe { &*domain };
 
-    assert!(!INIT_IMAGE.is_empty(), "init: empty image");
-    let pages = INIT_IMAGE.len().div_ceil(4096);
+    assert!(!image.is_empty(), "init: empty image");
+    let pages = image.len().div_ceil(4096);
     let frames = domain
         .map_region(CODE_VIRT, pages, 0, true)
         .expect("init: image frames");
     for (i, &frame) in frames.iter().enumerate() {
         let start = i * 4096;
-        let end = (start + 4096).min(INIT_IMAGE.len());
+        let end = (start + 4096).min(image.len());
         if start >= end {
             break;
         }
@@ -277,7 +364,7 @@ pub extern "C" fn user_init(_arg: usize) -> ! {
         // direct map while this kernel thread still runs on the full root.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                INIT_IMAGE.as_ptr().add(start),
+                image.as_ptr().add(start),
                 crate::memory::phys_to_virt(frame) as *mut u8,
                 end - start,
             );
@@ -293,7 +380,22 @@ pub extern "C" fn user_init(_arg: usize) -> ! {
         )
         .expect("init: stack");
 
-    enter_user(CODE_VIRT, STACK_VIRT + 2 * 4096 - 16)
+    enter_user(CODE_VIRT, STACK_VIRT + 2 * 4096 - 16, arg)
+}
+
+/// Load the embedded init image and run it in ring 3.
+pub extern "C" fn user_init(_arg: usize) -> ! {
+    run_image(INIT_IMAGE, 0)
+}
+
+/// Run the IPC server with its receive handle in `rdi`.
+pub extern "C" fn ipc_server(handle: usize) -> ! {
+    run_image(IPC_SERVER_IMAGE, handle)
+}
+
+/// Run the IPC client with its send handle in `rdi`.
+pub extern "C" fn ipc_client(handle: usize) -> ! {
+    run_image(IPC_CLIENT_IMAGE, handle)
 }
 
 #[no_mangle]

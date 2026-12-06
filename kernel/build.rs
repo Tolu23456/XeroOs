@@ -21,8 +21,10 @@ fn main() {
         "ap_trampoline.S",
     );
 
-    // First user program: a flat image linked at the domain's code base.
-    build_user_init(&cc, &manifest, &out);
+    // User programs: flat images linked at the domain's code base.
+    for name in ["init", "ipc_server", "ipc_client"] {
+        build_user_image(&cc, &manifest, &out, name);
+    }
 
     // Generate one interrupt stub per vector. Vectors that push an error code
     // on the CPU's behalf must not push a dummy one.
@@ -98,15 +100,17 @@ fn main() {
     println!("cargo:rerun-if-changed=entry64.S");
     println!("cargo:rerun-if-changed=ap_trampoline.S");
     println!("cargo:rerun-if-changed=../user/init.S");
+    println!("cargo:rerun-if-changed=../user/ipc_server.S");
+    println!("cargo:rerun-if-changed=../user/ipc_client.S");
     println!("cargo:rerun-if-changed=kernel.ld");
 }
 
-/// Assemble and link `user/init.S` into a flat binary at 0x400000, then copy
+/// Assemble and link `user/<name>.S` into a flat binary at 0x400000, then copy
 /// the loadable bytes into `OUT_DIR` for `include_bytes!`.
-fn build_user_init(cc: &str, manifest: &std::path::Path, out: &std::path::Path) {
-    let src = manifest.join("../user/init.S");
-    let elf = out.join("init.elf");
-    let bin = out.join("init.bin");
+fn build_user_image(cc: &str, manifest: &std::path::Path, out: &std::path::Path, name: &str) {
+    let src = manifest.join(format!("../user/{name}.S"));
+    let elf = out.join(format!("{name}.elf"));
+    let bin = out.join(format!("{name}.bin"));
 
     let status = Command::new(cc)
         .args([
@@ -121,8 +125,8 @@ fn build_user_init(cc: &str, manifest: &std::path::Path, out: &std::path::Path) 
             src.to_str().unwrap(),
         ])
         .status()
-        .unwrap_or_else(|_| panic!("failed to spawn linker for user/init.S"));
-    assert!(status.success(), "gcc failed to link user/init.S");
+        .unwrap_or_else(|_| panic!("failed to spawn linker for user/{name}.S"));
+    assert!(status.success(), "gcc failed to link user/{name}.S");
 
     let objcopy = env::var("OBJCOPY").unwrap_or_else(|_| "objcopy".into());
     let status = Command::new(objcopy)
@@ -133,8 +137,8 @@ fn build_user_init(cc: &str, manifest: &std::path::Path, out: &std::path::Path) 
             bin.to_str().unwrap(),
         ])
         .status()
-        .unwrap_or_else(|_| panic!("failed to spawn objcopy for user/init.elf"));
-    assert!(status.success(), "objcopy failed for user/init.elf");
+        .unwrap_or_else(|_| panic!("failed to spawn objcopy for user/{name}.elf"));
+    assert!(status.success(), "objcopy failed for user/{name}.elf");
 }
 
 fn assemble(cc: &str, src: &std::path::Path, obj: &std::path::Path, label: &str) {

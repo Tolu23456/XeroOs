@@ -29,7 +29,7 @@ make test    # boot headless, assert on serial output
 
 ## Current state
 
-**M3 — threads and SMP — plus the M4 address-space prerequisites.** Multiboot
+**M4 domains, with M5 capabilities and IPC underway.** Multiboot
 v1 → long mode, higher-half paging with a 1 GiB direct map, bitmap frame
 allocator, 1 MiB kernel heap, 256-entry IDT, local APIC, one-shot timer,
 preemptive kernel threads with per-CPU round-robin run queues, and a second CPU
@@ -45,6 +45,13 @@ supported, user stacks are NX, and syscalls validate user pointers before
 copying. A real `init` image runs in ring 3, writes through `SYS_WRITE`, proves
 invalid pointers are rejected, and exits.
 
+Domains now hold capability handles with per-handle rights. Two user domains
+share an endpoint through attenuated capabilities — the server gets receive
+only, the client send only — and a blocked `recv` is woken by the client's
+`send`. Each side then attempts the operation it was not granted and must see
+`EACCES`.
+
 Boot self-tests cover memory, quotas, domain isolation and teardown, user
-pointer validation, `int3`, timer delivery, preemption, SMP progress, ring-3
-entry, NX, fault containment, reaping, and a context-switch benchmark.
+pointer validation, endpoint queue accounting, `int3`, timer delivery,
+preemption, SMP progress, ring-3 entry, NX, fault containment, reaping, and a
+context-switch benchmark.

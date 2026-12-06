@@ -4,7 +4,8 @@
  * The kernel loads this flat image at 0x400000 and enters `_start` with the
  * syscall ABI: rax selects the call, rdi/rsi carry arguments. It writes a
  * message through a validated user pointer, proves two invalid pointers are
- * rejected, pings (so a syscall returns to user mode), then exits.
+ * rejected, creates and closes an endpoint handle, pings (so a syscall returns
+ * to user mode), then exits.
  */
 
 .intel_syntax noprefix
@@ -38,6 +39,27 @@ _start:
     mov esi, checked_end - checked
     mov eax, 2
     int 0x80
+
+    /* An endpoint handle can be created and closed. */
+    mov eax, 3                  /* SYS_ENDPOINT_CREATE */
+    int 0x80
+    test rax, rax
+    jle fail
+    mov rdi, rax
+    mov eax, 6                  /* SYS_CLOSE */
+    int 0x80
+    test rax, rax
+    jne fail
+    /* A closed handle is no longer valid. */
+    mov eax, 6
+    int 0x80
+    cmp rax, -3                 /* EBADF */
+    jne fail
+
+    lea rdi, [rip + handle_ok]
+    mov esi, handle_ok_end - handle_ok
+    mov eax, 2
+    int 0x80
     jmp ping
 
 fail:
@@ -66,6 +88,9 @@ message_end:
 checked:
     .ascii "xero: user-pointer checks passed\n"
 checked_end:
+handle_ok:
+    .ascii "xero: endpoint handle ok\n"
+handle_ok_end:
 failed:
     .ascii "xero: user-pointer check FAILED\n"
 failed_end:
