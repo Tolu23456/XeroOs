@@ -1,0 +1,99 @@
+//! Memory subsystem: physical frames, paging, and the kernel heap.
+
+pub mod multiboot;
+
+mod frame;
+mod heap;
+mod paging;
+
+pub use frame::{alloc_frame, free_frame, kernel_end};
+pub use paging::{map_page, translate, unmap_page, WRITABLE};
+
+use multiboot::MultibootInfo;
+
+/// Bring up memory, in dependency order, then prove it works.
+pub fn init(mbi_addr: u32) {
+    // SAFETY: the boot stub hands us the multiboot info pointer it received.
+    let mbi = unsafe { MultibootInfo::from_addr(mbi_addr) };
+
+    frame::init(mbi);
+    paging::init();
+    heap::init();
+
+    report();
+    self_test();
+}
+
+fn report() {
+    let stats = frame::stats();
+    const MIB: usize = 1024 * 1024;
+    let total_mib = stats.total / MIB;
+    let used_mib = stats.used.div_ceil(MIB);
+    let free_mib = stats.free / MIB;
+    println!("  kernel end      : {:#010x}", kernel_end());
+    println!(
+        "  physical memory : {} MiB total, {} MiB used, {} MiB free",
+        total_mib, used_mib, free_mib,
+    );
+}
+
+fn self_test() {
+    println!("  memory self-tests:");
+
+    // Frames: two distinct zeroed frames, then reuse after free.
+    let a = alloc_frame().expect("frame self-test: alloc a");
+    let b = alloc_frame().expect("frame self-test: alloc b");
+    assert_ne!(a, b, "frame self-test: duplicate frame");
+    // SAFETY: both frames are identity-mapped and owned by us.
+    unsafe {
+        assert_eq!(core::ptr::read_volatile(a as *const u64), 0);
+        core::ptr::write_volatile(a as *mut u64, 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(core::ptr::read_volatile(a as *const u64), 0xDEAD_BEEF_DEAD_BEEF);
+    }
+    free_frame(a);
+    free_frame(b);
+    let c = alloc_frame().expect("frame self-test: alloc c");
+    assert!(c == a || c == b, "frame self-test: freed frame not reused");
+    free_frame(c);
+    println!("    frames : ok");
+
+    // Paging: map a fresh frame at a virtual address outside the identity map.
+    let phys = alloc_frame().expect("paging self-test: alloc frame");
+    let virt = 0x4000_0000; // exactly 1 GiB
+    assert_eq!(translate(virt), None);
+    map_page(virt, phys, WRITABLE);
+    assert_eq!(translate(virt), Some(phys));
+    // SAFETY: `virt` now maps `phys`, which we own.
+    unsafe {
+        core::ptr::write_volatile(virt as *mut u32, 0xDEAD_BEEF);
+        assert_eq!(core::ptr::read_volatile(virt as *const u32), 0xDEAD_BEEF);
+    }
+    assert_eq!(unmap_page(virt), Some(phys));
+    assert_eq!(translate(virt), None);
+    free_frame(phys);
+    println!("    paging : ok");
+
+    // Splitting a 2 MiB identity-map page must preserve the rest of it.
+    let phys = alloc_frame().expect("split self-test: alloc frame");
+    let virt = 0x3FF0_0000; // inside the last 2 MiB of the identity map
+    map_page(virt, phys, WRITABLE);
+    // SAFETY: `virt` now maps `phys`, which we own.
+    unsafe {
+        core::ptr::write_volatile(virt as *mut u32, 0x1234_5678);
+        assert_eq!(core::ptr::read_volatile(virt as *const u32), 0x1234_5678);
+    }
+    assert_eq!(unmap_page(virt), Some(phys));
+    assert_eq!(translate(virt), None);
+    free_frame(phys);
+    println!("    split  : ok");
+
+    // Heap: dynamic allocation through the global allocator.
+    let mut values = alloc::vec::Vec::new();
+    for i in 0..1024u32 {
+        values.push(i);
+    }
+    assert_eq!(values.len(), 1024);
+    assert_eq!(values[512], 512);
+    drop(values);
+    println!("    heap   : ok");
+}

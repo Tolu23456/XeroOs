@@ -6,7 +6,7 @@ promise; it is an artifact.
 | # | Milestone | Done when |
 |---|-----------|-----------|
 | M0 | Boot to Rust | Long mode reached, serial prints, `make test` passes |
-| M1 | Memory | Frame allocator, paging API, kernel heap, bounded regions |
+| M1 | Memory | Frame allocator, paging API, kernel heap, boot self-tests pass |
 | M2 | Interrupts | IDT, APIC, one-shot timer, tickless skeleton |
 | M3 | Threads & SMP | Context switch, per-CPU run queues, second vCPU online, benchmarks |
 | M4 | Domains | Per-domain page tables, syscall entry, address-space switching |

@@ -28,5 +28,7 @@ make test    # boot headless, assert on serial output
 
 ## Current state
 
-**M0 — boot to Rust.** Multiboot v1 → 32-bit protected mode → long mode,
-identity map of the first 1 GiB, serial console, panic handler.
+**M1 — memory.** Multiboot v1 → 32-bit protected mode → long mode, identity map
+of the first 1 GiB, serial console, panic handler, bitmap frame allocator,
+4-level paging with huge-page splitting, a 1 MiB kernel heap, and boot
+self-tests for all three.

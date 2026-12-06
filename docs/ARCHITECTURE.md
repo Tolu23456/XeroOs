@@ -98,8 +98,28 @@ publish.
 3. `kernel/entry64.S` loads the flat data segments, switches to its own stack,
    clears `.bss`, enables SSE, and calls the Rust `kernel_main`.
 4. `kernel_main` brings up serial, then memory, interrupts, scheduling.
-5. Later: ACPI parsing, frame allocator, per-domain page tables, IPC, and the
-   first user-space `init`.
+5. Later: ACPI parsing, interrupts, per-domain page tables, IPC, and the first
+   user-space `init`.
+
+## Memory (M1)
+
+- **Frames:** a bitmap over 4 KiB frames covers up to 4 GiB, but only frames
+  below the 1 GiB identity map are handed out. Frames outside the firmware's
+  available ranges, and everything below `__bss_end` (kernel image, stage 1,
+  multiboot info, heap, bitmap, page tables), are reserved at boot. Every
+  allocated frame is zeroed before it is returned.
+- **Paging:** four-level x86_64 tables live in `.bss` and identity-map the first
+  1 GiB with 2 MiB pages. `map_page` and `unmap_page` split huge pages on demand
+  and allocate page tables from the frame allocator. `invlpg` keeps the TLB
+  coherent; splitting reloads CR3.
+- **Heap:** a 1 MiB first-fit free list over a static arena, behind a spinlock
+  and exposed as `#[global_allocator]`, so `alloc`, `Vec`, and `Box` work in the
+  kernel.
+- **Boot self-tests:** distinct zeroed frames and reuse after free; map/unmap a
+  fresh frame at 1 GiB; split the last 2 MiB identity page and remap one 4 KiB
+  page; `Vec` push/read through the heap.
+
+The higher-half switch and per-domain page tables arrive with M4.
 
 ## Isolation invariants (tested, not promised)
 

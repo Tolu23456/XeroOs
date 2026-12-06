@@ -40,7 +40,10 @@ test: $(BOOT_ELF)
 	@rm -f serial.log
 	@timeout 10 $(QEMU) $(QEMUFLAGS) -accel $(ACCEL) $(CPUFLAG) -serial file:serial.log -kernel $(BOOT_ELF) || true
 	@cat serial.log
-	@grep -q "xero: alive" serial.log && echo "PASS: xero booted" || (echo "FAIL: no boot" && exit 1)
+	@for probe in "xero: alive" "frames : ok" "paging : ok" "split  : ok" "heap   : ok"; do \
+		grep -q "$$probe" serial.log || { echo "FAIL: missing '$$probe'"; exit 1; }; \
+	done
+	@echo "PASS: xero booted (memory self-tests ok)"
 
 clean:
 	cargo clean

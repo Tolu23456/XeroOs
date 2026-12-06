@@ -58,5 +58,5 @@ _start:
 .section .bss
 .align 16
 boot_stack:
-    .skip 65536
+    .skip 131072
 boot_stack_top:
