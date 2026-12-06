@@ -300,14 +300,22 @@ hard-coded PM timer port, and a deadline queue.
   wake transitions it back to `Ready` and pushes it onto its pinned CPU. The
   endpoint lock covers the queue and both wait lists; a blocked syscall still
   holds the endpoint `Arc`, so the object outlives the wait.
-- **Syscalls:** `SYS_ENDPOINT_CREATE` (3), `SYS_SEND` (4), `SYS_RECV` (5), and
-  `SYS_CLOSE` (6). `SYS_SEND` takes four words in registers; `SYS_RECV` copies
-  four words to a validated user pointer.
+- **Syscalls:** `SYS_ENDPOINT_CREATE` (3), `SYS_SEND` (4), `SYS_RECV` (5),
+  `SYS_CLOSE` (6), and `SYS_SEND_CAP` (7). `SYS_SEND` takes four words in
+  registers. `SYS_RECV` copies five words to a validated user pointer: the new
+  handle for a transferred capability (or zero), then the four message words.
+- **Transfer:** `SYS_SEND_CAP` moves a capability out of the sender's table
+  (requiring `GRANT`) into the message; the sender's handle stops working. The
+  receiver's `SYS_RECV` installs it under a fresh handle with the same rights.
+  A full receiver table returns `ENOMEM` before the message is consumed, so the
+  capability stays queued.
 - **Bootstrap:** the kernel installs `RECV|GRANT` in the server domain and
   `SEND|GRANT` in the client domain, then passes each handle in `rdi`. The
-  client sends a tagged message and the server prints on receipt. Both then
-  attempt the operation they were not granted and must see `EACCES`, so the
-  monitor's `ipc: ok` proves the rights split, not just message delivery.
+  client sends a tagged message, creates an endpoint, and transfers its handle;
+  the server receives a new handle and uses it. Both then attempt the operation
+  they were not granted and must see `EACCES`, so the monitor's `ipc: ok` proves
+  the rights split, not just message delivery. The client also proves the moved
+  handle returns `EBADF`.
 - **Init check:** `init` creates an endpoint, closes it, and checks that the
   closed handle returns `EBADF`; the monitor reports `endpoint handle ok`.
 - **Blocking proof:** a kernel sender and receiver share a one-slot endpoint.

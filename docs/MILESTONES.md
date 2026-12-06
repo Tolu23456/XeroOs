@@ -19,9 +19,8 @@ promise; it is an artifact.
 | M11 | Linux | Linux syscall personality, run busybox |
 | M12 | Network | virtio-net driver, TCP/IP server, sockets |
 
-**Status:** M0–M4 are complete and M5 is implemented: handle tables, rights,
-endpoints, blocking send/receive, and a user-to-user IPC proof are in the boot
-harness. M6 (handle transfer and zero-copy) is next.
+**Status:** M0–M5 are complete. Capability handle transfer over endpoints is
+implemented, so M6 is partly done; memory objects and shared channels are next.
 
 After M12: SMP scaling, IOMMU, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.

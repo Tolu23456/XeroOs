@@ -31,6 +31,9 @@ pub const SYS_SEND: u64 = 4;
 pub const SYS_RECV: u64 = 5;
 /// Close a handle: `rdi` handle.
 pub const SYS_CLOSE: u64 = 6;
+/// Send with a transferred capability: `rdi` endpoint handle, `rsi` capability
+/// handle, `rdx`/`r10`/`r8`/`r9` words.
+pub const SYS_SEND_CAP: u64 = 7;
 
 const CODE_VIRT: usize = 0x40_0000;
 const STACK_VIRT: usize = 0x80_0000;
@@ -64,10 +67,14 @@ fn current_domain() -> &'static Domain {
 }
 
 /// Flatten a message into the little-endian byte layout `copy_to_user` expects.
-fn message_bytes(message: &[u64; 4]) -> [u8; 32] {
-    let mut bytes = [0u8; 32];
-    for (i, word) in message.iter().enumerate() {
-        bytes[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+///
+/// The first word is the transferred capability's new handle, or zero. The four
+/// message words follow.
+fn message_bytes(words: &[u64; 4], cap: u64) -> [u8; 40] {
+    let mut bytes = [0u8; 40];
+    bytes[0..8].copy_from_slice(&cap.to_le_bytes());
+    for (i, word) in words.iter().enumerate() {
+        bytes[8 + i * 8..16 + i * 8].copy_from_slice(&word.to_le_bytes());
     }
     bytes
 }
@@ -117,7 +124,7 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             };
         }
         SYS_SEND => {
-            let message = [frame.rsi, frame.rdx, frame.r10, frame.r8];
+            let message = ipc::Message::new([frame.rsi, frame.rdx, frame.r10, frame.r8]);
             frame.rax = match current_domain().cap(frame.rdi, Rights::SEND) {
                 Ok(cap) => match cap.object.endpoint() {
                     Some(endpoint) => {
@@ -129,13 +136,47 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 Err(code) => code,
             };
         }
+        SYS_SEND_CAP => {
+            let domain = current_domain();
+            frame.rax = match domain.cap(frame.rdi, Rights::SEND) {
+                Ok(endpoint_cap) => match endpoint_cap.object.endpoint() {
+                    Some(endpoint) => match domain.take_cap(frame.rsi, Rights::GRANT) {
+                        Ok(cap) => {
+                            let message = ipc::Message {
+                                words: [frame.rdx, frame.r10, frame.r8, frame.r9],
+                                cap: Some(cap),
+                            };
+                            ipc::send(endpoint, message);
+                            0
+                        }
+                        Err(code) => code,
+                    },
+                    None => EBADF,
+                },
+                Err(code) => code,
+            };
+        }
         SYS_RECV => {
-            frame.rax = match current_domain().cap(frame.rdi, Rights::RECV) {
+            let domain = current_domain();
+            // Reserve room for a transferred capability before blocking. A
+            // domain is single-threaded today, so the slot cannot be taken by
+            // another syscall in the meantime.
+            if !domain.has_free_handle() {
+                frame.rax = ENOMEM;
+                return;
+            }
+            frame.rax = match domain.cap(frame.rdi, Rights::RECV) {
                 Ok(cap) => match cap.object.endpoint() {
                     Some(endpoint) => {
                         let message = ipc::recv(endpoint);
-                        match crate::user::copy_to_user(frame.rsi as usize, &message_bytes(&message))
-                        {
+                        let mut cap_handle = 0;
+                        if let Some(cap) = message.cap {
+                            cap_handle = domain
+                                .install_cap(cap.object, cap.rights)
+                                .expect("recv: reserved handle slot disappeared");
+                        }
+                        let bytes = message_bytes(&message.words, cap_handle);
+                        match crate::user::copy_to_user(frame.rsi as usize, &bytes) {
                             Ok(()) => 0,
                             Err(code) => code,
                         }

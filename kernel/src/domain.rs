@@ -210,6 +210,30 @@ impl Domain {
         Ok(cap.clone())
     }
 
+    /// Whether at least one handle slot is free.
+    pub fn has_free_handle(&self) -> bool {
+        self.handles.lock().iter().any(|slot| slot.cap.is_none())
+    }
+
+    /// Remove a capability from the table and return it, requiring `required`.
+    ///
+    /// This is the sender side of handle transfer: the handle stops working in
+    /// this domain before the capability is put into a message.
+    pub fn take_cap(&self, handle: u64, required: Rights) -> Result<Cap, u64> {
+        let (index, generation) = Self::decode_handle(handle).ok_or(EBADF)?;
+        let mut table = self.handles.lock();
+        let slot = table.get_mut(index).ok_or(EBADF)?;
+        if slot.cap.is_none() || slot.generation != generation {
+            return Err(EBADF);
+        }
+        if !slot.cap.as_ref().expect("checked above").allows(required) {
+            return Err(EACCES);
+        }
+        let cap = slot.cap.take().expect("checked above");
+        slot.bump();
+        Ok(cap)
+    }
+
     /// Drop a handle. Returns whether it named a live capability.
     pub fn close_cap(&self, handle: u64) -> bool {
         let Some((index, generation)) = Self::decode_handle(handle) else {
@@ -658,7 +682,7 @@ pub fn self_test() {
         "handles: closed handle still valid"
     );
     let second = handles
-        .install_cap(object, Rights::RECV)
+        .install_cap(object.clone(), Rights::RECV)
         .expect("handles: reinstall");
     assert_eq!(second & HANDLE_INDEX_MASK, 1, "handles: slot was not reused");
     assert_ne!(first, second, "handles: generation did not change");
@@ -671,6 +695,26 @@ pub fn self_test() {
         handles.cap(second, Rights::RECV).is_ok(),
         "handles: new handle rejected"
     );
+
+    // Transfer: taking requires GRANT, removes the handle, and invalidates it.
+    let third = handles
+        .install_cap(object, Rights::GRANT)
+        .expect("handles: grant handle");
+    assert_eq!(
+        handles.take_cap(second, Rights::GRANT).err(),
+        Some(EACCES),
+        "handles: take ignored missing GRANT"
+    );
+    let taken = handles
+        .take_cap(third, Rights::GRANT)
+        .expect("handles: take failed");
+    assert!(taken.allows(Rights::GRANT), "handles: took wrong rights");
+    assert_eq!(
+        handles.cap(third, Rights::GRANT).err(),
+        Some(EBADF),
+        "handles: taken handle still valid"
+    );
+
     handles.destroy();
     println!("    handles: ok");
 

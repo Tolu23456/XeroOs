@@ -45,10 +45,12 @@ supported, user stacks are NX, and syscalls validate user pointers before
 copying. A real `init` image runs in ring 3, writes through `SYS_WRITE`, proves
 invalid pointers are rejected, and exits.
 
-Domains now hold capability handles with per-handle rights. Two user domains
-share an endpoint through attenuated capabilities — the server gets receive
-only, the client send only — and a blocked `recv` is woken by the client's
-`send`. Each side then attempts the operation it was not granted and must see
+Domains now hold generation-tagged capability handles with per-handle rights.
+Two user domains share an endpoint through attenuated capabilities — the server
+gets receive only, the client send only — and a blocked `recv` is woken by the
+client's `send`. The client also creates an endpoint and transfers its handle
+to the server; the sender's handle stops working and the server uses the new
+one. Each side then attempts the operation it was not granted and must see
 `EACCES`.
 
 Boot self-tests cover memory, quotas, domain isolation and teardown, user

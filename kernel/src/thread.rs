@@ -13,11 +13,13 @@
 use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::x86_64::context::{switch_context, Context};
 use crate::cpu;
 use crate::domain::{self, Domain};
+use crate::ipc::Message;
+use crate::sync::SpinLock;
 
 pub const STACK_SIZE: usize = 16 * 1024;
 
@@ -48,9 +50,7 @@ pub struct Thread {
     /// The domain this thread belongs to. The scheduler installs its roots.
     pub domain: Arc<Domain>,
     /// A message handed straight to this thread by a blocked-on-send fast path.
-    ipc: [AtomicU64; 4],
-    /// Set when `ipc` holds an unread message.
-    ipc_ready: AtomicBool,
+    ipc: SpinLock<Option<Message>>,
 }
 
 // SAFETY: a `Thread` is owned by exactly one CPU at a time. The scheduler
@@ -95,8 +95,7 @@ fn create(
         cpu: AtomicU32::new(cpu_id as u32),
         switches: AtomicU64::new(0),
         domain,
-        ipc: [const { AtomicU64::new(0) }; 4],
-        ipc_ready: AtomicBool::new(false),
+        ipc: SpinLock::new(None),
     });
 
     LIVE.fetch_add(1, Ordering::Relaxed);
@@ -175,8 +174,7 @@ pub fn init() {
         cpu: AtomicU32::new(0),
         switches: AtomicU64::new(0),
         domain: domain::kernel(),
-        ipc: [const { AtomicU64::new(0) }; 4],
-        ipc_ready: AtomicBool::new(false),
+        ipc: SpinLock::new(None),
     });
     LIVE.fetch_add(1, Ordering::Relaxed);
     cpu.current.store(Box::into_raw(boot), Ordering::Relaxed);
@@ -284,34 +282,23 @@ pub unsafe fn wake(thread: *mut Thread) {
 ///
 /// # Safety
 /// `thread` must be blocked and registered as a receiver on an endpoint.
-pub unsafe fn deliver(thread: *mut Thread, message: [u64; 4]) {
-    // SAFETY: guaranteed by the caller.
+pub unsafe fn deliver(thread: *mut Thread, message: Message) {
+    // SAFETY: guaranteed by the caller. The receiver is not running, so the
+    // handoff slot is free.
     unsafe {
-        for (slot, word) in (*thread).ipc.iter().zip(message) {
-            slot.store(word, Ordering::Relaxed);
-        }
-        (*thread).ipc_ready.store(true, Ordering::Release);
+        *(*thread).ipc.lock() = Some(message);
         wake(thread);
     }
 }
 
 /// Take a directly delivered message, if one is waiting.
-pub fn take_ipc() -> Option<[u64; 4]> {
+pub fn take_ipc() -> Option<Message> {
     let thread = current();
     if thread.is_null() {
         return None;
     }
     // SAFETY: `thread` is the calling thread.
-    unsafe {
-        if !(*thread).ipc_ready.swap(false, Ordering::AcqRel) {
-            return None;
-        }
-        let mut message = [0u64; 4];
-        for (slot, word) in (*thread).ipc.iter().zip(message.iter_mut()) {
-            *word = slot.load(Ordering::Relaxed);
-        }
-        Some(message)
-    }
+    unsafe { (*thread).ipc.lock().take() }
 }
 
 /// Raw pointer to the calling thread's domain.

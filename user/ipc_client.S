@@ -1,7 +1,10 @@
 /*
- * IPC client: sends one tagged message on the handle the kernel put in rdi,
- * writes a line when the send succeeds, and exits. The tag is shared with the
- * server, which checks it before reporting success.
+ * IPC client: sends a tagged message, then creates an endpoint and transfers
+ * its handle to the server through the bootstrap endpoint. The handle is moved:
+ * the client must no longer be able to use it. The client also proves its
+ * bootstrap handle is send-only.
+ *
+ * The kernel puts the bootstrap send handle in rdi.
  */
 
 .intel_syntax noprefix
@@ -9,7 +12,9 @@
 .section .text
 .global _start
 _start:
-    /* send(handle, tag, 0, 0, 0) */
+    mov r12, rdi                /* bootstrap send handle */
+
+    /* A plain tagged message. */
     movabs rsi, 0x1122334455667788
     xor edx, edx
     xor r10d, r10d
@@ -19,19 +24,50 @@ _start:
     test rax, rax
     jne fail
 
-    /* The handle is send-only: receiving through it must be denied. */
-    sub rsp, 32
+    /* Create an endpoint and remember its handle. */
+    mov eax, 3                  /* SYS_ENDPOINT_CREATE */
+    int 0x80
+    test rax, rax
+    jle fail
+    mov r13, rax
+
+    /* Transfer the handle to the server with a tagged message. */
+    mov rdi, r12
+    mov rsi, r13
+    movabs rdx, 0x8877665544332211
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, 7                  /* SYS_SEND_CAP */
+    int 0x80
+    test rax, rax
+    jne fail
+
+    /* The handle was moved: using it now must fail with EBADF. */
+    mov rdi, r13
+    xor esi, esi
+    xor edx, edx
+    xor r10d, r10d
+    xor r8d, r8d
+    mov eax, 4                  /* SYS_SEND */
+    int 0x80
+    cmp rax, -3                 /* EBADF */
+    jne fail
+
+    lea rdi, [rip + moved]
+    mov esi, moved_end - moved
+    mov eax, 2                  /* SYS_WRITE */
+    int 0x80
+
+    /* The bootstrap handle is send-only: receiving must be denied. */
+    sub rsp, 40
+    mov rdi, r12
     mov rsi, rsp
     mov eax, 5                  /* SYS_RECV */
     int 0x80
-    add rsp, 32
+    add rsp, 40
     cmp rax, -4                 /* EACCES */
     jne fail
-
-    lea rdi, [rip + ok]
-    mov esi, ok_end - ok
-    mov eax, 2                  /* SYS_WRITE */
-    int 0x80
     jmp exit
 
 fail:
@@ -48,9 +84,9 @@ exit:
     jmp 1b
 
 .section .rodata
-ok:
-    .ascii "xero: ipc client sent\n"
-ok_end:
+moved:
+    .ascii "xero: ipc capability moved\n"
+moved_end:
 bad:
-    .ascii "xero: ipc client send failed\n"
+    .ascii "xero: ipc client test failed\n"
 bad_end:

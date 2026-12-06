@@ -1,6 +1,7 @@
 # ADR-0014: Capability handles and endpoint IPC
 
-- **Status:** accepted
+- **Status:** accepted; extended by ADR-0015 (capability transfer and the
+  five-word receive layout)
 - **Date:** 2026-12-06
 
 ## Context
@@ -57,8 +58,9 @@ to exchange a message without sharing memory.
 | 5 | `SYS_RECV` | `rdi` handle, `rsi` user pointer | 0, or `EBADF`/`EACCES`/`EFAULT` |
 | 6 | `SYS_CLOSE` | `rdi` handle | 0, or `EBADF` |
 
-`SYS_RECV` writes the four words through `copy_to_user`, so the destination is
-validated as a writable user range before the copy.
+`SYS_RECV` writes the message through `copy_to_user`, so the destination is
+validated as a writable user range before the copy. (ADR-0015 adds a leading
+transferred-handle word.)
 
 ### Bootstrap and proof
 

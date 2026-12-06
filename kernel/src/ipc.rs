@@ -15,12 +15,26 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::cap::Cap;
 use crate::sync::SpinLock;
 use crate::thread::{self, Thread};
 
 /// Words in one message. The first word is conventionally a tag.
 pub const MESSAGE_WORDS: usize = 4;
-pub type Message = [u64; MESSAGE_WORDS];
+
+/// One endpoint message: four words plus an optional transferred capability.
+#[derive(Clone)]
+pub struct Message {
+    pub words: [u64; MESSAGE_WORDS],
+    pub cap: Option<Cap>,
+}
+
+impl Message {
+    /// A message with no capability attached.
+    pub fn new(words: [u64; MESSAGE_WORDS]) -> Self {
+        Self { words, cap: None }
+    }
+}
 
 /// Default queue depth. A full queue blocks the sender rather than dropping
 /// messages, so this bounds memory, not correctness.
@@ -156,8 +170,8 @@ fn test_endpoint() -> Arc<Endpoint> {
 
 extern "C" fn blocker_entry(_arg: usize) -> ! {
     let endpoint = test_endpoint();
-    send(&endpoint, [1, 0, 0, 0]);
-    send(&endpoint, [2, 0, 0, 0]);
+    send(&endpoint, Message::new([1, 0, 0, 0]));
+    send(&endpoint, Message::new([2, 0, 0, 0]));
     thread::exit()
 }
 
@@ -168,8 +182,8 @@ extern "C" fn drainer_entry(_arg: usize) -> ! {
     }
     let first = recv(&endpoint);
     let second = recv(&endpoint);
-    assert_eq!(first[0], 1, "ipc: first blocking message");
-    assert_eq!(second[0], 2, "ipc: second blocking message");
+    assert_eq!(first.words[0], 1, "ipc: first blocking message");
+    assert_eq!(second.words[0], 2, "ipc: second blocking message");
     RECEIVED.store(2, Ordering::Release);
     BLOCKING_DONE.store(true, Ordering::Release);
     thread::exit()
@@ -180,12 +194,12 @@ pub fn self_test() {
     let endpoint = Endpoint::new(2);
     assert_eq!(endpoint.queued(), 0, "ipc: fresh queue");
     assert!(!is_full(&endpoint), "ipc: fresh queue reported full");
-    send(&endpoint, [1, 2, 3, 4]);
-    send(&endpoint, [5, 6, 7, 8]);
+    send(&endpoint, Message::new([1, 2, 3, 4]));
+    send(&endpoint, Message::new([5, 6, 7, 8]));
     assert_eq!(endpoint.queued(), 2, "ipc: queue depth");
     assert!(is_full(&endpoint), "ipc: full queue not reported");
-    assert_eq!(recv(&endpoint), [1, 2, 3, 4], "ipc: first message");
-    assert_eq!(recv(&endpoint), [5, 6, 7, 8], "ipc: second message");
+    assert_eq!(recv(&endpoint).words, [1, 2, 3, 4], "ipc: first message");
+    assert_eq!(recv(&endpoint).words, [5, 6, 7, 8], "ipc: second message");
     assert_eq!(endpoint.queued(), 0, "ipc: drained queue");
     println!("    ipc    : ok (queue)");
 }
