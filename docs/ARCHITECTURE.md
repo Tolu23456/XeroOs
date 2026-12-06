@@ -1,0 +1,158 @@
+# xero architecture
+
+xero is a capability-based microkernel operating system written in Rust.
+It borrows the parts of Linux and macOS that are worth borrowing — Linux's
+"everything is a file" surface and POSIX/Linux compatibility, macOS's Mach
+ports, launchd-style service supervision, and user-space drivers — and
+rejects the parts that make a crash take the whole machine down.
+
+## The three orders
+
+These are constitutional invariants, not goals. Every subsystem is judged by
+whether it preserves them.
+
+| Order | Name | The rule | Enforced by |
+|-------|------|----------|-------------|
+| I | **Yield** | Nothing may refuse to be stopped or detached. | Preemptible kernel, bounded teardown, job trees |
+| II | **Bound** | Nothing may take more than its share. | Job budgets, region quotas, reserved system pool |
+| III | **Consent** | Nothing may touch what it was not given. | Capability handles, rights, revocation |
+
+They are load-bearing for each other:
+
+- Yield without Bound fails: a process that exhausted memory cannot be killed,
+  because the killer needs memory too.
+- Bound without Consent fails: a process can tamper with another's accounting.
+- Consent without Yield fails: a process can hold a granted resource forever.
+
+### Order I — Yield
+
+1. **Bounded kill:** any process terminates within `T_kill = 250 ms`,
+   regardless of what it is doing. No syscall may block forever; all waits are
+   interruptible and timeout-bounded.
+2. **Bounded detach:** the window close action is a control-plane operation
+   handled by the supervisor. It works even when the application's event loop
+   is frozen.
+3. **Tree semantics:** kill targets a *job* (application + children), never a
+   lone pid. Orphans cannot outlive their tree's budget.
+4. **Escalation ladder:** ask (grace) → freeze (stop CPU, keep memory) → kill
+   (reclaim everything) → force (kernel reclaims without cooperation).
+5. **Preallocated teardown:** the kill path needs no allocation. A reserved
+   pool guarantees the supervisor can always act.
+
+### Order II — Bound
+
+- Every process lives in a **Region**: an address space, a declared size
+  (min/soft/hard), a trust label, and its handles.
+- Every process belongs to exactly one **Job**: the budget unit. A job is a tree
+  of regions (an application).
+- Every page, handle, thread, and I/O operation is charged to its job.
+- The **reserved system pool** (kernel, supervisor, compositor, input, storage)
+  cannot be consumed by user jobs.
+- **Latency classes:** input and compositor are deadline-scheduled; drivers are
+  bounded-work real-time; applications are weighted fair-share.
+- **Pressure ladder:** normal → warn → critical → emergency. Drop clean caches,
+  drop discardable pages, throttle, kill the largest reclaimable region in the
+  offending job, then the job itself as a last resort.
+- **Victim policy:** least-recently-focused region in the job that caused the
+  pressure. Deterministic and logged.
+
+### Order III — Consent
+
+- No ambient authority: no global pid scan, no `/proc/<pid>/mem`, no ptrace by
+  default, no device access without a handle.
+- Sharing is a handshake: request → grant of an *attenuated* handle
+  (read-only, time-limited, revocable) → handle transfer → shared memory object.
+- You may pass a weaker subset of your rights, never a stronger set.
+- Revocation is immediate; every grant is logged and visible.
+
+## Kernel objects
+
+The kernel implements a small set of object types. Everything else is a
+user-space service.
+
+| Object | Purpose |
+|--------|---------|
+| `AddressSpace` | A page table root |
+| `Thread` | A schedulable execution context |
+| `Endpoint` | A message queue with rights (Mach-style port) |
+| `MemoryObject` | Refcounted physical pages that can be mapped zero-copy |
+| `Channel` | Paired shared-memory rings for bulk data |
+| `Timer` | One-shot or periodic deadline |
+| `Device` | An MMIO/IRQ/DMA grant |
+| `File` | A handle to a file-server object |
+| `Job` | A budget tree: quotas, accounting, kill scope |
+| `Domain` | An isolated component: address space + handles + namespace |
+
+Objects are referenced only through **handles** in a per-domain table. A handle
+is `index:16 | generation:16`; rights are a bitflag set. There is no global
+name for an object other than the namespace entry that a service chooses to
+publish.
+
+## Boot path
+
+1. QEMU's multiboot loader enters the 32-bit stage-1 image
+   (`boot/boot32.S`) at 0x10000 with paging off.
+2. Stage 1 copies the embedded flat 64-bit payload to 1 MiB, builds a 1 GiB
+   identity map with 2 MiB pages, enables PAE + long mode + paging, loads a
+   64-bit GDT, and jumps to the payload entry.
+3. `kernel/entry64.S` loads the flat data segments, switches to its own stack,
+   clears `.bss`, enables SSE, and calls the Rust `kernel_main`.
+4. `kernel_main` brings up serial, then memory, interrupts, scheduling.
+5. Later: ACPI parsing, frame allocator, per-domain page tables, IPC, and the
+   first user-space `init`.
+
+## Isolation invariants (tested, not promised)
+
+Each invariant has a negative test in the boot harness:
+
+1. A domain cannot map memory without a `MAP` right on a `MemoryObject`.
+2. A domain cannot send to an endpoint without `SEND`.
+3. A domain cannot exceed its memory quota; allocation fails inside the
+   offender, never elsewhere.
+4. A domain cannot starve another; the scheduler enforces quotas.
+5. The kernel never dereferences an unvalidated user pointer.
+6. Device MMIO is mapped only into the owning driver domain.
+
+## Service model
+
+User space is a supervisor tree. `init` owns the manifest and the namespace
+root; services are started on demand and restarted on failure. Services are
+**crash-only**: there is no graceful shutdown path, only kill-and-restart.
+State that must survive lives in a memory object or a journal, never in a
+shutdown hook.
+
+## Files, integrity, and "everything is a file"
+
+- **Interface uniformity:** `open/read/write/ioctl/seek/mmap` work on files,
+  devices, services, and memory objects alike.
+- **No ambient reachability:** names resolve through a per-process namespace to
+  handles, and the owning server enforces rights.
+- **System integrity:** the base image is read-only and signed. Updates are
+  atomic A/B with rollback. The running system cannot be mutated, only
+  superseded.
+- **User data is reversible:** the filesystem is copy-on-write, versioned, and
+  snapshotted. Deleting a name does not destroy content until garbage
+  collection.
+
+## Efficiency targets
+
+| Path | Target |
+|------|--------|
+| syscall | 50–150 ns |
+| IPC round-trip | 0.5–1 µs |
+| context switch | 1–3 µs |
+| page fault | 1–2 µs |
+| small open+read+close | 5–10 µs |
+
+Measured against Linux on the same VM from M3 onward. No benchmark, no claim.
+
+## Compatibility roadmap
+
+1. Native xero ABI (fastest).
+2. POSIX library layer (`libxero`).
+3. Linux syscall personality for real Linux ELF binaries.
+
+## Non-goals (for now)
+
+A desktop UI, GPU acceleration, audio, printing, and multi-user accounts.
+The compositor is a later service, not part of the kernel.

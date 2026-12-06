@@ -1,0 +1,47 @@
+KERNEL_ELF := target/x86_64-xero/debug/xero-kernel
+
+BUILD      := build
+PAYLOAD    := $(BUILD)/kernel64.bin
+BOOT_OBJ   := $(BUILD)/boot32.o
+BOOT_ELF   := $(BUILD)/xero-boot.elf
+
+ACCEL ?= $(shell test -w /dev/kvm && echo kvm || echo tcg)
+CPUFLAG := $(if $(filter kvm,$(ACCEL)),-cpu host,-cpu max)
+
+QEMU := qemu-system-x86_64
+QEMUFLAGS := -machine q35 -m 512M -smp 2 -display none -monitor none -no-reboot
+
+.PHONY: all build kernel payload run test clean
+
+all: build
+
+build: $(BOOT_ELF)
+
+kernel:
+	cargo build
+
+payload: $(PAYLOAD)
+
+$(PAYLOAD): kernel
+	@mkdir -p $(BUILD)
+	objcopy -O binary $(KERNEL_ELF) $(PAYLOAD)
+
+$(BOOT_OBJ): boot/boot32.S boot/boot32.ld $(PAYLOAD)
+	@mkdir -p $(BUILD)
+	cd $(BUILD) && gcc -m32 -c ../boot/boot32.S -o boot32.o
+
+$(BOOT_ELF): $(BOOT_OBJ) boot/boot32.ld
+	ld -m elf_i386 -T boot/boot32.ld -o $(BOOT_ELF) $(BOOT_OBJ)
+
+run: $(BOOT_ELF)
+	$(QEMU) $(QEMUFLAGS) -accel $(ACCEL) $(CPUFLAG) -serial stdio -kernel $(BOOT_ELF)
+
+test: $(BOOT_ELF)
+	@rm -f serial.log
+	@timeout 10 $(QEMU) $(QEMUFLAGS) -accel $(ACCEL) $(CPUFLAG) -serial file:serial.log -kernel $(BOOT_ELF) || true
+	@cat serial.log
+	@grep -q "xero: alive" serial.log && echo "PASS: xero booted" || (echo "FAIL: no boot" && exit 1)
+
+clean:
+	cargo clean
+	rm -rf $(BUILD) serial.log

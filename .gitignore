@@ -1,0 +1,4 @@
+target/
+build/
+serial.log
+*.o
