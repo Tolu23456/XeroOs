@@ -2,8 +2,10 @@
  * xero 64-bit entry.
  *
  * Reached by the 32-bit multiboot stub after it has enabled long mode and
- * installed an identity map for the first 1 GiB. The stub jumps to 0x100000
- * (the start of this payload) with the multiboot handoff in edi/esi.
+ * installed both a low identity map and the higher-half kernel map. The stub
+ * jumps to the payload's physical alias at 0x100000; the first thing this code
+ * does is jump to its linked higher-half address so every later absolute
+ * reference and return address is a kernel address.
  */
 
 .intel_syntax noprefix
@@ -18,6 +20,13 @@ _start:
     mov r12d, edi
     mov r13d, esi
 
+    /* Move the instruction pointer from the physical alias to the linked
+       higher-half address. `offset` emits a 64-bit immediate, so this works
+       even though the two addresses are more than 2 GiB apart. */
+    mov rax, offset .Lhigher
+    jmp rax
+
+.Lhigher:
     /* the stub's 64-bit GDT is still loaded */
     mov ax, 0x10
     mov ds, ax
@@ -26,14 +35,15 @@ _start:
     mov gs, ax
     mov ss, ax
 
-    /* temporary stack lives in .bss */
-    mov esp, offset boot_stack_top
+    /* temporary stack lives in .bss; RIP-relative keeps it correct once the
+       kernel runs from the higher half */
+    lea rsp, [rip + boot_stack_top]
     xor ebp, ebp
 
     /* zero .bss (stack, Rust statics) */
-    mov edi, offset __bss_start
-    mov ecx, offset __bss_end
-    sub ecx, edi
+    lea rdi, [rip + __bss_start]
+    lea rcx, [rip + __bss_end]
+    sub rcx, rdi
     xor eax, eax
     rep stosb
 

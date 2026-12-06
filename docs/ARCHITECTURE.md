@@ -92,35 +92,48 @@ publish.
 
 1. QEMU's multiboot loader enters the 32-bit stage-1 image
    (`boot/boot32.S`) at 0x10000 with paging off.
-2. Stage 1 copies the embedded flat 64-bit payload to 1 MiB, builds a 1 GiB
-   identity map with 2 MiB pages, enables PAE + long mode + paging, loads a
-   64-bit GDT, and jumps to the payload entry.
-3. `kernel/entry64.S` loads the flat data segments, switches to its own stack,
-   clears `.bss`, enables SSE, and calls the Rust `kernel_main`.
-4. `kernel_main` brings up serial, then memory, the IDT, the scheduler, the
-   timer, and the second CPU.
+2. Stage 1 copies the embedded flat 64-bit payload to 1 MiB and builds two
+   mappings of the first 1 GiB with 2 MiB pages: a bootstrap identity map and
+   the higher-half kernel map at `0xFFFFFFFF80000000`. It enables PAE + long
+   mode + paging, loads a 64-bit GDT, and jumps to the payload's physical
+   entry at `0x100000`.
+3. `kernel/entry64.S` immediately jumps to its linked higher-half address,
+   loads the flat data segments, switches to its own stack with RIP-relative
+   addressing, clears `.bss`, enables SSE, and calls the Rust `kernel_main`.
+4. `kernel_main` proves it is running high, then brings up serial, memory, the
+   IDT, the scheduler, the timer, and the second CPU.
 5. Later: ACPI parsing, per-domain page tables, IPC, and the first user-space
    `init`.
 
 ## Memory (M1)
 
 - **Frames:** a bitmap over 4 KiB frames covers up to 4 GiB, but only frames
-  below the 1 GiB identity map are handed out. Frames outside the firmware's
-  available ranges, and everything below `__bss_end` (kernel image, stage 1,
-  multiboot info, heap, bitmap, page tables), are reserved at boot. Every
-  allocated frame is zeroed before it is returned.
-- **Paging:** four-level x86_64 tables live in `.bss` and identity-map the first
-  1 GiB with 2 MiB pages. `map_page` and `unmap_page` split huge pages on demand
-  and allocate page tables from the frame allocator. `invlpg` keeps the TLB
-  coherent; splitting reloads CR3.
+  below the 1 GiB direct map are handed out. Frames outside the firmware's
+  available ranges, and everything below the physical end of the kernel image
+  (stage 1, multiboot info, heap, bitmap, page tables), are reserved at boot.
+  Every allocated frame is zeroed through the direct map before it is returned.
+- **Paging:** four-level x86_64 tables live in `.bss`. PML4[511] maps the first
+  1 GiB at `KERNEL_BASE = 0xFFFFFFFF80000000` with 2 MiB pages; PML4[0] keeps a
+  bootstrap identity map for the AP trampoline, sharing the same page
+  directory. `map_page` and `unmap_page` split huge pages on demand and
+  allocate page tables from the frame allocator. Entries store physical
+  addresses; `phys_to_virt`/`virt_to_phys` bridge to the direct map. `invlpg`
+  keeps the TLB coherent; splitting reloads CR3.
+- **Higher half:** the kernel is linked at `0xFFFFFFFF80100000`. The 64-bit
+  entry starts at its physical alias, then jumps to the linked address before
+  touching absolute data. The target uses LLVM's `kernel` code model, so static
+  addresses are sign-extended 32-bit relocations covering the top 2 GiB.
 - **Heap:** a 1 MiB first-fit free list over a static arena, behind a spinlock
   and exposed as `#[global_allocator]`, so `alloc`, `Vec`, and `Box` work in the
   kernel.
 - **Boot self-tests:** distinct zeroed frames and reuse after free; map/unmap a
-  fresh frame at 1 GiB; split the last 2 MiB identity page and remap one 4 KiB
-  page; `Vec` push/read through the heap.
+  fresh frame at 1 GiB; split the last 2 MiB of the low mapping and remap one
+  4 KiB page; `Vec` push/read through the heap; assert `kernel_main` runs above
+  `KERNEL_BASE`.
 
-The higher-half switch and per-domain page tables arrive with M4.
+Per-domain page tables arrive with M4. The low identity map is a bootstrap
+artifact for AP bring-up and can be dropped once AP startup hands off through
+the higher half.
 
 ## Interrupts and time (M2)
 

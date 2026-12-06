@@ -37,6 +37,16 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         panic!("bad multiboot magic: {magic:#010x}");
     }
 
+    // The 64-bit entry jumps from its physical alias to the linked higher-half
+    // address. If this fails, every later absolute reference would be suspect.
+    let here = kernel_main as *const () as usize;
+    assert!(
+        here >= memory::KERNEL_BASE,
+        "kernel is not running from the higher half"
+    );
+    println!("  kernel base     : {:#018x}", memory::KERNEL_BASE);
+    println!("  running at      : {here:#018x}");
+
     memory::init(mbi);
 
     // Interrupts stay disabled through scheduler and AP bring-up. The timer is

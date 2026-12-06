@@ -11,6 +11,21 @@ pub use paging::{map_page, pml4_phys, translate, unmap_page, WRITABLE};
 
 use multiboot::MultibootInfo;
 
+/// Base of the kernel's higher-half direct map. Physical address `p` is also
+/// visible at `KERNEL_BASE + p`, and the kernel image is linked at
+/// `KERNEL_BASE + 1 MiB`.
+pub const KERNEL_BASE: usize = 0xFFFF_FFFF_8000_0000;
+
+/// Map a physical address into the kernel's direct map.
+pub const fn phys_to_virt(phys: usize) -> usize {
+    KERNEL_BASE + phys
+}
+
+/// Recover the physical address of a direct-map (or kernel-image) pointer.
+pub const fn virt_to_phys(virt: usize) -> usize {
+    virt - KERNEL_BASE
+}
+
 /// Bring up memory, in dependency order, then prove it works.
 pub fn init(mbi_addr: u32) {
     // SAFETY: the boot stub hands us the multiboot info pointer it received.
@@ -44,11 +59,12 @@ fn self_test() {
     let a = alloc_frame().expect("frame self-test: alloc a");
     let b = alloc_frame().expect("frame self-test: alloc b");
     assert_ne!(a, b, "frame self-test: duplicate frame");
-    // SAFETY: both frames are identity-mapped and owned by us.
+    // SAFETY: both frames are reachable through the direct map and owned by us.
+    let a_virt = phys_to_virt(a) as *mut u64;
     unsafe {
-        assert_eq!(core::ptr::read_volatile(a as *const u64), 0);
-        core::ptr::write_volatile(a as *mut u64, 0xDEAD_BEEF_DEAD_BEEF);
-        assert_eq!(core::ptr::read_volatile(a as *const u64), 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(core::ptr::read_volatile(a_virt), 0);
+        core::ptr::write_volatile(a_virt, 0xDEAD_BEEF_DEAD_BEEF);
+        assert_eq!(core::ptr::read_volatile(a_virt), 0xDEAD_BEEF_DEAD_BEEF);
     }
     free_frame(a);
     free_frame(b);

@@ -14,8 +14,8 @@ pub const FRAME_SIZE: usize = 4096;
 /// The bitmap can describe up to 4 GiB of physical memory.
 pub const MAX_PHYS: usize = 4 * 1024 * 1024 * 1024;
 
-/// The boot stub identity-maps the first 1 GiB. Until the higher-half switch
-/// (M4), frames above this limit cannot be addressed by the kernel.
+/// The kernel's direct map covers the first 1 GiB of physical memory. Frames
+/// above this limit cannot be addressed until the map grows.
 pub const IDENTITY_LIMIT: usize = 1 << 30;
 
 const FRAME_COUNT: usize = MAX_PHYS / FRAME_SIZE;
@@ -25,11 +25,11 @@ extern "C" {
     static __bss_end: u8;
 }
 
-/// The first address past the kernel image (including `.bss`).
+/// The first physical address past the kernel image (including `.bss`).
 pub fn kernel_end() -> usize {
     // SAFETY: `__bss_end` is defined by the linker script; taking its address
     // does not read memory.
-    core::ptr::addr_of!(__bss_end) as usize
+    crate::memory::virt_to_phys(core::ptr::addr_of!(__bss_end) as usize)
 }
 
 fn align_up(value: usize, align: usize) -> usize {
@@ -160,10 +160,10 @@ pub fn init(mbi: &MultibootInfo) {
 /// Allocate one zeroed 4 KiB frame. Returns its physical address.
 pub fn alloc_frame() -> Option<usize> {
     let addr = ALLOCATOR.lock().alloc()?;
-    // SAFETY: the allocator only returns frames below IDENTITY_LIMIT, which the
-    // boot page tables map one-to-one.
+    // SAFETY: the allocator only returns frames below IDENTITY_LIMIT, and the
+    // direct map exposes every physical frame below it.
     unsafe {
-        core::ptr::write_bytes(addr as *mut u8, 0, FRAME_SIZE);
+        core::ptr::write_bytes(crate::memory::phys_to_virt(addr) as *mut u8, 0, FRAME_SIZE);
     }
     Some(addr)
 }

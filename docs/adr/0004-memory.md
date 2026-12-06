@@ -42,7 +42,8 @@ Two rules follow:
 
 ## Consequences
 
-- `IDENTITY_LIMIT = 1 GiB` is a hard boundary until the higher-half switch.
+- `IDENTITY_LIMIT = 1 GiB` remains the direct-map boundary; ADR-0007 added the
+  higher-half mapping but did not enlarge the mapped physical window.
 - Page-table frames are not reclaimed when a table becomes empty yet.
 - Heap allocations with alignment greater than 16 bytes fail; the slab
   allocator will lift this.

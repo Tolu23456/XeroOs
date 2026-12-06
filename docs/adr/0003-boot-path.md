@@ -45,9 +45,10 @@ Adopt **C**.
 
 ## Consequences
 
-- The kernel is currently linked at 1 MiB and runs on its identity map. A
-  higher-half kernel will require either a proper bootloader (Limine/UEFI) or a
-  linker-script change plus early remapping; that is a deliberate later step.
+- The kernel was originally linked at 1 MiB and ran on its identity map.
+  ADR-0007 completes the higher-half move with the same hand-rolled stub: a
+  linker-script change, an extra bootstrap mapping, and an early jump to the
+  linked address.
 - `make build` is a small pipeline: `cargo build` → `objcopy` → assemble stage 1
   → link stage 1.
 - The boot path is fully visible and debuggable; no hidden firmware magic.

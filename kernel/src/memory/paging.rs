@@ -1,22 +1,25 @@
 //! 4-level x86_64 paging.
 //!
-//! The kernel owns a small root table in `.bss` that identity-maps the first
-//! 1 GiB with 2 MiB huge pages. `map_page` and `unmap_page` split huge pages on
-//! demand and allocate page tables from the frame allocator.
+//! The kernel owns a small root table in `.bss`. It maps the first 1 GiB of
+//! physical memory twice with 2 MiB huge pages: once at the higher-half base
+//! (`KERNEL_BASE`) where the kernel image is linked, and once as a bootstrap
+//! identity map for low-memory structures such as the AP trampoline. Both
+//! mappings share one page directory. `map_page` and `unmap_page` split huge
+//! pages on demand and allocate page tables from the frame allocator.
 //!
-//! Because the kernel still runs on its identity map, every table frame is
-//! directly addressable at its physical address.
+//! Page-table entries always hold physical addresses; code reaches the tables
+//! through the direct map, so `next_table` converts with `phys_to_virt`.
 //!
-//! M3 serialises page-table walks with a spinlock. The lock also disables
-//! interrupts, so a timer tick cannot preempt a thread in the middle of a walk.
-//! TLB shootdown for other CPUs is still a later concern: M3 only adds mappings
-//! before an AP starts using them.
-
-static PAGING: SpinLock<()> = SpinLock::new(());
+//! The paging lock disables interrupts, so a timer tick cannot preempt a thread
+//! in the middle of a walk. TLB shootdown for other CPUs is still a later
+//! concern: the kernel only adds mappings before an AP starts using them.
 
 use crate::arch::x86_64::{invlpg, read_cr3, write_cr3};
 use crate::memory::frame;
+use crate::memory::{phys_to_virt, virt_to_phys};
 use crate::sync::SpinLock;
+
+static PAGING: SpinLock<()> = SpinLock::new(());
 
 pub const PRESENT: u64 = 1 << 0;
 pub const WRITABLE: u64 = 1 << 1;
@@ -39,7 +42,8 @@ impl PageTable {
 }
 
 static mut PML4: PageTable = PageTable::zeroed();
-static mut PDPT: PageTable = PageTable::zeroed();
+static mut PDPT_LO: PageTable = PageTable::zeroed();
+static mut PDPT_HI: PageTable = PageTable::zeroed();
 static mut PD: PageTable = PageTable::zeroed();
 
 unsafe fn pml4() -> *mut PageTable {
@@ -48,21 +52,33 @@ unsafe fn pml4() -> *mut PageTable {
 }
 
 /// Install the kernel's own page tables.
+///
+/// PML4[511] is the higher-half kernel/direct map; PML4[0] keeps a bootstrap
+/// identity map for low memory. Both PDPTs point at the same 1 GiB page
+/// directory, so splitting a huge page updates both aliases consistently.
 pub fn init() {
     unsafe {
         let pml4 = core::ptr::addr_of_mut!(PML4);
-        let pdpt = core::ptr::addr_of_mut!(PDPT);
+        let pdpt_lo = core::ptr::addr_of_mut!(PDPT_LO);
+        let pdpt_hi = core::ptr::addr_of_mut!(PDPT_HI);
         let pd = core::ptr::addr_of_mut!(PD);
 
-        (*pml4).entries[0] = pdpt as u64 | PRESENT | WRITABLE;
-        (*pdpt).entries[0] = pd as u64 | PRESENT | WRITABLE;
+        let pml4_phys = virt_to_phys(pml4 as usize) as u64;
+        let pdpt_lo_phys = virt_to_phys(pdpt_lo as usize) as u64;
+        let pdpt_hi_phys = virt_to_phys(pdpt_hi as usize) as u64;
+        let pd_phys = virt_to_phys(pd as usize) as u64;
+
+        (*pml4).entries[0] = pdpt_lo_phys | PRESENT | WRITABLE;
+        (*pml4).entries[511] = pdpt_hi_phys | PRESENT | WRITABLE;
+        (*pdpt_lo).entries[0] = pd_phys | PRESENT | WRITABLE;
+        (*pdpt_hi).entries[510] = pd_phys | PRESENT | WRITABLE;
 
         for i in 0..512 {
             (*pd).entries[i] = (i as u64 * 0x20_0000) | PRESENT | WRITABLE | HUGE;
         }
 
         // Switch to the kernel tables. This also flushes the TLB.
-        write_cr3(pml4 as u64);
+        write_cr3(pml4_phys);
     }
 }
 
@@ -71,20 +87,20 @@ unsafe fn next_table(
     index: usize,
     create: bool,
 ) -> Option<*mut PageTable> {
-    // SAFETY: `table` points at a valid page table in identity-mapped memory.
+    // SAFETY: `table` points at a valid page table reached through the direct map.
     unsafe {
         let entry = (*table).entries[index];
         if entry & PRESENT != 0 {
             if entry & HUGE != 0 {
                 return None;
             }
-            return Some((entry & ADDR_MASK) as *mut PageTable);
+            return Some(phys_to_virt((entry & ADDR_MASK) as usize) as *mut PageTable);
         }
         if !create {
             return None;
         }
         let frame = frame::alloc_frame()?;
-        let next = frame as *mut PageTable;
+        let next = phys_to_virt(frame) as *mut PageTable;
         // `alloc_frame` returns a zeroed frame, so the table starts empty.
         (*table).entries[index] = frame as u64 | PRESENT | WRITABLE;
         Some(next)
@@ -103,7 +119,7 @@ unsafe fn split_huge(pd: *mut PageTable, index: usize) {
         let base = entry & ADDR_MASK;
         let flags = entry & FLAG_MASK & !HUGE;
         let frame = frame::alloc_frame().expect("out of frames while splitting a huge page");
-        let pt = frame as *mut PageTable;
+        let pt = phys_to_virt(frame) as *mut PageTable;
 
         for i in 0..512 {
             (*pt).entries[i] = (base + (i as u64) * 4096) | flags;
@@ -115,10 +131,9 @@ unsafe fn split_huge(pd: *mut PageTable, index: usize) {
     }
 }
 
-/// Physical address of the kernel's PML4. The kernel is identity mapped, so
-/// this is also the virtual address of the table.
+/// Physical address of the kernel's PML4, for `CR3` and the AP trampoline.
 pub fn pml4_phys() -> usize {
-    core::ptr::addr_of!(PML4) as usize
+    virt_to_phys(core::ptr::addr_of!(PML4) as usize)
 }
 
 /// Map one 4 KiB page. `virt` and `phys` must be 4 KiB aligned.
@@ -190,7 +205,7 @@ pub fn translate(virt: usize) -> Option<usize> {
             return None;
         }
 
-        let pdpt = (e4 & ADDR_MASK) as *const PageTable;
+        let pdpt = phys_to_virt((e4 & ADDR_MASK) as usize) as *const PageTable;
         let e3 = (*pdpt).entries[(virt >> 30) & 0x1FF];
         if e3 & PRESENT == 0 {
             return None;
@@ -199,7 +214,7 @@ pub fn translate(virt: usize) -> Option<usize> {
             return Some((e3 & ADDR_MASK) as usize | (virt & 0x3FFF_FFFF));
         }
 
-        let pd = (e3 & ADDR_MASK) as *const PageTable;
+        let pd = phys_to_virt((e3 & ADDR_MASK) as usize) as *const PageTable;
         let e2 = (*pd).entries[(virt >> 21) & 0x1FF];
         if e2 & PRESENT == 0 {
             return None;
@@ -208,7 +223,7 @@ pub fn translate(virt: usize) -> Option<usize> {
             return Some((e2 & ADDR_MASK) as usize | (virt & 0x1F_FFFF));
         }
 
-        let pt = (e2 & ADDR_MASK) as *const PageTable;
+        let pt = phys_to_virt((e2 & ADDR_MASK) as usize) as *const PageTable;
         let e1 = (*pt).entries[(virt >> 12) & 0x1FF];
         if e1 & PRESENT == 0 {
             return None;

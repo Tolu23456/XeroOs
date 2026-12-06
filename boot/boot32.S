@@ -75,6 +75,32 @@ _start:
     cmp ecx, 512
     jb .Lxero_pd_loop
 
+    /* PML4[511] -> high PDPT; high PDPT[510] -> high PD.
+     * This maps physical 0..1 GiB at 0xFFFFFFFF80000000, where the kernel is
+     * linked. The identity map stays so the stub can reach the payload at
+     * 0x100000 and the AP trampoline can start in low memory. */
+    mov eax, offset boot_pdpt_hi
+    or eax, 0x3
+    mov dword ptr [boot_pml4 + 511 * 8], eax
+    mov dword ptr [boot_pml4 + 511 * 8 + 4], 0
+
+    mov eax, offset boot_pd_hi
+    or eax, 0x3
+    mov dword ptr [boot_pdpt_hi + 510 * 8], eax
+    mov dword ptr [boot_pdpt_hi + 510 * 8 + 4], 0
+
+    /* PD_HI[i] = i * 2 MiB | present | writable | huge */
+    xor ecx, ecx
+.Lxero_pd_hi_loop:
+    mov eax, ecx
+    shl eax, 21
+    or eax, 0x83
+    mov dword ptr [boot_pd_hi + ecx * 8], eax
+    mov dword ptr [boot_pd_hi + ecx * 8 + 4], 0
+    inc ecx
+    cmp ecx, 512
+    jb .Lxero_pd_hi_loop
+
     /* load the 64-bit GDT (base fits in 32 bits; lgdt here reads 6 bytes) */
     lgdt [gdt64_ptr]
 
@@ -133,6 +159,10 @@ boot_pml4:
 boot_pdpt:
     .skip 4096
 boot_pd:
+    .skip 4096
+boot_pdpt_hi:
+    .skip 4096
+boot_pd_hi:
     .skip 4096
 
 /* ------------------------------------------------------------------ */
