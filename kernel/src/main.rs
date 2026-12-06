@@ -12,6 +12,7 @@ mod arch;
 mod bench;
 mod console;
 mod cpu;
+mod domain;
 mod memory;
 mod smp;
 mod sync;
@@ -55,6 +56,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     arch::x86_64::gdt::load(0);
 
     memory::init(mbi);
+    domain::self_test();
 
     // Interrupts stay disabled through scheduler and AP bring-up. The timer is
     // armed before the AP starts but is not delivered until `time::start`.

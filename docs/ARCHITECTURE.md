@@ -137,6 +137,27 @@ publish.
   4 KiB page; `Vec` push/read through the heap; assert `kernel_main` runs above
   `KERNEL_BASE`.
 
+### Domains and quotas
+
+A `Domain` is the accounting unit that per-domain page tables will hang from.
+Every user domain has a **soft** fair share and a **hard** cap, measured in
+4 KiB frames. Frames are charged when allocated and uncharged when freed, so an
+over-quota domain fails its own allocation and never drains another domain's
+memory.
+
+The soft share is enforced by reclaiming the domain's own memory. Frames are
+grouped into **regions** with a monotonic focus stamp. Before a domain crosses
+its soft share, `ensure_capacity` reclaims the least-recently-focused unpinned
+region. Pinned regions (code, stacks, page tables) are never reclaimed. If no
+region can be reclaimed, the domain may grow up to its hard cap; at the hard cap
+`alloc_frame` returns `None`. This is ADR-0002's policy applied per domain:
+under pressure, reclaim the least-recently-focused region of the job that caused
+the pressure, never another job's memory.
+
+The kernel domain is unlimited and is not charged. The boot self-test proves the
+hard cap (pinned regions make allocation fail) and the soft reclaim order (the
+colder region is freed, the warmer one survives).
+
 Per-domain page tables arrive with M4. The low identity map is gone by the end
 of boot: it exists only until the AP has left the real-mode trampoline. The
 kernel GDT and the APIC mapping both live above `KERNEL_BASE`, so interrupt
