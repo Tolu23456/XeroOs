@@ -15,9 +15,11 @@ to exchange a message without sharing memory.
 
 ### Handles
 
-- Each domain owns a fixed **handle table** of 64 entries. A handle is a
-  1-based index into that table, so zero is never valid. An entry is a `Cap`:
-  an `Arc<Object>` plus a `Rights` mask.
+- Each domain owns a fixed **handle table** of 64 entries. A handle is
+  `generation:16 | index:16`, with a 1-based index, so zero is never valid. An
+  entry is a `Cap` (an `Arc<Object>` plus a `Rights` mask) and the generation
+  it was issued with. Installing or closing a slot bumps the generation, so a
+  stale handle returns `EBADF` rather than aliasing a reused slot.
 - Rights are `SEND`, `RECV`, `GRANT`, and `CONTROL`. `GRANT` is reserved for
   handle transfer; `CONTROL` covers object lifetime operations. A syscall names
   the right it needs, and the lookup returns `EBADF` for a missing slot and
@@ -79,8 +81,8 @@ validated as a writable user range before the copy.
 ## Consequences
 
 - Handle transfer, duplication, and revocation are not implemented. `GRANT` is
-  recorded but unused; the next step is passing a handle in a message, which
-  also needs generation numbers so a stale handle cannot alias a reused slot.
+  recorded but unused. Generation tags are in place, so passing a handle in a
+  message will not let a stale value name a reused slot.
 - Messages are fixed at four words. Bulk data waits for `MemoryObject` and
   `Channel` (M6).
 - There are no reply ports, timeouts, or cancellation. A thread blocked on an

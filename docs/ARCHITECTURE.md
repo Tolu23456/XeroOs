@@ -83,11 +83,11 @@ user-space service.
 | `Job` | A budget tree: quotas, accounting, kill scope |
 | `Domain` | An isolated component: address space + handles + namespace |
 
-Objects are referenced only through **handles** in a per-domain table. Today a
-handle is a 1-based index into a 64-entry table; a generation tag is planned so
-a stale handle cannot alias a reused slot. Rights are a bitflag set. There is no
-global name for an object other than the namespace entry that a service chooses
-to publish.
+Objects are referenced only through **handles** in a per-domain table. A handle
+is `generation:16 | index:16` over a 64-entry table; the generation changes
+whenever a slot is reused, so a stale handle fails instead of aliasing the new
+object. Rights are a bitflag set. There is no global name for an object other
+than the namespace entry that a service chooses to publish.
 
 ## Boot path
 
@@ -280,10 +280,13 @@ hard-coded PM timer port, and a deadline queue.
 
 ## Capabilities and IPC (M5)
 
-- **Handles:** a domain owns a fixed 64-entry table. A handle is a 1-based
-  index; each entry pairs an `Arc<Object>` with a `Rights` mask (`SEND`, `RECV`,
-  `GRANT`, `CONTROL`). A lookup that misses returns `EBADF`; a live handle
-  without the requested right returns `EACCES`. There is no global object name.
+- **Handles:** a domain owns a fixed 64-entry table. A handle is
+  `generation:16 | index:16` with a 1-based index; each entry pairs an
+  `Arc<Object>` with a `Rights` mask (`SEND`, `RECV`, `GRANT`, `CONTROL`) and
+  the generation it was issued with. Installing or closing a slot bumps its
+  generation, so a stale handle returns `EBADF` instead of naming a reused
+  slot. A live handle without the requested right returns `EACCES`. There is no
+  global object name.
 - **Object lifetime:** closing a handle clears its slot. The object is freed
   when the last `Arc` goes away, which happens when every holding domain has
   closed it or been destroyed.

@@ -41,6 +41,35 @@ pub struct Region {
 /// Size of a domain's capability table.
 pub const MAX_HANDLES: usize = 64;
 
+/// Handles are `generation:16 | index:16`, with a 1-based index.
+const HANDLE_INDEX_MASK: u64 = 0xFFFF;
+const HANDLE_GENERATION_SHIFT: u32 = 16;
+/// Generations stay below the sign bit so a handle is always a small positive
+/// integer for user code that treats it as signed.
+const HANDLE_GENERATION_MASK: u16 = 0x7FFF;
+
+struct HandleSlot {
+    cap: Option<Cap>,
+    /// Bumped whenever the slot is installed or cleared, so a stale handle
+    /// cannot alias the next object that reuses the slot.
+    generation: u16,
+}
+
+impl HandleSlot {
+    const fn empty() -> Self {
+        Self {
+            cap: None,
+            generation: 0,
+        }
+    }
+
+    fn bump(&mut self) -> u16 {
+        let next = self.generation.wrapping_add(1) & HANDLE_GENERATION_MASK;
+        self.generation = if next == 0 { 1 } else { next };
+        self.generation
+    }
+}
+
 /// A resource-accounting domain.
 ///
 /// The kernel domain is special: it is unlimited, is never reclaimed, and does
@@ -61,7 +90,7 @@ pub struct Domain {
     /// KPTI root used in ring 3: user mappings plus the kernel trampoline.
     user_root: AtomicUsize,
     /// Capability handles. Index 0 in the table is handle 1; zero is invalid.
-    handles: SpinLock<Vec<Option<Cap>>>,
+    handles: SpinLock<Vec<HandleSlot>>,
     focus_seq: AtomicU64,
     reclaimed: AtomicUsize,
     kernel: bool,
@@ -84,7 +113,7 @@ impl Domain {
             tables: SpinLock::new(Vec::new()),
             root: AtomicUsize::new(0),
             user_root: AtomicUsize::new(0),
-            handles: SpinLock::new((0..MAX_HANDLES).map(|_| None).collect()),
+            handles: SpinLock::new((0..MAX_HANDLES).map(|_| HandleSlot::empty()).collect()),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
             kernel: false,
@@ -104,7 +133,7 @@ impl Domain {
             tables: SpinLock::new(Vec::new()),
             root: AtomicUsize::new(pml4_phys()),
             user_root: AtomicUsize::new(pml4_phys()),
-            handles: SpinLock::new((0..MAX_HANDLES).map(|_| None).collect()),
+            handles: SpinLock::new((0..MAX_HANDLES).map(|_| HandleSlot::empty()).collect()),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
             kernel: true,
@@ -136,15 +165,31 @@ impl Domain {
         self.user_root.load(Ordering::Acquire)
     }
 
+    /// Split a handle into its 1-based index and generation, or `None` if it
+    /// cannot name a slot.
+    fn decode_handle(handle: u64) -> Option<(usize, u16)> {
+        if handle >> 32 != 0 {
+            return None;
+        }
+        let index = (handle & HANDLE_INDEX_MASK) as usize;
+        if index == 0 || index > MAX_HANDLES {
+            return None;
+        }
+        Some((index - 1, (handle >> HANDLE_GENERATION_SHIFT) as u16))
+    }
+
     /// Put `object` in the first free handle slot with `rights`.
     ///
-    /// Returns the 1-based handle, or `None` when the table is full.
+    /// Returns the handle, or `None` when the table is full.
     pub fn install_cap(&self, object: Arc<crate::cap::Object>, rights: Rights) -> Option<u64> {
         let mut table = self.handles.lock();
         for (index, slot) in table.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(Cap::new(object, rights));
-                return Some(index as u64 + 1);
+            if slot.cap.is_none() {
+                let generation = slot.bump();
+                slot.cap = Some(Cap::new(object, rights));
+                let handle =
+                    ((generation as u64) << HANDLE_GENERATION_SHIFT) | (index as u64 + 1);
+                return Some(handle);
             }
         }
         None
@@ -152,14 +197,13 @@ impl Domain {
 
     /// Look up a handle and require `required` rights.
     pub fn cap(&self, handle: u64, required: Rights) -> Result<Cap, u64> {
-        if handle == 0 {
+        let (index, generation) = Self::decode_handle(handle).ok_or(EBADF)?;
+        let table = self.handles.lock();
+        let slot = table.get(index).ok_or(EBADF)?;
+        let cap = slot.cap.as_ref().ok_or(EBADF)?;
+        if slot.generation != generation {
             return Err(EBADF);
         }
-        let table = self.handles.lock();
-        let cap = table
-            .get((handle - 1) as usize)
-            .and_then(Option::as_ref)
-            .ok_or(EBADF)?;
         if !cap.allows(required) {
             return Err(EACCES);
         }
@@ -168,17 +212,19 @@ impl Domain {
 
     /// Drop a handle. Returns whether it named a live capability.
     pub fn close_cap(&self, handle: u64) -> bool {
-        if handle == 0 {
+        let Some((index, generation)) = Self::decode_handle(handle) else {
+            return false;
+        };
+        let mut table = self.handles.lock();
+        let Some(slot) = table.get_mut(index) else {
+            return false;
+        };
+        if slot.cap.is_none() || slot.generation != generation {
             return false;
         }
-        let mut table = self.handles.lock();
-        match table.get_mut((handle - 1) as usize) {
-            Some(slot) if slot.is_some() => {
-                *slot = None;
-                true
-            }
-            _ => false,
-        }
+        slot.cap = None;
+        slot.bump();
+        true
     }
 
     /// Allocate a page-table frame and remember it for teardown.
@@ -590,6 +636,43 @@ pub fn self_test() {
         before,
         "domain: teardown leaked frames"
     );
+
+    // Handles: a stale handle must not alias the next object that reuses the
+    // slot, and a live handle must still enforce its rights mask.
+    let handles = Domain::new(13, "handles", 8, 8);
+    let object = Arc::new(crate::cap::Object::Endpoint(crate::ipc::Endpoint::new(1)));
+    let first = handles
+        .install_cap(object.clone(), Rights::SEND)
+        .expect("handles: install");
+    assert_eq!(first & HANDLE_INDEX_MASK, 1, "handles: first index");
+    assert!(handles.cap(first, Rights::SEND).is_ok(), "handles: lookup");
+    assert_eq!(
+        handles.cap(first, Rights::RECV).err(),
+        Some(EACCES),
+        "handles: rights were not enforced"
+    );
+    assert!(handles.close_cap(first), "handles: close");
+    assert_eq!(
+        handles.cap(first, Rights::SEND).err(),
+        Some(EBADF),
+        "handles: closed handle still valid"
+    );
+    let second = handles
+        .install_cap(object, Rights::RECV)
+        .expect("handles: reinstall");
+    assert_eq!(second & HANDLE_INDEX_MASK, 1, "handles: slot was not reused");
+    assert_ne!(first, second, "handles: generation did not change");
+    assert_eq!(
+        handles.cap(first, Rights::SEND).err(),
+        Some(EBADF),
+        "handles: stale handle aliased a reused slot"
+    );
+    assert!(
+        handles.cap(second, Rights::RECV).is_ok(),
+        "handles: new handle rejected"
+    );
+    handles.destroy();
+    println!("    handles: ok");
 
     a.destroy();
     b.destroy();
