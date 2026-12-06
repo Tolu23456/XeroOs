@@ -31,6 +31,8 @@ pub const PRESENT: u64 = 1 << 0;
 pub const WRITABLE: u64 = 1 << 1;
 pub const USER: u64 = 1 << 2;
 pub const HUGE: u64 = 1 << 7;
+/// No-execute; only meaningful once `EFER.NXE` is set.
+pub const NX: u64 = 1 << 63;
 
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const FLAG_MASK: u64 = 0xFFF;

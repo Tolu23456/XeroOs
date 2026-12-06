@@ -16,6 +16,152 @@ pub fn halt_loop() -> ! {
     }
 }
 
+/// `IA32_EFER`: extended feature enable register.
+const IA32_EFER: u32 = 0xC000_0080;
+const EFER_NXE: u64 = 1 << 11;
+
+/// Read CR0.
+pub fn read_cr0() -> u64 {
+    let value: u64;
+    // SAFETY: reading a control register has no side effects.
+    unsafe {
+        asm!("mov {}, cr0", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// Write CR0.
+///
+/// # Safety
+/// `value` must keep paging, protected mode, and the required arithmetic
+/// features enabled.
+pub unsafe fn write_cr0(value: u64) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        asm!("mov cr0, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Read CR4.
+pub fn read_cr4() -> u64 {
+    let value: u64;
+    // SAFETY: reading a control register has no side effects.
+    unsafe {
+        asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// Write CR4.
+///
+/// # Safety
+/// `value` must keep the features the kernel depends on (PAE, SSE state) and
+/// may only set bits the CPU reports in CPUID.
+pub unsafe fn write_cr4(value: u64) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        asm!("mov cr4, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// CPUID leaf/subleaf. Returns `(EAX, EBX, ECX, EDX)`.
+pub fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+    let eax: u32;
+    let ebx: u32;
+    let ecx: u32;
+    let edx: u32;
+    // SAFETY: CPUID is always available on x86_64. RBX is saved and restored
+    // around the instruction because LLVM may use it for its own purposes.
+    unsafe {
+        asm!(
+            "mov r8, rbx",
+            "cpuid",
+            "xchg r8, rbx",
+            "mov {out_ebx:e}, r8d",
+            out_ebx = out(reg) ebx,
+            inout("eax") leaf => eax,
+            inout("ecx") subleaf => ecx,
+            out("edx") edx,
+            out("r8") _,
+            options(nostack, preserves_flags)
+        );
+    }
+    (eax, ebx, ecx, edx)
+}
+
+/// Optional protection features this CPU supports.
+#[derive(Clone, Copy)]
+pub struct Features {
+    pub nx: bool,
+    pub smep: bool,
+    pub smap: bool,
+}
+
+/// Query NX, SMEP, and SMAP support.
+pub fn features() -> Features {
+    let (max_basic, _, _, _) = cpuid(0, 0);
+    let (max_extended, _, _, _) = cpuid(0x8000_0000, 0);
+
+    let nx = max_extended >= 0x8000_0001 && (cpuid(0x8000_0001, 0).3 >> 20) & 1 != 0;
+
+    let (smep, smap) = if max_basic >= 7 {
+        let ebx = cpuid(7, 0).1;
+        (((ebx >> 7) & 1) != 0, ((ebx >> 20) & 1) != 0)
+    } else {
+        (false, false)
+    };
+
+    Features { nx, smep, smap }
+}
+
+/// Turn on the protection features this CPU supports.
+///
+/// `CR0.WP` makes supervisor writes respect read-only PTEs, `EFER.NXE` makes
+/// bit 63 a no-execute bit, and `CR4.SMEP`/`CR4.SMAP` stop the kernel from
+/// executing or reading user pages. SMEP and SMAP are optional; the caller gets
+/// the supported set back so it can report it.
+pub fn enable_hardening() -> Features {
+    let features = features();
+
+    // SAFETY: every bit set here was reported by CPUID, and WP/NXE do not
+    // change the existing mappings' meaning until a page opts in.
+    unsafe {
+        let cr0 = read_cr0();
+        write_cr0(cr0 | (1 << 16)); // WP
+
+        if features.nx {
+            let efer = rdmsr(IA32_EFER);
+            wrmsr(IA32_EFER, efer | EFER_NXE);
+        }
+
+        let mut cr4 = read_cr4();
+        if features.smep {
+            cr4 |= 1 << 20;
+        }
+        if features.smap {
+            cr4 |= 1 << 21;
+        }
+        write_cr4(cr4);
+
+        assert_eq!(read_cr0() & (1 << 16), 1 << 16, "CR0.WP did not stick");
+        if features.nx {
+            assert_eq!(
+                rdmsr(IA32_EFER) & EFER_NXE,
+                EFER_NXE,
+                "EFER.NXE did not stick"
+            );
+        }
+        if features.smep {
+            assert!(read_cr4() & (1 << 20) != 0, "CR4.SMEP did not stick");
+        }
+        if features.smap {
+            assert!(read_cr4() & (1 << 21) != 0, "CR4.SMAP did not stick");
+        }
+    }
+
+    features
+}
+
 /// Read the current page-table root (CR3).
 pub fn read_cr3() -> u64 {
     let value: u64;

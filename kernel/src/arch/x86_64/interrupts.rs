@@ -82,10 +82,17 @@ static mut IDT: [IdtEntry; 256] = [IdtEntry::zeroed(); 256];
 static mut IDT_POINTER: IdtPointer = IdtPointer { limit: 0, base: 0 };
 static BREAKPOINT_HIT: AtomicBool = AtomicBool::new(false);
 static USER_FAULTS: AtomicU64 = AtomicU64::new(0);
+static NX_FAULTS: AtomicU64 = AtomicU64::new(0);
 
 /// Faults taken from ring 3 and resolved by killing the faulting thread.
 pub fn user_faults() -> u64 {
     USER_FAULTS.load(Ordering::Relaxed)
+}
+
+/// Ring-3 faults caused by an instruction fetch from a present, no-execute
+/// page. This is the NX proof; a fetch from an unmapped page has P=0.
+pub fn nx_faults() -> u64 {
+    NX_FAULTS.load(Ordering::Relaxed)
 }
 
 extern "C" {
@@ -180,6 +187,10 @@ fn fatal_exception(frame: &InterruptFrame, vector: u64) -> ! {
     // system keeps running; the scheduler reaps the dead thread's stack.
     if frame.cs & 3 == 3 {
         USER_FAULTS.fetch_add(1, Ordering::Relaxed);
+        // P=1 and I/D=1: a fetch from a present page whose NX bit is set.
+        if vector == 14 && frame.error_code & 0x11 == 0x11 {
+            NX_FAULTS.fetch_add(1, Ordering::Relaxed);
+        }
         let cr2 = crate::arch::x86_64::read_cr2();
         crate::console::force_print(format_args!(
             "xero: user fault: {name} (vector {vector}) at rip={:#x} cr2={:#x}, killing thread\n",

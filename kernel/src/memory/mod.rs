@@ -9,7 +9,8 @@ mod paging;
 pub use frame::{alloc_frame, free_frame, kernel_end, reserve, stats};
 pub use paging::{
     copy_entry, create_root, drop_identity, map_kernel_trampoline, map_page, map_page_in,
-    map_pages, pml4_phys, translate, translate_in, unmap_page, unmap_page_in, USER, WRITABLE,
+    map_pages, pml4_phys, translate, translate_in, unmap_page, unmap_page_in, NX, USER,
+    WRITABLE,
 };
 
 use multiboot::MultibootInfo;

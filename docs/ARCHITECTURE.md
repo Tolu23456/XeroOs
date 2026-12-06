@@ -176,6 +176,24 @@ low identity map is gone by the end of boot: it exists only until the AP has
 left the real-mode trampoline. The kernel GDT and the APIC mapping both live
 above `KERNEL_BASE`, so interrupt delivery no longer depends on low memory.
 
+### Hardware hardening
+
+After the memory and domain self-tests, the BSP turns on the protection bits the
+CPU supports: `CR0.WP`, `EFER.NXE`, and `CR4.SMEP`/`CR4.SMAP`. Each AP does the
+same in `ap_entry` before it loads the IDT. `enable_hardening` asserts that
+every bit it set actually stuck.
+
+`NX` (bit 63) is set on user stacks and data and cleared on user code. The
+kernel direct map remains executable because it is built from 2 MiB huge pages
+that also cover the kernel image. A third ring-3 test jumps to its NX stack; the
+page fault has `P=1` and `I/D=1`, which the handler counts separately from the
+unmapped-page fault (`P=0`).
+
+SMEP and SMAP are optional and only enabled when CPUID reports them. With SMAP
+on, the kernel must not dereference user virtual addresses directly; a future
+syscall layer needs range validation plus `STAC`/`CLAC`. The boot self-tests
+that read user pages from ring 0 run before hardening for exactly this reason.
+
 ## Interrupts and time (M2)
 
 - **IDT:** 256 entries, each pointing at a generated assembly stub. Vectors
@@ -224,20 +242,22 @@ hard-coded PM timer port, and a deadline queue.
   top-level entry to the KPTI root. `USER` is not yet exposed to untrusted
   code; the first user threads run fixed programs in domain-owned frames.
 - **Smoke test:** each ring-3 test is spawned with its own address space. The
-  thread maps one code and one stack page into that domain, sets `RSP0`, builds
-  a ring-3 `iretq` frame on its kernel stack, switches CR3 to the KPTI root,
-  and enters user mode. The program executes `int 0x80` with `SYS_EXIT`; the
-  handler rewrites the frame to a ring-0 return on the same kernel stack, and
-  the thread exits. The domain, including its user pages and page tables, is
-  freed when the thread is reaped. This exercises the TSS stack switch,
-  `swapgs`, the CR3 pair, the DPL3 gate, and the user page-table bits end to
-  end.
+  thread maps one code page and one NX stack page into that domain, sets
+  `RSP0`, builds a ring-3 `iretq` frame on its kernel stack, switches CR3 to the
+  KPTI root, and enters user mode. The program calls `SYS_PING` (which must
+  return to user mode), then `SYS_EXIT`; the handler rewrites the frame to a
+  ring-0 return on the same kernel stack, and the thread exits. The domain,
+  including its user pages and page tables, is freed when the thread is reaped.
+  This exercises the TSS stack switch, `swapgs`, the CR3 pair, the DPL3 gate,
+  and the user page-table bits end to end.
 - **Faults kill the thread, not the kernel:** an exception whose saved CS says
   ring 3 increments a user-fault counter and calls `thread::exit` instead of
   halting. The rest of the system keeps running and the scheduler reaps the
   dead thread. Kernel-mode faults still halt. A second smoke test enters ring 3
   at an unmapped address in its own, otherwise empty domain and proves the kill
-  path; the monitor waits for the counter and reports `userfault: ok`.
+  path; the monitor waits for the counter and reports `userfault: ok`. A third
+  test jumps to an NX stack and is counted separately, so `nx: ok` proves the
+  no-execute bit is live.
 - **Reaper test:** the monitor spawns four threads that exit immediately and
   waits for the live-thread count to fall back, so the teardown path is
   exercised at runtime rather than only in the deterministic free-path check.

@@ -61,6 +61,16 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     domain::init();
     domain::self_test();
 
+    // Turn on WP, NX, and (where available) SMEP/SMAP before any user mapping
+    // exists. The self-tests above run without SMAP so they can read user pages
+    // from ring 0 to prove the CR3 switch.
+    let features = arch::x86_64::enable_hardening();
+    assert!(features.nx, "hardening: CPU lacks NX support");
+    println!(
+        "  hardening       : wp, nx, smep={}, smap={}",
+        features.smep, features.smap
+    );
+
     // Interrupts stay disabled through scheduler and AP bring-up. The timer is
     // armed before the AP starts but is not delivered until `time::start`.
     arch::x86_64::interrupts::init();
@@ -88,8 +98,13 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         domain::Domain::with_address_space(2, "ring3-fault", 64, 128)
             .expect("ring3-fault: address space"),
     );
+    let ring3_nx = Arc::new(
+        domain::Domain::with_address_space(3, "ring3-nx", 64, 128)
+            .expect("ring3-nx: address space"),
+    );
     thread::spawn_in(ring3, "ring3", sys::ring3_test, 0);
     thread::spawn_in(ring3_fault, "ring3-fault", sys::ring3_fault, 0);
+    thread::spawn_in(ring3_nx, "ring3-nx", sys::ring3_nx, 0);
 
     // The boot context is finished; idle takes over and the timer rotates the
     // workers. The monitor prints the final probes and `xero: alive`.

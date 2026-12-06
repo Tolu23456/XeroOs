@@ -154,7 +154,12 @@ pub extern "C" fn ring3_test(_arg: usize) -> ! {
         .map_region(CODE_VIRT, 1, 0, true)
         .expect("ring3: code frame")[0];
     domain
-        .map_region(STACK_VIRT, 1, crate::memory::WRITABLE, true)
+        .map_region(
+            STACK_VIRT,
+            1,
+            crate::memory::WRITABLE | crate::memory::NX,
+            true,
+        )
         .expect("ring3: stack frame");
 
     // mov eax, SYS_PING; int 0x80; mov eax, SYS_EXIT; int 0x80; jmp $
@@ -192,6 +197,37 @@ pub extern "C" fn ring3_test(_arg: usize) -> ! {
 pub extern "C" fn ring3_fault(_arg: usize) -> ! {
     const UNMAPPED: usize = 0x50_0000;
     enter_user(UNMAPPED, UNMAPPED)
+}
+
+/// Enter ring 3 with an executable code page and a no-execute stack, then jump
+/// to the stack. The instruction fetch must fault and kill the thread.
+pub extern "C" fn ring3_nx(_arg: usize) -> ! {
+    let domain = crate::thread::current_domain_ptr();
+    // SAFETY: the current thread owns this domain for its whole lifetime.
+    let domain = unsafe { &*domain };
+
+    let code = domain
+        .map_region(CODE_VIRT, 1, 0, true)
+        .expect("nx: code frame")[0];
+    domain
+        .map_region(
+            STACK_VIRT,
+            1,
+            crate::memory::WRITABLE | crate::memory::NX,
+            true,
+        )
+        .expect("nx: stack frame");
+
+    // jmp rsp
+    let program: [u8; 2] = [0xFF, 0xE4];
+    // SAFETY: the code frame belongs to this domain and is reachable through
+    // the direct map while this kernel thread still runs on the full root.
+    unsafe {
+        let dst = crate::memory::phys_to_virt(code) as *mut u8;
+        core::ptr::copy_nonoverlapping(program.as_ptr(), dst, program.len());
+    }
+
+    enter_user(CODE_VIRT, STACK_VIRT + 4096 - 16)
 }
 
 #[no_mangle]

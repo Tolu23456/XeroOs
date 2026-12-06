@@ -43,6 +43,7 @@ pub extern "C" fn ap_entry(cpu_id: u32) -> ! {
     // The trampoline's GDT lives at 0x7000. Swap it for the higher-half GDT
     // before anything can take an interrupt, and before `cpu::init` sets GS.
     crate::arch::x86_64::gdt::load(id);
+    crate::arch::x86_64::enable_hardening();
     crate::cpu::init(id);
     crate::arch::x86_64::interrupts::load();
     apic::init_ap();

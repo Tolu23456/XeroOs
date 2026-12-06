@@ -144,6 +144,19 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         println!("    userfault: FAIL");
     }
 
+    // The NX test jumps to its stack; the fetch must fault.
+    let nx_start = time::ticks();
+    while crate::arch::x86_64::interrupts::nx_faults() == 0
+        && time::ticks().wrapping_sub(nx_start) < 50
+    {
+        core::hint::spin_loop();
+    }
+    if crate::arch::x86_64::interrupts::nx_faults() > 0 {
+        println!("    nx     : ok (stack is no-execute)");
+    } else {
+        println!("    nx     : FAIL");
+    }
+
     // Spawn a batch of threads that exit at once, then wait for the reaper to
     // bring the live count back down.
     let before = thread::live_count();
