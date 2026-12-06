@@ -19,8 +19,9 @@ promise; it is an artifact.
 | M11 | Linux | Linux syscall personality, run busybox |
 | M12 | Network | virtio-net driver, TCP/IP server, sockets |
 
-**Status:** M0–M5 are complete. Capability handle transfer over endpoints is
-implemented, so M6 is partly done; memory objects and shared channels are next.
+**Status:** M0–M5 are complete. M6 is partly done: capabilities transfer over
+endpoints and `MemoryObject` pages map zero-copy into several domains. Shared
+channels (paired rings) are next.
 
 After M12: SMP scaling, IOMMU, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.

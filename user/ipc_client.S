@@ -59,6 +59,45 @@ _start:
     mov eax, 2                  /* SYS_WRITE */
     int 0x80
 
+    /* Create one shared page, map it writable, and write a tag. */
+    mov edi, 1
+    mov eax, 8                  /* SYS_MEMORY_CREATE */
+    int 0x80
+    test rax, rax
+    jle fail
+    mov r14, rax                /* memory handle */
+
+    mov rdi, r14
+    mov esi, 0x1000000          /* shared page in the client */
+    mov edx, 1                  /* writable */
+    mov eax, 9                  /* SYS_MAP */
+    int 0x80
+    test rax, rax
+    jne fail
+    movabs rax, 0x55AA55AA55AA55AA
+    mov qword ptr [0x1000000], rax
+
+    /* Transfer the memory handle; the client's mapping stays valid. */
+    mov rdi, r12
+    mov rsi, r14
+    movabs rdx, 0x55AA55AA55AA55AA
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, 7                  /* SYS_SEND_CAP */
+    int 0x80
+    test rax, rax
+    jne fail
+
+    /* The moved handle must be gone. */
+    mov rdi, r14
+    xor esi, esi
+    xor edx, edx
+    mov eax, 9                  /* SYS_MAP */
+    int 0x80
+    cmp rax, -3                 /* EBADF */
+    jne fail
+
     /* The bootstrap handle is send-only: receiving must be denied. */
     sub rsp, 40
     mov rdi, r12

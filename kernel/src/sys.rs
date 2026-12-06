@@ -13,9 +13,10 @@ use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::arch::x86_64::interrupts::InterruptFrame;
-use crate::cap::{Object, Rights, EBADF, ENOMEM};
+use crate::cap::{MemoryObject, Object, Rights, EACCES, EBADF, ENOMEM};
 use crate::domain::Domain;
 use crate::ipc::{self, Endpoint};
+use crate::user::EINVAL;
 
 /// No-op syscall used to prove the entry path.
 pub const SYS_PING: u64 = 0;
@@ -34,6 +35,17 @@ pub const SYS_CLOSE: u64 = 6;
 /// Send with a transferred capability: `rdi` endpoint handle, `rsi` capability
 /// handle, `rdx`/`r10`/`r8`/`r9` words.
 pub const SYS_SEND_CAP: u64 = 7;
+/// Create a memory object: `rdi` pages. Returns a handle carrying MEMORY rights.
+pub const SYS_MEMORY_CREATE: u64 = 8;
+/// Map a memory object: `rdi` handle, `rsi` virtual address, `rdx` flags
+/// (bit 0 writable, bit 1 executable).
+pub const SYS_MAP: u64 = 9;
+/// Remove a shared mapping: `rdi` virtual address, `rsi` pages.
+pub const SYS_UNMAP: u64 = 10;
+
+/// Largest memory object, in pages (4 MiB), so one request cannot exhaust the
+/// allocator.
+const MAX_MEMORY_PAGES: usize = 1024;
 
 const CODE_VIRT: usize = 0x40_0000;
 const STACK_VIRT: usize = 0x80_0000;
@@ -118,7 +130,7 @@ pub fn dispatch(frame: &mut InterruptFrame) {
         }
         SYS_ENDPOINT_CREATE => {
             let endpoint = Arc::new(Object::Endpoint(Endpoint::new(ipc::DEFAULT_CAPACITY)));
-            frame.rax = match current_domain().install_cap(endpoint, Rights::ALL) {
+            frame.rax = match current_domain().install_cap(endpoint, Rights::ENDPOINT) {
                 Some(handle) => handle,
                 None => ENOMEM,
             };
@@ -154,6 +166,55 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     None => EBADF,
                 },
                 Err(code) => code,
+            };
+        }
+        SYS_MEMORY_CREATE => {
+            let pages = frame.rdi as usize;
+            frame.rax = if pages == 0 || pages > MAX_MEMORY_PAGES {
+                EINVAL
+            } else {
+                let owner = crate::thread::current_domain_arc();
+                match MemoryObject::new(pages, &owner) {
+                    Some(memory) => {
+                        let object = Arc::new(Object::Memory(memory));
+                        match current_domain().install_cap(object, Rights::MEMORY) {
+                            Some(handle) => handle,
+                            None => ENOMEM,
+                        }
+                    }
+                    None => ENOMEM,
+                }
+            };
+        }
+        SYS_MAP => {
+            let domain = current_domain();
+            let flags = frame.rdx;
+            frame.rax = match domain.cap(frame.rdi, Rights::MAP | Rights::READ) {
+                Ok(cap) => match cap.object.memory() {
+                    Some(memory) => {
+                        let writable = flags & 1 != 0;
+                        let executable = flags & 2 != 0;
+                        if writable && !cap.allows(Rights::WRITE) {
+                            EACCES
+                        } else if executable && !cap.allows(Rights::EXEC) {
+                            EACCES
+                        } else if domain.map_object(memory, frame.rsi as usize, writable, executable)
+                        {
+                            0
+                        } else {
+                            EINVAL
+                        }
+                    }
+                    None => EBADF,
+                },
+                Err(code) => code,
+            };
+        }
+        SYS_UNMAP => {
+            frame.rax = if current_domain().unmap_object(frame.rdi as usize, frame.rsi as usize) {
+                0
+            } else {
+                EINVAL
             };
         }
         SYS_RECV => {

@@ -19,10 +19,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::cap::{Cap, Rights, EACCES, EBADF};
+use crate::cap::{Cap, MemoryObject, Rights, EACCES, EBADF};
 use crate::memory::{
     alloc_frame, copy_entry, create_root, free_frame, map_kernel_trampoline, map_page_in,
-    pml4_phys, translate_in, unmap_page_in, USER, WRITABLE,
+    pml4_phys, translate_in, unmap_page_in, USER, WRITABLE, NX,
 };
 use crate::sync::SpinLock;
 
@@ -36,6 +36,16 @@ pub struct Region {
     pub pinned: bool,
     /// Virtual base when the run is mapped into this domain.
     pub virt: Option<usize>,
+}
+
+/// A shared `MemoryObject` mapped into this domain.
+///
+/// The object owns the frames, so teardown only clears the page-table entries;
+/// it never frees them here. The object frees them when its last handle goes
+/// away.
+struct Mapping {
+    virt: usize,
+    pages: usize,
 }
 
 /// Size of a domain's capability table.
@@ -91,6 +101,8 @@ pub struct Domain {
     user_root: AtomicUsize,
     /// Capability handles. Index 0 in the table is handle 1; zero is invalid.
     handles: SpinLock<Vec<HandleSlot>>,
+    /// `MemoryObject` mappings. The frames belong to the object, not the domain.
+    mappings: SpinLock<Vec<Mapping>>,
     focus_seq: AtomicU64,
     reclaimed: AtomicUsize,
     kernel: bool,
@@ -114,6 +126,7 @@ impl Domain {
             root: AtomicUsize::new(0),
             user_root: AtomicUsize::new(0),
             handles: SpinLock::new((0..MAX_HANDLES).map(|_| HandleSlot::empty()).collect()),
+            mappings: SpinLock::new(Vec::new()),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
             kernel: false,
@@ -134,6 +147,7 @@ impl Domain {
             root: AtomicUsize::new(pml4_phys()),
             user_root: AtomicUsize::new(pml4_phys()),
             handles: SpinLock::new((0..MAX_HANDLES).map(|_| HandleSlot::empty()).collect()),
+            mappings: SpinLock::new(Vec::new()),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
             kernel: true,
@@ -290,6 +304,87 @@ impl Domain {
         }
         // The user root shares the low-half tables; propagate the PML4 entry.
         copy_entry(self.user_root(), self.root(), (virt >> 39) & 0x1FF);
+        true
+    }
+
+    /// Map a shared `MemoryObject` at `virt`.
+    ///
+    /// The frames stay owned by the object; this domain only gains page-table
+    /// entries. Refuses to overwrite an existing mapping, so a caller cannot
+    /// shadow code or another object. Returns false on a bad address, a clash,
+    /// or a page-table allocation failure.
+    pub fn map_object(
+        &self,
+        object: &MemoryObject,
+        virt: usize,
+        writable: bool,
+        executable: bool,
+    ) -> bool {
+        if virt & 0xFFF != 0 || virt == 0 || object.pages() == 0 {
+            return false;
+        }
+        // The whole run must stay inside the user half, so a caller cannot
+        // install a user page over a kernel address or wrap the range.
+        let Some(len) = object.pages().checked_mul(4096) else {
+            return false;
+        };
+        let Some(end) = virt.checked_add(len) else {
+            return false;
+        };
+        if virt < 0x1000 || end > crate::user::USER_TOP {
+            return false;
+        }
+        for i in 0..object.pages() {
+            if self.translate(virt + i * 4096).is_some() {
+                return false;
+            }
+        }
+
+        let mut flags = 0;
+        if writable {
+            flags |= WRITABLE;
+        }
+        if !executable {
+            flags |= NX;
+        }
+
+        for i in 0..object.pages() {
+            let Some(phys) = object.frame(i) else {
+                break;
+            };
+            if !self.map_user_page(virt + i * 4096, phys, flags) {
+                for j in 0..i {
+                    unmap_page_in(self.root(), virt + j * 4096);
+                }
+                return false;
+            }
+        }
+
+        self.mappings.lock().push(Mapping {
+            virt,
+            pages: object.pages(),
+        });
+        true
+    }
+
+    /// Remove a shared mapping recorded by `map_object`.
+    pub fn unmap_object(&self, virt: usize, pages: usize) -> bool {
+        if virt & 0xFFF != 0 || pages == 0 {
+            return false;
+        }
+        let mut mappings = self.mappings.lock();
+        let Some(index) = mappings
+            .iter()
+            .position(|mapping| mapping.virt == virt && mapping.pages == pages)
+        else {
+            return false;
+        };
+        mappings.remove(index);
+        drop(mappings);
+
+        for i in 0..pages {
+            unmap_page_in(self.root(), virt + i * 4096);
+        }
         true
     }
 
@@ -502,15 +597,26 @@ impl Domain {
             let mut tables = self.tables.lock();
             core::mem::take(&mut *tables)
         };
+        let mappings = {
+            let mut mappings = self.mappings.lock();
+            core::mem::take(&mut *mappings)
+        };
         // Dropping the capabilities may release the last reference to an
         // endpoint or another object this domain held.
         let caps = {
             let mut handles = self.handles.lock();
             core::mem::take(&mut *handles)
         };
-        drop(caps);
 
         let mut freed = 0;
+        // Shared mappings are only page-table entries: the memory object still
+        // owns those frames, so drop the entries without freeing anything.
+        for mapping in mappings {
+            for i in 0..mapping.pages {
+                unmap_page_in(self.root(), mapping.virt + i * 4096);
+            }
+        }
+        drop(caps);
         for region in regions {
             freed += region.frames.len();
             for addr in region.frames {
@@ -717,6 +823,75 @@ pub fn self_test() {
 
     handles.destroy();
     println!("    handles: ok");
+
+    // Memory objects: one physical page mapped into two address spaces, so a
+    // write through one root is visible through the other. Teardown unmaps but
+    // the object keeps the frame until its last reference goes away. The test
+    // runs before `enable_hardening`, so the pages stay executable (no NX bit)
+    // until EFER.NXE is on.
+    let owner = Arc::new(
+        Domain::with_address_space(14, "mem-owner", 64, 128).expect("memobj: owner address space"),
+    );
+    let mapper = Arc::new(
+        Domain::with_address_space(15, "mem-mapper", 64, 128)
+            .expect("memobj: mapper address space"),
+    );
+    let shared = Arc::new(MemoryObject::new(1, &owner).expect("memobj: allocate"));
+    const SHARED_A: usize = 0x3000_0000;
+    const SHARED_B: usize = 0x3800_0000;
+    assert!(
+        owner.map_object(&shared, SHARED_A, true, true),
+        "memobj: owner map"
+    );
+    assert!(
+        mapper.map_object(&shared, SHARED_B, false, true),
+        "memobj: mapper map"
+    );
+    assert!(
+        !mapper.map_object(&shared, SHARED_B, false, true),
+        "memobj: overwrote an existing mapping"
+    );
+    assert_eq!(
+        owner.translate(SHARED_A),
+        mapper.translate(SHARED_B),
+        "memobj: mappings do not share a frame"
+    );
+
+    let kernel_root = pml4_phys();
+    // SAFETY: both roots map the current kernel stack and code, and the pages
+    // were just mapped. Hardening (SMAP) is not enabled during self-tests.
+    unsafe {
+        crate::arch::x86_64::write_cr3(owner.root() as u64);
+        (SHARED_A as *mut u8).write(b'Z');
+        crate::arch::x86_64::write_cr3(mapper.root() as u64);
+        assert_eq!(
+            (SHARED_B as *const u8).read(),
+            b'Z',
+            "memobj: shared write was not visible"
+        );
+        crate::arch::x86_64::write_cr3(kernel_root as u64);
+    }
+
+    // A handle without MAP must be refused before any page-table work.
+    let read_only_object = Arc::new(crate::cap::Object::Memory(
+        MemoryObject::new(1, &owner).expect("memobj: rights object"),
+    ));
+    let read_only = owner
+        .install_cap(read_only_object, Rights::READ)
+        .expect("memobj: rights handle");
+    assert_eq!(
+        owner.cap(read_only, Rights::MAP | Rights::READ).err(),
+        Some(EACCES),
+        "memobj: mapped without MAP"
+    );
+    assert!(owner.close_cap(read_only), "memobj: close rights handle");
+
+    owner.destroy();
+    mapper.destroy();
+    assert_eq!(owner.charged(), 1, "memobj: teardown freed object frames");
+    drop(shared);
+    assert_eq!(owner.charged(), 0, "memobj: object drop did not uncharge");
+    println!("    memobj : ok (zero-copy)");
 
     a.destroy();
     b.destroy();

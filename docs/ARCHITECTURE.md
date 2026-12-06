@@ -322,6 +322,32 @@ hard-coded PM timer port, and a deadline queue.
   The sender's second message blocks until the receiver drains the first, so
   `ipc: ok (blocking)` exercises the wake path independently of the user test.
 
+## Memory objects and zero-copy (M6)
+
+- **Object:** a `MemoryObject` owns a list of zeroed physical frames and a
+  `Weak<Domain>` back to the domain that paid for them. The weak link avoids a
+  cycle when a domain holds a handle to its own object. The last reference
+  frees the frames through the owner, or through the global allocator if the
+  owner was already destroyed.
+- **Accounting:** the creator is charged for every frame, so a memory object is
+  subject to the same soft and hard quota as a normal allocation. Mapping
+  domains pay only for any page-table frames they need.
+- **Mapping:** `Domain::map_object` writes PTEs for the object's frames and
+  records the range in a separate `Mapping` list. Teardown and explicit
+  `SYS_UNMAP` clear those entries without freeing the frames; the object frees
+  them. A map fails if the range is zero, unaligned, or already mapped, so a
+  caller cannot shadow code or another object.
+- **Rights:** `MAP` and `READ` are required to map. A writable map also requires
+  `WRITE`; an executable map requires `EXEC`. Non-executable mappings set `NX`.
+- **Syscalls:** `SYS_MEMORY_CREATE` (8) allocates up to 1024 pages and returns a
+  handle; `SYS_MAP` (9) maps it at a user address with write/execute flags;
+  `SYS_UNMAP` (10) removes a recorded mapping.
+- **Proof:** a kernel self-test maps one object into two roots, writes through
+  one, reads through the other, and checks both translate to the same physical
+  frame. The user IPC test transfers a memory handle; the server maps it at a
+  different address and reads the tag the client wrote, reported as
+  `xero: shared memory ok`.
+
 ## Threads and SMP (M3)
 
 - **Threads:** a `Thread` owns a saved `Context` (callee-saved registers, stack

@@ -1,7 +1,8 @@
 /*
- * IPC server: receives a tagged message and then a second message carrying a
- * capability, uses the transferred handle to send and receive on the client's
- * endpoint, and proves its own handle is still receive-only.
+ * IPC server: receives a tagged message, a capability to the client's
+ * endpoint, and a memory object. It uses the transferred endpoint to send and
+ * receive, maps the memory object at a different address to prove the pages are
+ * shared zero-copy, and proves its own handle is still receive-only.
  *
  * The kernel puts the bootstrap receive handle in rdi. `SYS_RECV` writes five
  * words: the transferred handle (or zero) followed by the four message words.
@@ -74,6 +75,37 @@ _start:
     mov eax, 2
     int 0x80
 
+    /* Third message: carries a memory object holding the client's tag. */
+    mov rdi, r12
+    mov rsi, rsp
+    mov eax, 5                  /* SYS_RECV */
+    int 0x80
+    test rax, rax
+    jne fail
+    movabs rax, 0x55AA55AA55AA55AA
+    cmp qword ptr [rsp + 8], rax
+    jne fail
+    mov r14, qword ptr [rsp]    /* memory handle */
+    test r14, r14
+    je fail
+
+    /* Map it read-only at a different address and read the shared tag. */
+    mov rdi, r14
+    mov esi, 0x2000000          /* different address in the server */
+    xor edx, edx                /* read-only */
+    mov eax, 9                  /* SYS_MAP */
+    int 0x80
+    test rax, rax
+    jne fail
+    movabs rax, 0x55AA55AA55AA55AA
+    cmp qword ptr [0x2000000], rax
+    jne fail
+
+    lea rdi, [rip + shared]
+    mov esi, shared_end - shared
+    mov eax, 2                  /* SYS_WRITE */
+    int 0x80
+
     /* The bootstrap handle is receive-only: sending must be denied. */
     mov rdi, r12
     xor esi, esi
@@ -106,6 +138,9 @@ ok_end:
 transferred:
     .ascii "xero: ipc capability transferred\n"
 transferred_end:
+shared:
+    .ascii "xero: shared memory ok\n"
+shared_end:
 bad:
     .ascii "xero: ipc server test failed\n"
 bad_end:

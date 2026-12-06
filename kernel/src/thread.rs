@@ -312,6 +312,16 @@ pub fn current_domain_ptr() -> *const Domain {
     unsafe { (*current).domain.as_ref() as *const Domain }
 }
 
+/// Clone the calling thread's domain reference.
+///
+/// Used when the kernel must keep a domain alive beyond the current call, such
+/// as when a memory object records which domain pays for its frames.
+pub fn current_domain_arc() -> Arc<Domain> {
+    let current = cpu::current().current.load(Ordering::Relaxed);
+    // SAFETY: `current` is the live thread on this CPU.
+    unsafe { (*current).domain.clone() }
+}
+
 /// Top of the calling thread's kernel stack, for a ring-0 return from ring 3.
 pub fn current_stack_top() -> usize {
     let current = cpu::current().current.load(Ordering::Relaxed);

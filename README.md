@@ -29,7 +29,7 @@ make test    # boot headless, assert on serial output
 
 ## Current state
 
-**M4 domains, with M5 capabilities and IPC underway.** Multiboot
+**M4 domains, M5 capabilities and IPC, and M6 memory objects.** Multiboot
 v1 → long mode, higher-half paging with a 1 GiB direct map, bitmap frame
 allocator, 1 MiB kernel heap, 256-entry IDT, local APIC, one-shot timer,
 preemptive kernel threads with per-CPU round-robin run queues, and a second CPU
@@ -52,6 +52,12 @@ client's `send`. The client also creates an endpoint and transfers its handle
 to the server; the sender's handle stops working and the server uses the new
 one. Each side then attempts the operation it was not granted and must see
 `EACCES`.
+
+Domains can also create refcounted memory objects. The client creates a page,
+maps it writable, writes a tag, and transfers the handle; the server maps the
+same object read-only at a different address and reads the tag, so the page is
+shared zero-copy. Frames are charged to the creator, and teardown unmaps without
+freeing while any handle remains.
 
 Boot self-tests cover memory, quotas, domain isolation and teardown, user
 pointer validation, endpoint queue accounting, `int3`, timer delivery,
