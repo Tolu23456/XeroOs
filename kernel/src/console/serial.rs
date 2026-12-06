@@ -34,13 +34,17 @@ impl Serial {
         }
     }
 
-    pub fn write_str_raw(&self, s: &str) {
-        for byte in s.bytes() {
+    pub fn write_bytes(&self, bytes: &[u8]) {
+        for &byte in bytes {
             if byte == b'\n' {
                 self.write_byte(b'\r');
             }
             self.write_byte(byte);
         }
+    }
+
+    pub fn write_str_raw(&self, s: &str) {
+        self.write_bytes(s.as_bytes());
     }
 }
 

@@ -21,6 +21,9 @@ fn main() {
         "ap_trampoline.S",
     );
 
+    // First user program: a flat image linked at the domain's code base.
+    build_user_init(&cc, &manifest, &out);
+
     // Generate one interrupt stub per vector. Vectors that push an error code
     // on the CPU's behalf must not push a dummy one.
     let isr_src = out.join("interrupts.S");
@@ -43,6 +46,11 @@ fn main() {
     // kernel GS base and the full root before calling into Rust.
     asm.push_str("    test byte ptr [r12 + 144], 3\n    jz 1f\n");
     asm.push_str("    swapgs\n");
+    // A user can set AC before the syscall. Clear it so SMAP protects the
+    // kernel; the saved frame keeps the user's RFLAGS for `iretq`.
+    asm.push_str("    pushfq\n");
+    asm.push_str("    btr qword ptr [rsp], 18\n");
+    asm.push_str("    popfq\n");
     asm.push_str("    mov rax, qword ptr gs:[8]\n    mov cr3, rax\n");
     asm.push_str("1:\n    mov rdi, r12\n");
     asm.push_str("    call interrupt_dispatch\n");
@@ -89,7 +97,44 @@ fn main() {
     );
     println!("cargo:rerun-if-changed=entry64.S");
     println!("cargo:rerun-if-changed=ap_trampoline.S");
+    println!("cargo:rerun-if-changed=../user/init.S");
     println!("cargo:rerun-if-changed=kernel.ld");
+}
+
+/// Assemble and link `user/init.S` into a flat binary at 0x400000, then copy
+/// the loadable bytes into `OUT_DIR` for `include_bytes!`.
+fn build_user_init(cc: &str, manifest: &std::path::Path, out: &std::path::Path) {
+    let src = manifest.join("../user/init.S");
+    let elf = out.join("init.elf");
+    let bin = out.join("init.bin");
+
+    let status = Command::new(cc)
+        .args([
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-Wl,-Ttext=0x400000",
+            "-Wl,-e,_start",
+            "-Wl,--build-id=none",
+            "-o",
+            elf.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap_or_else(|_| panic!("failed to spawn linker for user/init.S"));
+    assert!(status.success(), "gcc failed to link user/init.S");
+
+    let objcopy = env::var("OBJCOPY").unwrap_or_else(|_| "objcopy".into());
+    let status = Command::new(objcopy)
+        .args([
+            "-O",
+            "binary",
+            elf.to_str().unwrap(),
+            bin.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap_or_else(|_| panic!("failed to spawn objcopy for user/init.elf"));
+    assert!(status.success(), "objcopy failed for user/init.elf");
 }
 
 fn assemble(cc: &str, src: &std::path::Path, obj: &std::path::Path, label: &str) {

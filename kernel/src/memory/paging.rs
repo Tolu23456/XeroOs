@@ -370,8 +370,12 @@ pub fn unmap_page(virt: usize) -> Option<usize> {
     unmap_page_in(pml4_phys(), virt)
 }
 
-/// Translate a virtual address using `root`.
-pub fn translate_in(root: usize, virt: usize) -> Option<usize> {
+/// Translate a virtual address using `root`, returning the physical address and
+/// the leaf entry's flags.
+///
+/// A huge-page leaf returns the huge entry's flags; callers that need the
+/// effective permissions of a 4 KiB page should split it first.
+pub fn translate_flags_in(root: usize, virt: usize) -> Option<(usize, u64)> {
     let _guard = PAGING.lock();
 
     // SAFETY: `root` is a valid PML4 and the paging lock is held.
@@ -388,7 +392,7 @@ pub fn translate_in(root: usize, virt: usize) -> Option<usize> {
             return None;
         }
         if e3 & HUGE != 0 {
-            return Some((e3 & ADDR_MASK) as usize | (virt & 0x3FFF_FFFF));
+            return Some(((e3 & ADDR_MASK) as usize | (virt & 0x3FFF_FFFF), e3));
         }
 
         let pd = phys_to_virt((e3 & ADDR_MASK) as usize) as *const PageTable;
@@ -397,7 +401,7 @@ pub fn translate_in(root: usize, virt: usize) -> Option<usize> {
             return None;
         }
         if e2 & HUGE != 0 {
-            return Some((e2 & ADDR_MASK) as usize | (virt & 0x1F_FFFF));
+            return Some(((e2 & ADDR_MASK) as usize | (virt & 0x1F_FFFF), e2));
         }
 
         let pt = phys_to_virt((e2 & ADDR_MASK) as usize) as *const PageTable;
@@ -405,8 +409,13 @@ pub fn translate_in(root: usize, virt: usize) -> Option<usize> {
         if e1 & PRESENT == 0 {
             return None;
         }
-        Some((e1 & ADDR_MASK) as usize | (virt & 0xFFF))
+        Some(((e1 & ADDR_MASK) as usize | (virt & 0xFFF), e1))
     }
+}
+
+/// Translate a virtual address using `root`.
+pub fn translate_in(root: usize, virt: usize) -> Option<usize> {
+    translate_flags_in(root, virt).map(|(phys, _)| phys)
 }
 
 /// Translate a virtual address using the kernel root.

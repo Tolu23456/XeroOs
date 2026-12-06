@@ -21,6 +21,11 @@ pub fn _print(args: core::fmt::Arguments<'_>) {
     let _ = SERIAL.lock().write_fmt(args);
 }
 
+/// Write raw bytes, translating newlines to CRLF.
+pub fn write_bytes(bytes: &[u8]) {
+    SERIAL.lock().write_bytes(bytes);
+}
+
 pub fn force_print(args: core::fmt::Arguments<'_>) {
     use core::fmt::Write;
     // SAFETY: best-effort panic output; racing with _print is acceptable here

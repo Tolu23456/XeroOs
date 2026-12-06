@@ -157,6 +157,17 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         println!("    nx     : FAIL");
     }
 
+    // The embedded init program must run in ring 3 and exit through SYS_EXIT.
+    let init_start = time::ticks();
+    while !crate::sys::init_done() && time::ticks().wrapping_sub(init_start) < 50 {
+        core::hint::spin_loop();
+    }
+    if crate::sys::init_done() {
+        println!("    init   : ok (ring-3 init ran)");
+    } else {
+        println!("    init   : FAIL");
+    }
+
     // Spawn a batch of threads that exit at once, then wait for the reaper to
     // bring the live count back down.
     let before = thread::live_count();

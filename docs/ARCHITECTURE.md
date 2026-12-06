@@ -258,6 +258,21 @@ hard-coded PM timer port, and a deadline queue.
   path; the monitor waits for the counter and reports `userfault: ok`. A third
   test jumps to an NX stack and is counted separately, so `nx: ok` proves the
   no-execute bit is live.
+- **User pointers:** the kernel never dereferences a raw user pointer.
+  `user::validate_in` proves that every page in a range is below `USER_TOP`,
+  present, and has the `USER` bit in the caller's domain; a write also needs
+  `WRITABLE`. `copy_from_user` then disables interrupts, raises `AC` with
+  `STAC`, copies into a kernel buffer, clears `AC` with `CLAC`, and restores
+  the flags. The ISR stub clears `AC` on every ring-3 entry, so a user cannot
+  leave SMAP disabled for the kernel.
+- **`SYS_WRITE`:** `rax=2`, `rdi` is a user pointer, `rsi` is the length. The
+  handler copies at most 256 bytes to the console and returns `EFAULT` for a
+  rejected range or `EINVAL` for an oversized request.
+- **First init:** `user/init.S` is linked at `0x400000`, flattened by the build
+  script, and embedded in the kernel. The loader maps the image read-only and a
+  two-page NX stack, copies the bytes through the direct map, and enters ring 3.
+  Init writes a message, proves a kernel pointer and an unmapped pointer are
+  both rejected, pings, and exits. The monitor reports `init: ok`.
 - **Reaper test:** the monitor spawns four threads that exit immediately and
   waits for the live-thread count to fall back, so the teardown path is
   exercised at runtime rather than only in the deterministic free-path check.

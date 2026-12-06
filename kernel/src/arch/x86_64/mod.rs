@@ -64,6 +64,34 @@ pub unsafe fn write_cr4(value: u64) {
     }
 }
 
+/// Whether SMAP is active on this CPU.
+pub fn smap_enabled() -> bool {
+    read_cr4() & (1 << 21) != 0
+}
+
+/// Allow supervisor access to user pages until `clac`.
+///
+/// # Safety
+/// SMAP must be enabled; the caller must balance this with `clac` and must not
+/// leave the AC flag set across a context switch.
+pub unsafe fn stac() {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        asm!("stac", options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Revoke supervisor access to user pages granted by `stac`.
+///
+/// # Safety
+/// SMAP must be enabled.
+pub unsafe fn clac() {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        asm!("clac", options(nomem, nostack, preserves_flags));
+    }
+}
+
 /// CPUID leaf/subleaf. Returns `(EAX, EBX, ECX, EDX)`.
 pub fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     let eax: u32;

@@ -17,12 +17,23 @@ use crate::arch::x86_64::interrupts::InterruptFrame;
 pub const SYS_PING: u64 = 0;
 /// Leave user mode and return to the kernel continuation.
 pub const SYS_EXIT: u64 = 1;
+/// Write `rdi`/`rsi` (user pointer and length) to the console.
+pub const SYS_WRITE: u64 = 2;
 
 const CODE_VIRT: usize = 0x40_0000;
 const STACK_VIRT: usize = 0x80_0000;
 
+/// The first real user program, linked at `CODE_VIRT`.
+static INIT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/init.bin"));
+
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
+static INIT_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the ring-3 init program has exited.
+pub fn init_done() -> bool {
+    INIT_DONE.load(Ordering::Acquire)
+}
 
 // Reached by `iretq` after SYS_EXIT changed the frame to a ring-0 return. The
 // stack is the top of the thread's kernel stack, so align it before calling
@@ -50,8 +61,23 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             PINGS.fetch_add(1, Ordering::Relaxed);
             frame.rax = 0;
         }
+        SYS_WRITE => {
+            let mut buf = [0u8; 256];
+            frame.rax =
+                match crate::user::copy_from_user(frame.rdi as usize, frame.rsi as usize, &mut buf) {
+                    Ok(n) => {
+                        crate::console::write_bytes(&buf[..n]);
+                        n as u64
+                    }
+                    Err(code) => code,
+                };
+        }
         SYS_EXIT => {
             RING3_OK.store(true, Ordering::Release);
+            // SAFETY: the current thread owns its domain for its lifetime.
+            if unsafe { (*crate::thread::current_domain_ptr()).name } == "init" {
+                INIT_DONE.store(true, Ordering::Release);
+            }
             // Return to ring 0 instead of back to user. CS=0x08 makes the ISR
             // epilogue skip the CR3 switch and `swapgs`, leaving CR3 on the
             // full root and GS on the kernel base.
@@ -230,6 +256,46 @@ pub extern "C" fn ring3_nx(_arg: usize) -> ! {
     enter_user(CODE_VIRT, STACK_VIRT + 4096 - 16)
 }
 
+/// Load the embedded init image into this thread's domain and run it in ring 3.
+pub extern "C" fn user_init(_arg: usize) -> ! {
+    let domain = crate::thread::current_domain_ptr();
+    // SAFETY: the current thread owns this domain for its whole lifetime.
+    let domain = unsafe { &*domain };
+
+    assert!(!INIT_IMAGE.is_empty(), "init: empty image");
+    let pages = INIT_IMAGE.len().div_ceil(4096);
+    let frames = domain
+        .map_region(CODE_VIRT, pages, 0, true)
+        .expect("init: image frames");
+    for (i, &frame) in frames.iter().enumerate() {
+        let start = i * 4096;
+        let end = (start + 4096).min(INIT_IMAGE.len());
+        if start >= end {
+            break;
+        }
+        // SAFETY: the frame belongs to this domain and is reachable through the
+        // direct map while this kernel thread still runs on the full root.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                INIT_IMAGE.as_ptr().add(start),
+                crate::memory::phys_to_virt(frame) as *mut u8,
+                end - start,
+            );
+        }
+    }
+
+    domain
+        .map_region(
+            STACK_VIRT,
+            2,
+            crate::memory::WRITABLE | crate::memory::NX,
+            true,
+        )
+        .expect("init: stack");
+
+    enter_user(CODE_VIRT, STACK_VIRT + 2 * 4096 - 16)
+}
+
 #[no_mangle]
 extern "C" fn ring3_done() -> ! {
     // The domain and its user pages are freed when this thread is reaped.
@@ -237,10 +303,17 @@ extern "C" fn ring3_done() -> ! {
         RING3_OK.load(Ordering::Acquire),
         "ring3: SYS_EXIT was not delivered"
     );
-    assert!(
-        PINGS.load(Ordering::Relaxed) >= 2,
-        "ring3: SYS_PING did not return to user mode"
-    );
-    println!("    ring3  : ok");
+
+    let domain = crate::thread::current_domain_ptr();
+    // SAFETY: the current thread owns this domain for its whole lifetime.
+    let name = unsafe { (*domain).name };
+    if name != "init" {
+        assert!(
+            PINGS.load(Ordering::Relaxed) >= 2,
+            "ring3: SYS_PING did not return to user mode"
+        );
+        println!("    ring3  : ok");
+    }
+
     crate::thread::exit()
 }

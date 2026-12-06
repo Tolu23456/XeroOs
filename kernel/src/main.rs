@@ -21,6 +21,7 @@ mod sync;
 mod sys;
 mod thread;
 mod time;
+mod user;
 
 use core::panic::PanicInfo;
 
@@ -60,6 +61,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     memory::init(mbi);
     domain::init();
     domain::self_test();
+    user::self_test();
 
     // Turn on WP, NX, and (where available) SMEP/SMAP before any user mapping
     // exists. The self-tests above run without SMAP so they can read user pages
@@ -102,9 +104,13 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         domain::Domain::with_address_space(3, "ring3-nx", 64, 128)
             .expect("ring3-nx: address space"),
     );
+    let init = Arc::new(
+        domain::Domain::with_address_space(4, "init", 64, 128).expect("init: address space"),
+    );
     thread::spawn_in(ring3, "ring3", sys::ring3_test, 0);
     thread::spawn_in(ring3_fault, "ring3-fault", sys::ring3_fault, 0);
     thread::spawn_in(ring3_nx, "ring3-nx", sys::ring3_nx, 0);
+    thread::spawn_in(init, "init", sys::user_init, 0);
 
     // The boot context is finished; idle takes over and the timer rotates the
     // workers. The monitor prints the final probes and `xero: alive`.

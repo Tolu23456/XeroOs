@@ -15,7 +15,8 @@ Start here:
 ## Requirements
 
 - Rust nightly with `rust-src` (pinned by `rust-toolchain.toml`)
-- `gcc` (assembles the boot stub and drives the linker)
+- `gcc` (assembles the boot stub and the user init, and drives the linker)
+- `objcopy` (flattens the user init image)
 - QEMU with KVM (`qemu-system-x86`)
 
 ## Build and run
@@ -28,12 +29,22 @@ make test    # boot headless, assert on serial output
 
 ## Current state
 
-**M3 — threads and SMP, plus the higher-half kernel.** Multiboot v1 → long
-mode, higher-half paging with a 1 GiB direct map, bitmap frame allocator, 1 MiB
-kernel heap, 256-entry IDT, local APIC, one-shot timer, preemptive kernel
-threads with per-CPU round-robin run queues, and a second CPU brought online
-through an INIT-SIPI trampoline. The kernel is linked at
+**M3 — threads and SMP — plus the M4 address-space prerequisites.** Multiboot
+v1 → long mode, higher-half paging with a 1 GiB direct map, bitmap frame
+allocator, 1 MiB kernel heap, 256-entry IDT, local APIC, one-shot timer,
+preemptive kernel threads with per-CPU round-robin run queues, and a second CPU
+brought online through an INIT-SIPI trampoline. The kernel is linked at
 `0xFFFFFFFF80100000`, installs a higher-half GDT, and drops the bootstrap
-identity map once the AP is online (with a TLB-shootdown IPI). Boot self-tests
-cover memory, `int3`, timer delivery, preemption, SMP progress, a higher-half
-address check, identity-map removal, and a context-switch benchmark.
+identity map once the AP is online (with a TLB-shootdown IPI).
+
+Each domain now owns a full PML4 and a KPTI PML4, page-table frames are charged
+to the domain, and the scheduler installs the next thread's roots on every
+switch. Ring 3 runs on the user-only root; the ISR stub switches back to the
+full root. `CR0.WP`, `EFER.NXE`, and `CR4.SMEP`/`CR4.SMAP` are enabled where
+supported, user stacks are NX, and syscalls validate user pointers before
+copying. A real `init` image runs in ring 3, writes through `SYS_WRITE`, proves
+invalid pointers are rejected, and exits.
+
+Boot self-tests cover memory, quotas, domain isolation and teardown, user
+pointer validation, `int3`, timer delivery, preemption, SMP progress, ring-3
+entry, NX, fault containment, reaping, and a context-switch benchmark.
