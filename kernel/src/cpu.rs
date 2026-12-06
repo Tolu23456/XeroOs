@@ -14,8 +14,10 @@ use crate::thread::Thread;
 
 pub const MAX_CPUS: usize = 8;
 
-/// `IA32_GS_BASE`: base of the GS segment in kernel mode.
+/// `IA32_GS_BASE`: base of the GS segment for the active mode.
 const IA32_GS_BASE: u32 = 0xC000_0101;
+/// `IA32_KERNEL_GS_BASE`: the kernel base parked while user mode runs.
+const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 #[repr(C, align(64))]
 pub struct PerCpu {
@@ -60,8 +62,10 @@ pub fn init(id: usize) -> &'static PerCpu {
     cpu.self_ptr
         .store(cpu as *const PerCpu as *mut PerCpu, Ordering::Relaxed);
     // SAFETY: the address is a live static and this runs on the CPU it names.
+    // In kernel mode GS points at `cpu`; `swapgs` parks the user base here.
     unsafe {
         crate::arch::x86_64::wrmsr(IA32_GS_BASE, cpu as *const PerCpu as u64);
+        crate::arch::x86_64::wrmsr(IA32_KERNEL_GS_BASE, 0);
     }
     cpu
 }

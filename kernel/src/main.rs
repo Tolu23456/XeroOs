@@ -15,6 +15,7 @@ mod cpu;
 mod memory;
 mod smp;
 mod sync;
+mod sys;
 mod thread;
 mod time;
 
@@ -50,13 +51,15 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     // Replace the boot stub's low GDT. Interrupt delivery reads the GDT, so it
     // must live above KERNEL_BASE before the identity map is dropped. This must
     // precede `thread::init`, which installs the GS base.
-    arch::x86_64::gdt::load();
+    arch::x86_64::gdt::init();
+    arch::x86_64::gdt::load(0);
 
     memory::init(mbi);
 
     // Interrupts stay disabled through scheduler and AP bring-up. The timer is
     // armed before the AP starts but is not delivered until `time::start`.
     arch::x86_64::interrupts::init();
+    sys::self_test();
     thread::init();
     time::init();
     smp::init();
@@ -68,6 +71,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     thread::spawn("worker-a", bench::worker, 0);
     thread::spawn("worker-b", bench::worker, 1);
     thread::spawn("monitor", bench::monitor, 0);
+    thread::spawn("ring3", sys::ring3_test, 0);
 
     // The boot context is finished; idle takes over and the timer rotates the
     // workers. The monitor prints the final probes and `xero: alive`.

@@ -23,7 +23,6 @@ static PAGING: SpinLock<()> = SpinLock::new(());
 
 pub const PRESENT: u64 = 1 << 0;
 pub const WRITABLE: u64 = 1 << 1;
-#[allow(dead_code)]
 pub const USER: u64 = 1 << 2;
 pub const HUGE: u64 = 1 << 7;
 
@@ -86,6 +85,7 @@ unsafe fn next_table(
     table: *mut PageTable,
     index: usize,
     create: bool,
+    user: bool,
 ) -> Option<*mut PageTable> {
     // SAFETY: `table` points at a valid page table reached through the direct map.
     unsafe {
@@ -93,6 +93,10 @@ unsafe fn next_table(
         if entry & PRESENT != 0 {
             if entry & HUGE != 0 {
                 return None;
+            }
+            // A user mapping needs the USER bit at every level.
+            if user && entry & USER == 0 {
+                (*table).entries[index] = entry | USER;
             }
             return Some(phys_to_virt((entry & ADDR_MASK) as usize) as *mut PageTable);
         }
@@ -102,7 +106,11 @@ unsafe fn next_table(
         let frame = frame::alloc_frame()?;
         let next = phys_to_virt(frame) as *mut PageTable;
         // `alloc_frame` returns a zeroed frame, so the table starts empty.
-        (*table).entries[index] = frame as u64 | PRESENT | WRITABLE;
+        let mut flags = PRESENT | WRITABLE;
+        if user {
+            flags |= USER;
+        }
+        (*table).entries[index] = frame as u64 | flags;
         Some(next)
     }
 }
@@ -112,7 +120,7 @@ unsafe fn next_table(
 /// `virt` is any address inside the huge page; it is used to invalidate the
 /// cached huge-page translation. Only this CPU is flushed — callers that map
 /// into a table another CPU is using must also shoot it down.
-unsafe fn split_huge(pd: *mut PageTable, index: usize, virt: usize) {
+unsafe fn split_huge(pd: *mut PageTable, index: usize, virt: usize, user: bool) {
     // SAFETY: `pd` is a valid page-directory table.
     unsafe {
         let entry = (*pd).entries[index];
@@ -121,7 +129,10 @@ unsafe fn split_huge(pd: *mut PageTable, index: usize, virt: usize) {
         }
 
         let base = entry & ADDR_MASK;
-        let flags = entry & FLAG_MASK & !HUGE;
+        let mut flags = entry & FLAG_MASK & !HUGE;
+        if user {
+            flags |= USER;
+        }
         let frame = frame::alloc_frame().expect("out of frames while splitting a huge page");
         let pt = phys_to_virt(frame) as *mut PageTable;
 
@@ -162,21 +173,22 @@ pub fn drop_identity() {
 /// # Safety
 /// The paging lock must be held and both addresses must be 4 KiB aligned.
 unsafe fn map_page_locked(virt: usize, phys: usize, flags: u64) {
+    let user = flags & USER != 0;
     // SAFETY: the kernel page tables are valid and the paging lock is held.
     unsafe {
         let root = pml4();
-        let pdpt = next_table(root, (virt >> 39) & 0x1FF, true)
+        let pdpt = next_table(root, (virt >> 39) & 0x1FF, true, user)
             .expect("out of frames for a PDPT");
-        let pd = next_table(pdpt, (virt >> 30) & 0x1FF, true)
+        let pd = next_table(pdpt, (virt >> 30) & 0x1FF, true, user)
             .expect("out of frames for a PD");
 
         let pd_index = (virt >> 21) & 0x1FF;
         let pd_entry = (*pd).entries[pd_index];
         if pd_entry & PRESENT != 0 && pd_entry & HUGE != 0 {
-            split_huge(pd, pd_index, virt);
+            split_huge(pd, pd_index, virt, user);
         }
 
-        let pt = next_table(pd, pd_index, true).expect("out of frames for a PT");
+        let pt = next_table(pd, pd_index, true, user).expect("out of frames for a PT");
         (*pt).entries[(virt >> 12) & 0x1FF] = phys as u64 | flags | PRESENT;
         invlpg(virt as u64);
     }
@@ -216,16 +228,16 @@ pub fn unmap_page(virt: usize) -> Option<usize> {
     // SAFETY: the kernel page tables are valid and the paging lock is held.
     unsafe {
         let root = pml4();
-        let pdpt = next_table(root, (virt >> 39) & 0x1FF, false)?;
-        let pd = next_table(pdpt, (virt >> 30) & 0x1FF, false)?;
+        let pdpt = next_table(root, (virt >> 39) & 0x1FF, false, false)?;
+        let pd = next_table(pdpt, (virt >> 30) & 0x1FF, false, false)?;
 
         let pd_index = (virt >> 21) & 0x1FF;
         let pd_entry = (*pd).entries[pd_index];
         if pd_entry & PRESENT != 0 && pd_entry & HUGE != 0 {
-            split_huge(pd, pd_index, virt);
+            split_huge(pd, pd_index, virt, false);
         }
 
-        let pt = next_table(pd, pd_index, false)?;
+        let pt = next_table(pd, pd_index, false, false)?;
         let index = (virt >> 12) & 0x1FF;
         let entry = (*pt).entries[index];
         if entry & PRESENT == 0 {

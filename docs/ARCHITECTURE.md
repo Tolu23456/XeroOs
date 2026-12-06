@@ -148,7 +148,17 @@ delivery no longer depends on low memory.
   that push a CPU error code (8, 10–14, 17, 21, 29, 30) leave it in place;
   every other stub pushes a zero. A common stub saves the general-purpose
   registers, aligns the stack for the SysV call, invokes `interrupt_dispatch`,
-  restores the registers, and executes `iretq`.
+  restores the registers, and executes `iretq`. Vector `0x80` is a DPL3
+  interrupt gate so ring 3 can call it; `#DF` runs on IST1.
+- **Privilege-aware frame:** before touching per-CPU state the stub checks the
+  saved CS. A ring-3 entry executes `swapgs` so `gs:[0]` names the kernel
+  `PerCpu`; the epilogue swaps back only when returning to ring 3. The saved
+  frame carries the extra RSP and SS slots that hardware pushes on a privilege
+  change.
+- **TSS and IST:** each CPU has a 64-bit TSS descriptor in the GDT. `RSP0`
+  points at the kernel stack for the next ring-3 entry; IST1 points at a
+  dedicated 8 KiB stack so a corrupt kernel stack still lets `#DF` report.
+  Loading the GDT also runs `ltr` for the local CPU.
 - **Exceptions:** fatal exceptions print the vector, RIP, error code, and CR2
   (page fault) over the panic serial path, then halt. `int3` is the boot
   self-test: it must reach the dispatcher and return.
@@ -160,8 +170,28 @@ delivery no longer depends on low memory.
   for a new thread. This is the tickless skeleton: the handler chooses the next
   deadline; a deadline queue replaces the fixed interval when sleeping arrives.
 
-Still to come: TSS/IST for double faults, XMM save/restore in the stubs, FADT
-parsing to replace the hard-coded PM timer port, and a deadline queue.
+Still to come: XMM save/restore in the stubs, FADT parsing to replace the
+hard-coded PM timer port, and a deadline queue.
+
+## Ring 3 and syscall entry (pre-M4)
+
+- **Segments:** the GDT holds kernel code/data at `0x08`/`0x10` and user
+  code/data at `0x20`/`0x18` (selectors `0x23`/`0x1B`, DPL3). The TSS supplies
+  the kernel stack on the privilege change.
+- **Syscall ABI:** the first entry is the legacy `int 0x80` gate. A frame
+  carries the syscall number in `rax`; `dispatch` returns the result in the
+  same slot. `SYS_PING` proves the path and `SYS_EXIT` ends the smoke test.
+  A `syscall`/`sysret` fast path can sit behind the same dispatcher later.
+- **User mappings:** `map_page`/`map_pages` propagate the `USER` bit through
+  every level of the page-table walk, so a leaf mapping is reachable from ring
+  3. `USER` is not yet exposed to untrusted code; the first user thread is a
+  fixed nine-byte program in a kernel-owned frame.
+- **Smoke test:** a kernel thread maps one code and one stack frame, sets
+  `RSP0`, builds a ring-3 `iretq` frame, and enters user mode. The program
+  executes `int 0x80` with `SYS_EXIT`; the handler rewrites the frame to a
+  ring-0 return on the dedicated kernel stack, and the thread frees the user
+  frames and exits. This exercises the TSS stack switch, `swapgs`, the DPL3
+  gate, and the user page-table bits end to end.
 
 ## Threads and SMP (M3)
 

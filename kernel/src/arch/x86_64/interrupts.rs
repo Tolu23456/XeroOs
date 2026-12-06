@@ -59,11 +59,11 @@ impl IdtEntry {
         }
     }
 
-    fn new(handler: u64, selector: u16, type_attr: u8) -> Self {
+    fn new(handler: u64, selector: u16, type_attr: u8, ist: u8) -> Self {
         Self {
             offset_low: (handler & 0xFFFF) as u16,
             selector,
-            ist: 0,
+            ist,
             type_attr,
             offset_mid: ((handler >> 16) & 0xFFFF) as u16,
             offset_high: (handler >> 32) as u32,
@@ -101,7 +101,11 @@ pub fn load() {
         let table = &isr_table;
         let idt = core::ptr::addr_of_mut!(IDT);
         for vector in 0..256 {
-            (*idt)[vector] = IdtEntry::new(table[vector], 0x08, 0x8E);
+            // #DF runs on IST1 so a bad kernel stack cannot triple-fault.
+            let ist = if vector == 8 { 1 } else { 0 };
+            // The legacy syscall vector is callable from ring 3.
+            let type_attr = if vector == 0x80 { 0xEE } else { 0x8E };
+            (*idt)[vector] = IdtEntry::new(table[vector], 0x08, type_attr, ist);
         }
 
         let pointer = core::ptr::addr_of_mut!(IDT_POINTER);
@@ -142,6 +146,8 @@ pub extern "C" fn interrupt_dispatch(frame: *mut InterruptFrame) {
             crate::arch::x86_64::apic::tlb_ack();
             crate::arch::x86_64::apic::eoi();
         }
+        // Legacy syscall entry.
+        0x80 => crate::sys::dispatch(frame),
         // The LAPIC spurious vector needs no EOI and no action.
         0xFF => {}
         vector @ 0..=31 => fatal_exception(frame, vector),

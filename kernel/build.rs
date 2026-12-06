@@ -27,6 +27,9 @@ fn main() {
     let mut asm = String::new();
     asm.push_str(".intel_syntax noprefix\n.section .text\n");
     asm.push_str(".global isr_common\n.type isr_common, @function\nisr_common:\n");
+    // At entry the frame is [vector][error][rip][cs][rflags]. If CS says ring 3,
+    // swap to the kernel GS base before any per-CPU access.
+    asm.push_str("    test byte ptr [rsp + 24], 3\n    jz 1f\n    swapgs\n1:\n");
     for reg in [
         "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12",
         "r13", "r14", "r15",
@@ -43,6 +46,8 @@ fn main() {
     ] {
         asm.push_str(&format!("    pop {reg}\n"));
     }
+    // Returning to ring 3: park the kernel GS base again before `iretq`.
+    asm.push_str("    test byte ptr [rsp + 24], 3\n    jz 2f\n    swapgs\n2:\n");
     asm.push_str("    add rsp, 16\n    iretq\n");
 
     for vector in 0..256 {
