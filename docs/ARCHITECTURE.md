@@ -100,9 +100,13 @@ publish.
 3. `kernel/entry64.S` immediately jumps to its linked higher-half address,
    loads the flat data segments, switches to its own stack with RIP-relative
    addressing, clears `.bss`, enables SSE, and calls the Rust `kernel_main`.
-4. `kernel_main` proves it is running high, then brings up serial, memory, the
-   IDT, the scheduler, the timer, and the second CPU.
-5. Later: ACPI parsing, per-domain page tables, IPC, and the first user-space
+4. `kernel_main` proves it is running high, installs a higher-half GDT, then
+   brings up serial, memory, the IDT, the scheduler, the timer, and the second
+   CPU.
+5. After the AP is online, the bootstrap identity map is removed and a TLB
+   shootdown makes the AP drop its stale low mappings. From then on the kernel
+   reaches physical memory only through the higher-half direct map.
+6. Later: ACPI parsing, per-domain page tables, IPC, and the first user-space
    `init`.
 
 ## Memory (M1)
@@ -113,12 +117,13 @@ publish.
   (stage 1, multiboot info, heap, bitmap, page tables), are reserved at boot.
   Every allocated frame is zeroed through the direct map before it is returned.
 - **Paging:** four-level x86_64 tables live in `.bss`. PML4[511] maps the first
-  1 GiB at `KERNEL_BASE = 0xFFFFFFFF80000000` with 2 MiB pages; PML4[0] keeps a
-  bootstrap identity map for the AP trampoline, sharing the same page
-  directory. `map_page` and `unmap_page` split huge pages on demand and
-  allocate page tables from the frame allocator. Entries store physical
-  addresses; `phys_to_virt`/`virt_to_phys` bridge to the direct map. `invlpg`
-  keeps the TLB coherent; splitting reloads CR3.
+  1 GiB at `KERNEL_BASE = 0xFFFFFFFF80000000` with 2 MiB pages. PML4[0] starts
+  with a bootstrap identity map for the AP trampoline, sharing the same page
+  directory, and is cleared once the AP is online. `map_page` and `unmap_page`
+  split huge pages on demand and allocate page tables from the frame
+  allocator. Entries store physical addresses; `phys_to_virt`/`virt_to_phys`
+  bridge to the direct map. `invlpg` keeps the TLB coherent; splitting reloads
+  CR3.
 - **Higher half:** the kernel is linked at `0xFFFFFFFF80100000`. The 64-bit
   entry starts at its physical alias, then jumps to the linked address before
   touching absolute data. The target uses LLVM's `kernel` code model, so static
@@ -131,9 +136,10 @@ publish.
   4 KiB page; `Vec` push/read through the heap; assert `kernel_main` runs above
   `KERNEL_BASE`.
 
-Per-domain page tables arrive with M4. The low identity map is a bootstrap
-artifact for AP bring-up and can be dropped once AP startup hands off through
-the higher half.
+Per-domain page tables arrive with M4. The low identity map is gone by the end
+of boot: it exists only until the AP has left the real-mode trampoline. The
+kernel GDT and the APIC mapping both live above `KERNEL_BASE`, so interrupt
+delivery no longer depends on low memory.
 
 ## Interrupts and time (M2)
 
@@ -145,9 +151,9 @@ the higher half.
 - **Exceptions:** fatal exceptions print the vector, RIP, error code, and CR2
   (page fault) over the panic serial path, then halt. `int3` is the boot
   self-test: it must reach the dispatcher and return.
-- **LAPIC:** the APIC page is mapped uncached at `0x4000_0000`; the legacy 8259
-  PIC is masked. The timer is calibrated against the ACPI PM timer
-  (3.579545 MHz, q35 port `0x608`) over a 10 ms window.
+- **LAPIC:** the APIC page is mapped uncached at `KERNEL_BASE + 0x4000_0000`;
+  the legacy 8259 PIC is masked. The timer is calibrated against the ACPI PM
+  timer (3.579545 MHz, q35 port `0x608`) over a 10 ms window.
 - **Timer:** vector `0x40`, one-shot, divide by 1. Each expiry increments a
   global and per-CPU tick, sends EOI, re-arms for 10 ms, and asks the scheduler
   for a new thread. This is the tickless skeleton: the handler chooses the next
@@ -183,18 +189,23 @@ parsing to replace the hard-coded PM timer port, and a deadline queue.
 - **AP bring-up:** the BSP copies a real-mode trampoline to physical `0x7000`,
   patches in the kernel PML4, an AP stack, the Rust entry point, and the CPU
   index, then sends INIT-SIPI-SIPI to the next local APIC. The AP walks
-  real → protected → long mode, installs its per-CPU state and the shared IDT,
-  starts its LAPIC timer, and runs its own scheduler. Its GDT keeps the same
-  selector layout as the IDT (`0x08` 64-bit code, `0x10` data, `0x18` 32-bit
-  bring-up code).
+  real → protected → long mode, swaps the trampoline's low GDT for the shared
+  higher-half GDT, installs its per-CPU state and the shared IDT, starts its
+  LAPIC timer, and runs its own scheduler.
+- **Identity-map removal:** after the AP is online the BSP clears PML4[0],
+  reloads CR3, and broadcasts a TLB-shootdown IPI (vector `0x41`). The AP
+  reloads CR3 and acknowledges, so no CPU keeps a low mapping. The GDT must be
+  higher-half first: interrupt delivery reads it, and a low GDT would fault at
+  its own physical address.
 - **Benchmarks:** three CPU-bound workers (two on the BSP, one on the AP) prove
   preemption and SMP progress; two yielder threads measure a scheduler round
   trip. On QEMU/KVM the round trip is a few hundred nanoseconds.
 
 The M3 limits are deliberate: threads are pinned, stacks are not reclaimed on
-exit, APIC IDs are assumed to be 0 and 1, there is no TLB shootdown, and the
-timer period is approximate. Load balancing, stack reclamation, MADT parsing,
-and a deadline queue come later.
+exit, APIC IDs are assumed to be 0 and 1, the TLB shootdown is one global
+broadcast with no address range, and the timer period is approximate. Load
+balancing, stack reclamation, MADT parsing, ranged shootdowns, and a deadline
+queue come later.
 
 ## Isolation invariants (tested, not promised)
 

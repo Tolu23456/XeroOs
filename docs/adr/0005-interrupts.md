@@ -7,7 +7,8 @@
 
 M2 needs a working IDT, a way to diagnose CPU exceptions, and a timer that can
 drive future scheduling. The kernel is single-CPU at this point, still runs on
-its identity map, and has no TSS or per-domain address spaces.
+its identity map, and has no TSS or per-domain address spaces. (ADR-0007 moved
+the kernel, GDT, and APIC out of low memory.)
 
 ## Decision
 
@@ -23,8 +24,8 @@ its identity map, and has no TSS or per-domain address spaces.
   and CR2 for page faults, then halts. `int3` is the exception self-test: it
   must reach the dispatcher and return.
 - **LAPIC, not the PIC.** The legacy 8259 is masked. The APIC page is mapped
-  uncached at `0x4000_0000`, the APIC is enabled through MSR `0x1B`, and the
-  spurious vector is `0xFF`.
+  uncached at `0x4000_0000` (ADR-0007 moved it to `KERNEL_BASE + 0x4000_0000`),
+  the APIC is enabled through MSR `0x1B`, and the spurious vector is `0xFF`.
 - **Calibration.** The LAPIC timer is calibrated against the ACPI PM timer
   (3.579545 MHz, q35 port `0x608`) over 10 ms. If the PM timer appears stuck,
   calibration falls back to a nominal 100 MHz.

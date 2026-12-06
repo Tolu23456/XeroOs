@@ -136,6 +136,12 @@ pub extern "C" fn interrupt_dispatch(frame: *mut InterruptFrame) {
     match frame.vector {
         3 => BREAKPOINT_HIT.store(true, Ordering::SeqCst),
         0x40 => crate::time::on_timer_tick(),
+        // TLB shootdown: drop stale translations, then acknowledge.
+        0x41 => {
+            crate::arch::x86_64::reload_cr3();
+            crate::arch::x86_64::apic::tlb_ack();
+            crate::arch::x86_64::apic::eoi();
+        }
         // The LAPIC spurious vector needs no EOI and no action.
         0xFF => {}
         vector @ 0..=31 => fatal_exception(frame, vector),

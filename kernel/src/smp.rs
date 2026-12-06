@@ -40,6 +40,9 @@ extern "C" {
 #[no_mangle]
 pub extern "C" fn ap_entry(cpu_id: u32) -> ! {
     let id = cpu_id as usize;
+    // The trampoline's GDT lives at 0x7000. Swap it for the higher-half GDT
+    // before anything can take an interrupt, and before `cpu::init` sets GS.
+    crate::arch::x86_64::gdt::load();
     crate::cpu::init(id);
     crate::arch::x86_64::interrupts::load();
     apic::init_ap();
@@ -119,6 +122,33 @@ pub fn init() {
         core::hint::spin_loop();
     }
     println!("  smp             : ap {} online", AP_CPU);
+}
+
+/// Remove the low identity map after every AP is online and make the other
+/// CPUs drop their stale translations.
+///
+/// Runs on the BSP with interrupts disabled. From this point on the kernel
+/// reaches physical memory only through the higher-half direct map.
+pub fn drop_identity() {
+    crate::memory::drop_identity();
+    apic::broadcast_tlb_shootdown();
+
+    let expected = crate::cpu::online_count().saturating_sub(1) as u32;
+    let start = apic::pm_ticks();
+    while apic::tlb_acks() < expected {
+        if apic::pm_elapsed(start) > apic::PM_FREQ as u32 {
+            println!("  identity map    : shootdown timeout");
+            return;
+        }
+        core::hint::spin_loop();
+    }
+
+    assert_eq!(
+        crate::memory::translate(0x1000),
+        None,
+        "identity map still present"
+    );
+    println!("  identity map    : dropped");
 }
 
 fn wait_pm(ticks: u32) {

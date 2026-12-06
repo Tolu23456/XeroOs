@@ -136,6 +136,22 @@ pub fn pml4_phys() -> usize {
     virt_to_phys(core::ptr::addr_of!(PML4) as usize)
 }
 
+/// Remove the bootstrap identity map (PML4[0]) and flush this CPU's TLB.
+///
+/// The AP trampoline needs low mappings until it reaches long mode, so this
+/// must run only after every AP is online. Other CPUs must reload CR3 through
+/// a TLB shootdown.
+pub fn drop_identity() {
+    let _guard = PAGING.lock();
+
+    // SAFETY: the kernel page tables are valid and the paging lock is held.
+    unsafe {
+        let root = pml4();
+        (*root).entries[0] = 0;
+        write_cr3(virt_to_phys(root as usize) as u64);
+    }
+}
+
 /// Map one 4 KiB page. `virt` and `phys` must be 4 KiB aligned.
 pub fn map_page(virt: usize, phys: usize, flags: u64) {
     assert_eq!(virt & 0xFFF, 0, "map_page: unaligned virtual address");

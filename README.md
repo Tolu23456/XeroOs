@@ -33,6 +33,7 @@ mode, higher-half paging with a 1 GiB direct map, bitmap frame allocator, 1 MiB
 kernel heap, 256-entry IDT, local APIC, one-shot timer, preemptive kernel
 threads with per-CPU round-robin run queues, and a second CPU brought online
 through an INIT-SIPI trampoline. The kernel is linked at
-`0xFFFFFFFF80100000`; boot self-tests cover memory, `int3`, timer delivery,
-preemption, SMP progress, a higher-half address check, and a context-switch
-benchmark.
+`0xFFFFFFFF80100000`, installs a higher-half GDT, and drops the bootstrap
+identity map once the AP is online (with a TLB-shootdown IPI). Boot self-tests
+cover memory, `int3`, timer delivery, preemption, SMP progress, a higher-half
+address check, identity-map removal, and a context-switch benchmark.

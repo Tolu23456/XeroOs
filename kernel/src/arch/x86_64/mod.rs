@@ -1,5 +1,6 @@
 pub mod apic;
 pub mod context;
+pub mod gdt;
 pub mod interrupts;
 pub mod port;
 
@@ -34,6 +35,14 @@ pub unsafe fn write_cr3(value: u64) {
     // SAFETY: the caller guarantees the new table is usable.
     unsafe {
         asm!("mov cr3, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Flush non-global TLB entries by reloading CR3.
+pub fn reload_cr3() {
+    // SAFETY: reloading the current root only invalidates TLB entries.
+    unsafe {
+        write_cr3(read_cr3());
     }
 }
 

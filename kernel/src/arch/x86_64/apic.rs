@@ -1,21 +1,22 @@
 //! Local APIC and its one-shot timer.
 //!
-//! The APIC page is mapped at `APIC_VIRT` (uncached) and the timer is
-//! calibrated against the ACPI PM timer. Each expiry re-arms one shot; the
-//! kernel decides the next deadline, which is the skeleton a real tickless
+//! The APIC page is mapped in the higher half at `APIC_VIRT` (uncached) and the
+//! timer is calibrated against the ACPI PM timer. Each expiry re-arms one shot;
+//! the kernel decides the next deadline, which is the skeleton a real tickless
 //! scheduler will use.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::x86_64::port::{inl, outb};
 use crate::arch::x86_64::{rdmsr, wrmsr};
-use crate::memory::{map_page, WRITABLE};
+use crate::memory::{map_page, KERNEL_BASE, WRITABLE};
 
 const APIC_BASE_MSR: u32 = 0x1B;
 const APIC_ENABLE: u64 = 1 << 11;
 
-/// The APIC page is above the identity map, so it gets a dedicated mapping.
-const APIC_VIRT: usize = 0x4000_0000;
+/// The APIC page lives just past the 1 GiB direct map, so it gets a dedicated
+/// mapping that survives dropping the low identity map.
+const APIC_VIRT: usize = KERNEL_BASE + 0x4000_0000;
 const PAGE_CACHE_DISABLE: u64 = 1 << 4;
 
 const REG_ID: usize = 0x020;
@@ -29,6 +30,8 @@ const REG_TIMER_CURRENT: usize = 0x390;
 const REG_TIMER_DIVIDE: usize = 0x3E0;
 
 const TIMER_VECTOR: u32 = 0x40;
+/// IPI vector asking a CPU to reload CR3 after a page-table change.
+pub const TLB_VECTOR: u32 = 0x41;
 const SPURIOUS_VECTOR: u32 = 0xFF;
 
 /// ACPI PM timer: 3.579545 MHz, 24-bit, at the q35 PM base + 8.
@@ -39,6 +42,7 @@ const PM_TIMER_PORT: u16 = 0x608;
 pub const TICK_MS: u64 = 10;
 
 static TICKS_PER_MS: AtomicU64 = AtomicU64::new(0);
+static TLB_ACKS: AtomicU32 = AtomicU32::new(0);
 
 fn read(offset: usize) -> u32 {
     // SAFETY: `offset` is a valid APIC register and the page is mapped.
@@ -89,6 +93,25 @@ fn send_ipi(dest: u32, low: u32) {
             break;
         }
     }
+}
+
+/// Ask every other online CPU to reload CR3. Returns once the IPI has been
+/// handed to the bus; callers that need the flush to finish wait on
+/// `tlb_acks`.
+pub fn broadcast_tlb_shootdown() {
+    TLB_ACKS.store(0, Ordering::Release);
+    // Fixed delivery, all-excluding-self destination shorthand.
+    send_ipi(0, 0x000C_0000 | TLB_VECTOR);
+}
+
+/// Acknowledge a TLB shootdown IPI. Called from the interrupt dispatcher.
+pub fn tlb_ack() {
+    TLB_ACKS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Number of CPUs that have acknowledged the current shootdown.
+pub fn tlb_acks() -> u32 {
+    TLB_ACKS.load(Ordering::Acquire)
 }
 
 /// Enable the LAPIC, calibrate the timer, and start the first one-shot.

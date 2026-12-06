@@ -47,6 +47,11 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     println!("  kernel base     : {:#018x}", memory::KERNEL_BASE);
     println!("  running at      : {here:#018x}");
 
+    // Replace the boot stub's low GDT. Interrupt delivery reads the GDT, so it
+    // must live above KERNEL_BASE before the identity map is dropped. This must
+    // precede `thread::init`, which installs the GS base.
+    arch::x86_64::gdt::load();
+
     memory::init(mbi);
 
     // Interrupts stay disabled through scheduler and AP bring-up. The timer is
@@ -55,6 +60,9 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     thread::init();
     time::init();
     smp::init();
+    // The AP trampoline is finished; from here the kernel reaches physical
+    // memory only through the higher-half direct map.
+    smp::drop_identity();
     time::start();
 
     thread::spawn("worker-a", bench::worker, 0);

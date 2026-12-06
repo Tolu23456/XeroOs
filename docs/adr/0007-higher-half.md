@@ -32,10 +32,19 @@ memory through an explicit direct map.
   `next_table`, `split_huge`, and `translate` convert entries with
   `phys_to_virt`; `pml4_phys` converts the root with `virt_to_phys`. The frame
   allocator zeroes frames through the direct map.
-- **Why keep the identity map.** The AP trampoline executes at physical
-  `0x7000` in real/protected mode and loads CR3 before reaching long mode, so
-  it needs low identity mappings. M4 can drop PML4[0] once AP bring-up hands
-  off through the higher half.
+- **Temporary identity map.** The AP trampoline executes at physical `0x7000`
+  in real/protected mode and loads CR3 before reaching long mode, so it needs
+  low identity mappings. Once the AP is online, `smp::drop_identity` clears
+  PML4[0], reloads CR3, and broadcasts a TLB-shootdown IPI; the AP reloads CR3
+  and acknowledges. From then on the identity map does not exist.
+- **Higher-half GDT.** Interrupt delivery reads the GDT to load the code
+  segment, so a low GDT would page-fault at its own physical address after the
+  identity map is gone. The kernel installs a static GDT above `KERNEL_BASE` on
+  the BSP (before the scheduler and GS base) and again at the start of
+  `ap_entry`, replacing the trampoline's low GDT.
+- **APIC high.** The LAPIC page is mapped uncached at `KERNEL_BASE +
+  0x4000_0000`, outside the direct map, so it survives the identity-map
+  removal.
 
 ## Consequences
 
@@ -43,12 +52,14 @@ memory through an explicit direct map.
   statics live in the top 2 GiB.
 - The direct map is still 1 GiB, matching `IDENTITY_LIMIT`; growing it means
   filling more page-directory entries.
-- The low identity map is a bootstrap artifact, not part of the future
-  per-domain address space.
-- Device mappings such as the local APIC still live at low virtual addresses
-  (`0x4000_0000`) inside the identity region; moving them high is an M4
-  cleanup.
+- The low identity map exists only during AP bring-up; it is not part of the
+  future per-domain address space.
+- Device mappings such as the local APIC live in the higher half, above the
+  direct map, and do not depend on low memory.
+- The TLB shootdown is a single global broadcast; M4 will need a ranged
+  variant for per-domain mappings.
 - `objcopy -O binary` still emits a small flat payload because `.bss` is zeroed
   at runtime; the image and `.bss` remain below the reserved physical boundary.
-- A future AP handoff that does not start in real mode can remove the identity
-  map entirely.
+- A future AP handoff that does not start in real mode could skip the identity
+  map altogether, but the current path still needs it until the AP reaches long
+  mode.

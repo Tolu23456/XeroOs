@@ -7,7 +7,7 @@ mod heap;
 mod paging;
 
 pub use frame::{alloc_frame, free_frame, kernel_end, reserve};
-pub use paging::{map_page, pml4_phys, translate, unmap_page, WRITABLE};
+pub use paging::{drop_identity, map_page, pml4_phys, translate, unmap_page, WRITABLE};
 
 use multiboot::MultibootInfo;
 
