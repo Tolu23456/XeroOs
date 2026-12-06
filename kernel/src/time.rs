@@ -28,11 +28,23 @@ pub fn start() {
 
 /// Called from the interrupt dispatcher for the timer vector.
 pub fn on_timer_tick() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
-    cpu::current().ticks.fetch_add(1, Ordering::Relaxed);
+    let cpu = cpu::current();
+    let cpu_id = cpu.id.load(Ordering::Relaxed);
+    cpu.ticks.fetch_add(1, Ordering::Relaxed);
+    // Only the BSP advances the global clock. Every CPU has its own timer at
+    // the same interval, so counting every CPU's ticks would make the global
+    // clock run at N times wall speed. Deadlines are expressed in these ticks,
+    // so they must match wall time on a machine with any number of CPUs.
+    if cpu_id == 0 {
+        TICKS.fetch_add(1, Ordering::Relaxed);
+    }
 
     apic::eoi();
     apic::start_one_shot_ms(apic::TICK_MS);
+
+    // Release any blocked IPC that has passed its deadline before choosing the
+    // next thread, so a timed-out waiter becomes runnable on this tick.
+    thread::check_timeouts(TICKS.load(Ordering::Relaxed));
 
     // Interrupt gates leave IF clear, which is exactly what `schedule` expects.
     thread::schedule();

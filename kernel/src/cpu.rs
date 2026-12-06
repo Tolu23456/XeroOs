@@ -42,6 +42,8 @@ pub struct PerCpu {
     pub ticks: AtomicU64,
     pub switches: AtomicU64,
     pub online: AtomicBool,
+    /// A reschedule IPI is in flight or pending; coalesces wakeups.
+    pub resched_pending: AtomicBool,
 }
 
 impl PerCpu {
@@ -59,6 +61,7 @@ impl PerCpu {
             ticks: AtomicU64::new(0),
             switches: AtomicU64::new(0),
             online: AtomicBool::new(false),
+            resched_pending: AtomicBool::new(false),
         }
     }
 }

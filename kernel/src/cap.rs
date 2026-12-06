@@ -22,6 +22,8 @@ pub const EBADF: u64 = u64::MAX - 2;
 pub const EACCES: u64 = u64::MAX - 3;
 /// The domain's handle table is full.
 pub const ENOMEM: u64 = u64::MAX - 4;
+/// A blocking IPC operation hit its deadline.
+pub const ETIMEDOUT: u64 = u64::MAX - 5;
 
 /// A set of permissions on an object.
 #[derive(Clone, Copy, PartialEq, Eq)]

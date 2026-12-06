@@ -26,9 +26,11 @@ pub const SYS_EXIT: u64 = 1;
 pub const SYS_WRITE: u64 = 2;
 /// Create an endpoint and return a handle carrying SEND|RECV|GRANT.
 pub const SYS_ENDPOINT_CREATE: u64 = 3;
-/// Send one message: `rdi` handle, `rsi`/`rdx`/`r10`/`r8` words.
+/// Send one message: `rdi` handle, `rsi`/`rdx`/`r10`/`r8` words, `r9` timeout
+/// in milliseconds (0 blocks forever).
 pub const SYS_SEND: u64 = 4;
-/// Receive one message: `rdi` handle, `rsi` user pointer to four words.
+/// Receive one message: `rdi` handle, `rsi` user pointer to five words, `rdx`
+/// timeout in milliseconds (0 blocks forever).
 pub const SYS_RECV: u64 = 5;
 /// Close a handle: `rdi` handle.
 pub const SYS_CLOSE: u64 = 6;
@@ -137,12 +139,13 @@ pub fn dispatch(frame: &mut InterruptFrame) {
         }
         SYS_SEND => {
             let message = ipc::Message::new([frame.rsi, frame.rdx, frame.r10, frame.r8]);
+            let deadline = crate::thread::deadline_after_ms(frame.r9);
             frame.rax = match current_domain().cap(frame.rdi, Rights::SEND) {
                 Ok(cap) => match cap.object.endpoint() {
-                    Some(endpoint) => {
-                        ipc::send(endpoint, message);
-                        0
-                    }
+                    Some(endpoint) => match ipc::send(endpoint, message, deadline) {
+                        Ok(()) => 0,
+                        Err(code) => code,
+                    },
                     None => EBADF,
                 },
                 Err(code) => code,
@@ -158,8 +161,10 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                                 words: [frame.rdx, frame.r10, frame.r8, frame.r9],
                                 cap: Some(cap),
                             };
-                            ipc::send(endpoint, message);
-                            0
+                            match ipc::send(endpoint, message, 0) {
+                                Ok(()) => 0,
+                                Err(code) => code,
+                            }
                         }
                         Err(code) => code,
                     },
@@ -229,16 +234,21 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             frame.rax = match domain.cap(frame.rdi, Rights::RECV) {
                 Ok(cap) => match cap.object.endpoint() {
                     Some(endpoint) => {
-                        let message = ipc::recv(endpoint);
-                        let mut cap_handle = 0;
-                        if let Some(cap) = message.cap {
-                            cap_handle = domain
-                                .install_cap(cap.object, cap.rights)
-                                .expect("recv: reserved handle slot disappeared");
-                        }
-                        let bytes = message_bytes(&message.words, cap_handle);
-                        match crate::user::copy_to_user(frame.rsi as usize, &bytes) {
-                            Ok(()) => 0,
+                        let deadline = crate::thread::deadline_after_ms(frame.rdx);
+                        match ipc::recv(endpoint, deadline) {
+                            Ok(message) => {
+                                let mut cap_handle = 0;
+                                if let Some(cap) = message.cap {
+                                    cap_handle = domain
+                                        .install_cap(cap.object, cap.rights)
+                                        .expect("recv: reserved handle slot disappeared");
+                                }
+                                let bytes = message_bytes(&message.words, cap_handle);
+                                match crate::user::copy_to_user(frame.rsi as usize, &bytes) {
+                                    Ok(()) => 0,
+                                    Err(code) => code,
+                                }
+                            }
                             Err(code) => code,
                         }
                     }

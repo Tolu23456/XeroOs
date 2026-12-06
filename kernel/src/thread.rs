@@ -13,7 +13,8 @@
 use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::x86_64::context::{switch_context, Context};
 use crate::cpu;
@@ -51,6 +52,10 @@ pub struct Thread {
     pub domain: Arc<Domain>,
     /// A message handed straight to this thread by a blocked-on-send fast path.
     ipc: SpinLock<Option<Message>>,
+    /// Absolute timer tick at which a blocked IPC gives up, or 0 for none.
+    deadline: AtomicU64,
+    /// Set when a deadline expired and woke this thread.
+    timed_out: AtomicBool,
 }
 
 // SAFETY: a `Thread` is owned by exactly one CPU at a time. The scheduler
@@ -96,6 +101,8 @@ fn create(
         switches: AtomicU64::new(0),
         domain,
         ipc: SpinLock::new(None),
+        deadline: AtomicU64::new(0),
+        timed_out: AtomicBool::new(false),
     });
 
     LIVE.fetch_add(1, Ordering::Relaxed);
@@ -175,6 +182,8 @@ pub fn init() {
         switches: AtomicU64::new(0),
         domain: domain::kernel(),
         ipc: SpinLock::new(None),
+        deadline: AtomicU64::new(0),
+        timed_out: AtomicBool::new(false),
     });
     LIVE.fetch_add(1, Ordering::Relaxed);
     cpu.current.store(Box::into_raw(boot), Ordering::Relaxed);
@@ -238,16 +247,105 @@ pub fn current() -> *mut Thread {
     cpu::current().current.load(Ordering::Relaxed)
 }
 
-/// Mark a thread blocked. The caller must have arranged a wakeup first, under
-/// the same lock that the waker will use.
+/// Threads parked in a blocking IPC call, across all CPUs.
+///
+/// The timer scans this list for expired deadlines. Entries are added just
+/// before the state becomes `Blocked` and removed on wake; a `Running` entry is
+/// a thread between those two steps and is left for the next tick.
+static BLOCKED: SpinLock<Vec<usize>> = SpinLock::new(Vec::new());
+
+/// Mark a thread blocked until `deadline` (0 means no deadline).
+///
+/// The caller must have arranged a wakeup first, under the same lock that the
+/// waker will use.
 ///
 /// # Safety
 /// `thread` must be the running thread and must not be woken before it is
 /// registered with the primitive that will wake it.
-pub unsafe fn block(thread: *mut Thread) {
+pub unsafe fn block_until(thread: *mut Thread, deadline: u64) {
     // SAFETY: guaranteed by the caller.
     unsafe {
+        (*thread).deadline.store(deadline, Ordering::Relaxed);
+        (*thread).timed_out.store(false, Ordering::Relaxed);
+        // Publish the deadline before the state flips, so the timer either
+        // sees a `Running` thread (and waits) or a `Blocked` thread with a
+        // valid deadline.
+        BLOCKED.lock().push(thread as usize);
         (*thread).state.store(State::Blocked as u8, Ordering::Release);
+    }
+}
+
+/// Wake every blocked thread whose deadline has passed.
+///
+/// Called from the timer tick. Threads are collected under the list lock and
+/// woken after it is released, so `wake` can remove its own entry.
+pub fn check_timeouts(now: u64) {
+    let mut expired: Vec<*mut Thread> = Vec::new();
+    {
+        let mut blocked = BLOCKED.lock();
+        let mut index = 0;
+        while index < blocked.len() {
+            let thread = blocked[index] as *mut Thread;
+            // SAFETY: entries are live thread records; a dead or ready one is
+            // stale and can be dropped from the list.
+            let state = unsafe { (*thread).state.load(Ordering::Acquire) };
+            if state == State::Dead as u8 || state == State::Ready as u8 {
+                blocked.swap_remove(index);
+                continue;
+            }
+            if state == State::Blocked as u8 {
+                let deadline = unsafe { (*thread).deadline.load(Ordering::Relaxed) };
+                if deadline != 0 && now >= deadline {
+                    blocked.swap_remove(index);
+                    // SAFETY: the thread is blocked and about to be woken.
+                    unsafe {
+                        (*thread).timed_out.store(true, Ordering::Release);
+                        expired.push(thread);
+                    }
+                    continue;
+                }
+            }
+            index += 1;
+        }
+    }
+    for thread in expired {
+        // SAFETY: each thread is blocked and still owned by its CPU.
+        unsafe { wake(thread) };
+    }
+}
+
+/// Whether the calling thread was woken by a deadline. Clears the flag.
+pub fn take_timeout() -> bool {
+    let thread = current();
+    if thread.is_null() {
+        return false;
+    }
+    // SAFETY: `thread` is the calling thread.
+    unsafe { (*thread).timed_out.swap(false, Ordering::AcqRel) }
+}
+
+/// Convert a timeout in milliseconds to an absolute timer tick.
+///
+/// Zero means no deadline. A nonzero request always gets at least one tick so
+/// it cannot expire before the caller even blocks.
+pub fn deadline_after_ms(ms: u64) -> u64 {
+    if ms == 0 {
+        return 0;
+    }
+    let ticks = ms
+        .div_ceil(crate::arch::x86_64::apic::TICK_MS)
+        .max(1);
+    crate::time::ticks().wrapping_add(ticks)
+}
+
+/// Ask `cpu` to reschedule. Coalesces repeated requests into one IPI.
+fn request_resched(cpu: usize) {
+    let target = cpu::by_id(cpu);
+    if !target.online.load(Ordering::Acquire) {
+        return;
+    }
+    if !target.resched_pending.swap(true, Ordering::AcqRel) {
+        crate::arch::x86_64::apic::send_resched(target.apic_id.load(Ordering::Relaxed));
     }
 }
 
@@ -272,8 +370,15 @@ pub unsafe fn wake(thread: *mut Thread) {
             )
             .is_ok()
         {
-            let cpu = (*thread).cpu.load(Ordering::Relaxed) as usize;
-            cpu::by_id(cpu).run_queue.lock().push_back(thread as usize);
+            let target = (*thread).cpu.load(Ordering::Relaxed) as usize;
+            BLOCKED.lock().retain(|&entry| entry != thread as usize);
+            cpu::by_id(target).run_queue.lock().push_back(thread as usize);
+            // The thread may have been parked on another CPU. If that CPU is
+            // idle or busy with something long, an IPI makes it pick up the
+            // ready thread now instead of at the next timer tick.
+            if target != cpu::current().id.load(Ordering::Relaxed) as usize {
+                request_resched(target);
+            }
         }
     }
 }

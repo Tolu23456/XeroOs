@@ -75,7 +75,12 @@ impl Endpoint {
 }
 
 /// Send one message. Blocks while the queue is full and no receiver is ready.
-pub fn send(endpoint: &Endpoint, message: Message) {
+///
+/// `deadline` is an absolute timer tick, or 0 for no deadline. On expiry the
+/// message is dropped and `ETIMEDOUT` is returned; the sender removes itself
+/// from the wait list first, so a later receiver cannot deliver into a call
+/// that has already returned.
+pub fn send(endpoint: &Endpoint, message: Message, deadline: u64) -> Result<(), u64> {
     loop {
         let mut state = endpoint.state.lock();
 
@@ -83,30 +88,41 @@ pub fn send(endpoint: &Endpoint, message: Message) {
         if let Some(receiver) = state.receivers.pop_front() {
             // SAFETY: the receiver is a live, blocked thread; `deliver` wakes it.
             unsafe { thread::deliver(receiver, message) };
-            return;
+            return Ok(());
         }
 
         if state.queue.len() < endpoint.capacity {
             state.queue.push_back(message);
-            return;
+            return Ok(());
         }
 
         let current = thread::current();
         // SAFETY: `current` is the calling thread, which is running right now.
-        unsafe { thread::block(current) };
+        unsafe { thread::block_until(current, deadline) };
         state.senders.push_back(current);
         drop(state);
         SEND_BLOCKS.fetch_add(1, Ordering::Relaxed);
         thread::schedule();
+
+        if thread::take_timeout() {
+            let mut state = endpoint.state.lock();
+            if let Some(index) = state.senders.iter().position(|&thread| thread == current) {
+                state.senders.remove(index);
+                return Err(crate::cap::ETIMEDOUT);
+            }
+            // A receiver already popped us and made room; retry the send.
+        }
     }
 }
 
 /// Receive one message. Blocks while the queue is empty.
-pub fn recv(endpoint: &Endpoint) -> Message {
+///
+/// `deadline` is an absolute timer tick, or 0 for no deadline.
+pub fn recv(endpoint: &Endpoint, deadline: u64) -> Result<Message, u64> {
     loop {
         // A sender may have handed the message to us directly.
         if let Some(message) = thread::take_ipc() {
-            return message;
+            return Ok(message);
         }
 
         let mut state = endpoint.state.lock();
@@ -115,15 +131,25 @@ pub fn recv(endpoint: &Endpoint) -> Message {
                 // SAFETY: the sender is a live, blocked thread.
                 unsafe { thread::wake(sender) };
             }
-            return message;
+            return Ok(message);
         }
 
         let current = thread::current();
         // SAFETY: `current` is the calling thread, which is running right now.
-        unsafe { thread::block(current) };
+        unsafe { thread::block_until(current, deadline) };
         state.receivers.push_back(current);
         drop(state);
         thread::schedule();
+
+        if thread::take_timeout() {
+            let mut state = endpoint.state.lock();
+            if let Some(index) = state.receivers.iter().position(|&thread| thread == current) {
+                state.receivers.remove(index);
+                return Err(crate::cap::ETIMEDOUT);
+            }
+            // A sender already popped us; the message is in the handoff slot,
+            // so loop and take it.
+        }
     }
 }
 
@@ -170,8 +196,8 @@ fn test_endpoint() -> Arc<Endpoint> {
 
 extern "C" fn blocker_entry(_arg: usize) -> ! {
     let endpoint = test_endpoint();
-    send(&endpoint, Message::new([1, 0, 0, 0]));
-    send(&endpoint, Message::new([2, 0, 0, 0]));
+    send(&endpoint, Message::new([1, 0, 0, 0]), 0).expect("ipc: first send");
+    send(&endpoint, Message::new([2, 0, 0, 0]), 0).expect("ipc: second send");
     thread::exit()
 }
 
@@ -180,8 +206,8 @@ extern "C" fn drainer_entry(_arg: usize) -> ! {
     while SEND_BLOCKS.load(Ordering::Relaxed) == 0 && RECEIVED.load(Ordering::Relaxed) == 0 {
         thread::yield_now();
     }
-    let first = recv(&endpoint);
-    let second = recv(&endpoint);
+    let first = recv(&endpoint, 0).expect("ipc: first recv");
+    let second = recv(&endpoint, 0).expect("ipc: second recv");
     assert_eq!(first.words[0], 1, "ipc: first blocking message");
     assert_eq!(second.words[0], 2, "ipc: second blocking message");
     RECEIVED.store(2, Ordering::Release);
@@ -194,12 +220,20 @@ pub fn self_test() {
     let endpoint = Endpoint::new(2);
     assert_eq!(endpoint.queued(), 0, "ipc: fresh queue");
     assert!(!is_full(&endpoint), "ipc: fresh queue reported full");
-    send(&endpoint, Message::new([1, 2, 3, 4]));
-    send(&endpoint, Message::new([5, 6, 7, 8]));
+    send(&endpoint, Message::new([1, 2, 3, 4]), 0).expect("ipc: send one");
+    send(&endpoint, Message::new([5, 6, 7, 8]), 0).expect("ipc: send two");
     assert_eq!(endpoint.queued(), 2, "ipc: queue depth");
     assert!(is_full(&endpoint), "ipc: full queue not reported");
-    assert_eq!(recv(&endpoint).words, [1, 2, 3, 4], "ipc: first message");
-    assert_eq!(recv(&endpoint).words, [5, 6, 7, 8], "ipc: second message");
+    assert_eq!(
+        recv(&endpoint, 0).expect("ipc: recv one").words,
+        [1, 2, 3, 4],
+        "ipc: first message"
+    );
+    assert_eq!(
+        recv(&endpoint, 0).expect("ipc: recv two").words,
+        [5, 6, 7, 8],
+        "ipc: second message"
+    );
     assert_eq!(endpoint.queued(), 0, "ipc: drained queue");
     println!("    ipc    : ok (queue)");
 }

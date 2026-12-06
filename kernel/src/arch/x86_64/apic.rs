@@ -32,6 +32,8 @@ const REG_TIMER_DIVIDE: usize = 0x3E0;
 const TIMER_VECTOR: u32 = 0x40;
 /// IPI vector asking a CPU to reload CR3 after a page-table change.
 pub const TLB_VECTOR: u32 = 0x41;
+/// IPI vector asking a CPU to run the scheduler now.
+pub const RESCHED_VECTOR: u32 = 0x42;
 const SPURIOUS_VECTOR: u32 = 0xFF;
 
 /// ACPI PM timer: 3.579545 MHz, 24-bit, at the q35 PM base + 8.
@@ -107,6 +109,11 @@ pub fn broadcast_tlb_shootdown() {
 /// Acknowledge a TLB shootdown IPI. Called from the interrupt dispatcher.
 pub fn tlb_ack() {
     TLB_ACKS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Ask `dest` to reschedule. The target's handler runs the scheduler.
+pub fn send_resched(dest: u32) {
+    send_ipi(dest, RESCHED_VECTOR);
 }
 
 /// Number of CPUs that have acknowledged the current shootdown.

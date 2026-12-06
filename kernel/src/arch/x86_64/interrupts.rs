@@ -159,6 +159,14 @@ pub extern "C" fn interrupt_dispatch(frame: *mut InterruptFrame) {
             crate::arch::x86_64::apic::tlb_ack();
             crate::arch::x86_64::apic::eoi();
         }
+        // Reschedule IPI: a thread was made ready on this CPU.
+        0x42 => {
+            crate::cpu::current()
+                .resched_pending
+                .store(false, Ordering::Release);
+            crate::arch::x86_64::apic::eoi();
+            crate::thread::schedule();
+        }
         // Legacy syscall entry.
         0x80 => crate::sys::dispatch(frame),
         // The LAPIC spurious vector needs no EOI and no action.

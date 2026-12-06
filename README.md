@@ -29,7 +29,7 @@ make test    # boot headless, assert on serial output
 
 ## Current state
 
-**M4 domains, M5 capabilities and IPC, and M6 memory objects.** Multiboot
+**M4 domains, M5 capabilities and IPC, and M6 zero-copy.** Multiboot
 v1 → long mode, higher-half paging with a 1 GiB direct map, bitmap frame
 allocator, 1 MiB kernel heap, 256-entry IDT, local APIC, one-shot timer,
 preemptive kernel threads with per-CPU round-robin run queues, and a second CPU
@@ -58,6 +58,13 @@ maps it writable, writes a tag, and transfers the handle; the server maps the
 same object read-only at a different address and reads the tag, so the page is
 shared zero-copy. Frames are charged to the creator, and teardown unmaps without
 freeing while any handle remains.
+
+On top of that page, the client writes a four-record ring and publishes its
+head, then sends one notification over the endpoint; the server maps the page
+read-only, drains the records, and reports `channel ok`. The records never pass
+through the kernel. Blocking `send`/`recv` now accept a millisecond deadline and
+return `ETIMEDOUT`, so a stuck peer cannot park a domain forever, and a wake on
+another CPU sends a reschedule IPI instead of waiting for the next tick.
 
 Boot self-tests cover memory, quotas, domain isolation and teardown, user
 pointer validation, endpoint queue accounting, `int3`, timer delivery,

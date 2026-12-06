@@ -300,10 +300,23 @@ hard-coded PM timer port, and a deadline queue.
   wake transitions it back to `Ready` and pushes it onto its pinned CPU. The
   endpoint lock covers the queue and both wait lists; a blocked syscall still
   holds the endpoint `Arc`, so the object outlives the wait.
+- **Deadlines:** a blocked call may carry a timeout in milliseconds (`0` blocks
+  forever). The thread's absolute deadline is published in a global blocked
+  list before its state flips to `Blocked`. The BSP timer scans that list each
+  tick and wakes expired waiters with `ETIMEDOUT`; the woken call removes itself
+  from the endpoint wait list before returning, so a peer cannot hand a message
+  to a call that has already given up. A delivery that races the deadline wins
+  and the message is still received.
+- **Cross-CPU wakeups:** waking a thread parked on another CPU pushes it onto
+  that CPU's run queue and sends a reschedule IPI (vector `0x42`). The target
+  clears a coalescing flag, acknowledges the APIC, and runs the scheduler, so a
+  woken thread does not wait for the next timer tick. Repeated wakeups while an
+  IPI is in flight collapse into one.
 - **Syscalls:** `SYS_ENDPOINT_CREATE` (3), `SYS_SEND` (4), `SYS_RECV` (5),
   `SYS_CLOSE` (6), and `SYS_SEND_CAP` (7). `SYS_SEND` takes four words in
-  registers. `SYS_RECV` copies five words to a validated user pointer: the new
-  handle for a transferred capability (or zero), then the four message words.
+  registers plus a timeout in `r9`. `SYS_RECV` takes a timeout in `rdx` and
+  copies five words to a validated user pointer: the new handle for a
+  transferred capability (or zero), then the four message words.
 - **Transfer:** `SYS_SEND_CAP` moves a capability out of the sender's table
   (requiring `GRANT`) into the message; the sender's handle stops working. The
   receiver's `SYS_RECV` installs it under a fresh handle with the same rights.
@@ -347,6 +360,14 @@ hard-coded PM timer port, and a deadline queue.
   frame. The user IPC test transfers a memory handle; the server maps it at a
   different address and reads the tag the client wrote, reported as
   `xero: shared memory ok`.
+- **User-space channels:** bulk data does not need a kernel object. The client
+  lays out a ring in the shared page (tag, head, tail, then fixed-size records),
+  writes four records, publishes the head, and sends one notification over the
+  bootstrap endpoint. The server maps the same page read-only, drains the ring
+  by comparing each record against what the producer wrote, and reports
+  `xero: channel ok (4 records)`. The kernel only moved a handle and carried a
+  notification; the records never pass through it. The ring protocol, and any
+  backpressure policy, live entirely in user space.
 
 ## Threads and SMP (M3)
 
