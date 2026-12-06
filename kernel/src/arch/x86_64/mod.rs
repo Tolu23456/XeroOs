@@ -54,6 +54,22 @@ pub fn invlpg(virt: u64) {
     }
 }
 
+/// Read the time-stamp counter. Not serializing; use it around long intervals.
+pub fn rdtsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: `rdtsc` is always available on x86_64 and has no side effects.
+    unsafe {
+        asm!(
+            "rdtsc",
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
 /// Read the faulting address of the most recent page fault.
 pub fn read_cr2() -> u64 {
     let value: u64;

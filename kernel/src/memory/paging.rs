@@ -14,7 +14,7 @@
 //! in the middle of a walk. TLB shootdown for other CPUs is still a later
 //! concern: the kernel only adds mappings before an AP starts using them.
 
-use crate::arch::x86_64::{invlpg, read_cr3, write_cr3};
+use crate::arch::x86_64::{invlpg, write_cr3};
 use crate::memory::frame;
 use crate::memory::{phys_to_virt, virt_to_phys};
 use crate::sync::SpinLock;
@@ -108,7 +108,11 @@ unsafe fn next_table(
 }
 
 /// Replace a 2 MiB huge-page entry with a table of 4 KiB entries.
-unsafe fn split_huge(pd: *mut PageTable, index: usize) {
+///
+/// `virt` is any address inside the huge page; it is used to invalidate the
+/// cached huge-page translation. Only this CPU is flushed — callers that map
+/// into a table another CPU is using must also shoot it down.
+unsafe fn split_huge(pd: *mut PageTable, index: usize, virt: usize) {
     // SAFETY: `pd` is a valid page-directory table.
     unsafe {
         let entry = (*pd).entries[index];
@@ -126,8 +130,9 @@ unsafe fn split_huge(pd: *mut PageTable, index: usize) {
         }
         (*pd).entries[index] = frame as u64 | flags;
 
-        // The CPU may hold a cached huge-page translation for this region.
-        write_cr3(read_cr3());
+        // Invalidate the huge-page translation. A full CR3 reload would flush
+        // every TLB entry; INVLPG on the affected page is enough.
+        invlpg(virt as u64);
     }
 }
 
@@ -152,13 +157,11 @@ pub fn drop_identity() {
     }
 }
 
-/// Map one 4 KiB page. `virt` and `phys` must be 4 KiB aligned.
-pub fn map_page(virt: usize, phys: usize, flags: u64) {
-    assert_eq!(virt & 0xFFF, 0, "map_page: unaligned virtual address");
-    assert_eq!(phys & 0xFFF, 0, "map_page: unaligned physical address");
-
-    let _guard = PAGING.lock();
-
+/// Map one 4 KiB page while the caller holds the paging lock.
+///
+/// # Safety
+/// The paging lock must be held and both addresses must be 4 KiB aligned.
+unsafe fn map_page_locked(virt: usize, phys: usize, flags: u64) {
     // SAFETY: the kernel page tables are valid and the paging lock is held.
     unsafe {
         let root = pml4();
@@ -170,12 +173,37 @@ pub fn map_page(virt: usize, phys: usize, flags: u64) {
         let pd_index = (virt >> 21) & 0x1FF;
         let pd_entry = (*pd).entries[pd_index];
         if pd_entry & PRESENT != 0 && pd_entry & HUGE != 0 {
-            split_huge(pd, pd_index);
+            split_huge(pd, pd_index, virt);
         }
 
         let pt = next_table(pd, pd_index, true).expect("out of frames for a PT");
         (*pt).entries[(virt >> 12) & 0x1FF] = phys as u64 | flags | PRESENT;
         invlpg(virt as u64);
+    }
+}
+
+/// Map one 4 KiB page. `virt` and `phys` must be 4 KiB aligned.
+pub fn map_page(virt: usize, phys: usize, flags: u64) {
+    assert_eq!(virt & 0xFFF, 0, "map_page: unaligned virtual address");
+    assert_eq!(phys & 0xFFF, 0, "map_page: unaligned physical address");
+
+    let _guard = PAGING.lock();
+    // SAFETY: the lock is held and the addresses were checked.
+    unsafe { map_page_locked(virt, phys, flags) };
+}
+
+/// Map a list of 4 KiB pages starting at `virt`, taking the paging lock once.
+///
+/// `phys` may be non-contiguous. The pages are mapped in order:
+/// `virt + i * 4096 -> phys[i]`.
+pub fn map_pages(virt: usize, phys: &[usize], flags: u64) {
+    assert_eq!(virt & 0xFFF, 0, "map_pages: unaligned virtual address");
+
+    let _guard = PAGING.lock();
+    for (i, &page) in phys.iter().enumerate() {
+        assert_eq!(page & 0xFFF, 0, "map_pages: unaligned physical address");
+        // SAFETY: the lock is held and this page's addresses were checked.
+        unsafe { map_page_locked(virt + i * 4096, page, flags) };
     }
 }
 
@@ -194,7 +222,7 @@ pub fn unmap_page(virt: usize) -> Option<usize> {
         let pd_index = (virt >> 21) & 0x1FF;
         let pd_entry = (*pd).entries[pd_index];
         if pd_entry & PRESENT != 0 && pd_entry & HUGE != 0 {
-            split_huge(pd, pd_index);
+            split_huge(pd, pd_index, virt);
         }
 
         let pt = next_table(pd, pd_index, false)?;

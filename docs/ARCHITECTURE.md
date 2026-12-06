@@ -122,8 +122,9 @@ publish.
   directory, and is cleared once the AP is online. `map_page` and `unmap_page`
   split huge pages on demand and allocate page tables from the frame
   allocator. Entries store physical addresses; `phys_to_virt`/`virt_to_phys`
-  bridge to the direct map. `invlpg` keeps the TLB coherent; splitting reloads
-  CR3.
+  bridge to the direct map. `invlpg` keeps the TLB coherent; splitting a huge
+  page invalidates only the affected page instead of reloading CR3. `map_pages`
+  maps a list of frames under one lock for bulk mappings.
 - **Higher half:** the kernel is linked at `0xFFFFFFFF80100000`. The 64-bit
   entry starts at its physical alias, then jumps to the linked address before
   touching absolute data. The target uses LLVM's `kernel` code model, so static
@@ -179,10 +180,12 @@ parsing to replace the hard-coded PM timer port, and a deadline queue.
 - **Locks:** a spinlock disables local interrupts while held and restores the
   saved RFLAGS on drop, so a timer tick cannot preempt a thread that owns a
   kernel lock. Nested locks restore the state that was active when each lock
-  was taken.
+  was taken. `lock_no_irq` skips the RFLAGS save for callers that already
+  disabled interrupts (the scheduler's run queue).
 - **Per-CPU state:** one `PerCpu` per CPU in a fixed array; `IA32_GS_BASE`
-  points at the active entry, so `current()` is one `rdmsr`. Run queues, tick
-  counts, switch counts, and the current/idle thread pointers are per-CPU.
+  points at the active entry and a self-pointer at offset 0 makes `current()`
+  a single `gs:[0]` load instead of an `rdmsr`. Run queues, tick counts, switch
+  counts, and the current/idle thread pointers are per-CPU.
 - **Boot context:** the BSP's initial stack is registered as a real thread, so
   the timer can preempt it before the scheduler starts. Once the boot thread
   has spawned the workers, it abandons itself and enters the idle thread.
@@ -199,7 +202,8 @@ parsing to replace the hard-coded PM timer port, and a deadline queue.
   its own physical address.
 - **Benchmarks:** three CPU-bound workers (two on the BSP, one on the AP) prove
   preemption and SMP progress; two yielder threads measure a scheduler round
-  trip. On QEMU/KVM the round trip is a few hundred nanoseconds.
+  trip, reported in both nanoseconds and TSC cycles. On QEMU/KVM the round trip
+  is roughly 150–220 ns after the hot-path pass (down from 250–450 ns).
 
 The M3 limits are deliberate: threads are pinned, stacks are not reclaimed on
 exit, APIC IDs are assumed to be 0 and 1, the TLB shootdown is one global

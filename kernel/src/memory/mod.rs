@@ -7,7 +7,7 @@ mod heap;
 mod paging;
 
 pub use frame::{alloc_frame, free_frame, kernel_end, reserve};
-pub use paging::{drop_identity, map_page, pml4_phys, translate, unmap_page, WRITABLE};
+pub use paging::{drop_identity, map_page, map_pages, pml4_phys, translate, unmap_page, WRITABLE};
 
 use multiboot::MultibootInfo;
 
@@ -102,6 +102,32 @@ fn self_test() {
     assert_eq!(translate(virt), None);
     free_frame(phys);
     println!("    split  : ok");
+
+    // Range mapping: several non-contiguous frames under one lock.
+    let virt = 0x5000_0000; // 1.25 GiB
+    let frames = [
+        alloc_frame().expect("range self-test: alloc 0"),
+        alloc_frame().expect("range self-test: alloc 1"),
+        alloc_frame().expect("range self-test: alloc 2"),
+    ];
+    map_pages(virt, &frames, WRITABLE);
+    for (i, &frame) in frames.iter().enumerate() {
+        let page = virt + i * 4096;
+        assert_eq!(translate(page), Some(frame));
+        // SAFETY: `page` maps `frame`, which we own.
+        unsafe {
+            core::ptr::write_volatile(page as *mut u32, 0xABCD_0000 | i as u32);
+            assert_eq!(
+                core::ptr::read_volatile(page as *const u32),
+                0xABCD_0000 | i as u32
+            );
+        }
+    }
+    for (i, &frame) in frames.iter().enumerate() {
+        assert_eq!(unmap_page(virt + i * 4096), Some(frame));
+        free_frame(frame);
+    }
+    println!("    range  : ok");
 
     // Heap: dynamic allocation through the global allocator.
     let mut values = alloc::vec::Vec::new();

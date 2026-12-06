@@ -19,6 +19,7 @@ unsafe impl<T: Send> Sync for SpinLock<T> {}
 pub struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
     flags: u64,
+    restore: bool,
 }
 
 impl<T> SpinLock<T> {
@@ -31,10 +32,32 @@ impl<T> SpinLock<T> {
 
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         let flags = crate::arch::x86_64::save_and_disable_interrupts();
+        self.acquire();
+        SpinLockGuard {
+            lock: self,
+            flags,
+            restore: true,
+        }
+    }
+
+    /// Lock when the caller has already disabled interrupts.
+    ///
+    /// This skips the `pushfq`/`cli` and `popfq` around the acquire, which is
+    /// measurable on the scheduler's hot path. The caller is responsible for
+    /// leaving interrupts disabled for as long as the guard lives.
+    pub fn lock_no_irq(&self) -> SpinLockGuard<'_, T> {
+        self.acquire();
+        SpinLockGuard {
+            lock: self,
+            flags: 0,
+            restore: false,
+        }
+    }
+
+    fn acquire(&self) {
         while self.locked.swap(true, Ordering::Acquire) {
             core::hint::spin_loop();
         }
-        SpinLockGuard { lock: self, flags }
     }
 }
 
@@ -57,7 +80,9 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
-        // SAFETY: `flags` came from `save_and_disable_interrupts` on this CPU.
-        unsafe { crate::arch::x86_64::restore_interrupts(self.flags) };
+        if self.restore {
+            // SAFETY: `flags` came from `save_and_disable_interrupts` on this CPU.
+            unsafe { crate::arch::x86_64::restore_interrupts(self.flags) };
+        }
     }
 }

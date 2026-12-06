@@ -84,8 +84,7 @@ switch_context:
     mov [rdi + 40], r15
     mov [rdi + 48], rsp
     pushfq
-    pop rax
-    mov [rdi + 56], rax
+    pop qword ptr [rdi + 56]
 
     mov rbx, [rsi + 0]
     mov rbp, [rsi + 8]

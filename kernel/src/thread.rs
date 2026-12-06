@@ -158,7 +158,8 @@ pub fn schedule() {
     let idle = cpu.idle.load(Ordering::Relaxed);
 
     let next = {
-        let mut queue = cpu.run_queue.lock();
+        // `schedule` already disabled interrupts on this CPU.
+        let mut queue = cpu.run_queue.lock_no_irq();
         if prev_state == State::Running as u8 && prev != idle {
             // SAFETY: as above.
             unsafe { (*prev).state.store(State::Ready as u8, Ordering::Relaxed) };

@@ -75,4 +75,6 @@ existing interrupt path without assuming a separate kernel stack.
   the requested 10 ms, and the PM-timer calibration varies between runs. A TSC
   deadline queue and a better calibration replace it when sleeping arrives.
 - The scheduler switch path is a few hundred nanoseconds per switch on
-  QEMU/KVM, comfortably inside the 1–3 µs context-switch target.
+  QEMU/KVM, comfortably inside the 1–3 µs context-switch target. A later
+  hot-path pass (GS-relative `current()`, `lock_no_irq`, no CR3 reload when
+  splitting a huge page) brought it to roughly 150–220 ns.

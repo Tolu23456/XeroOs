@@ -22,6 +22,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static BENCH_START: AtomicBool = AtomicBool::new(false);
 static BENCH_DONE: AtomicU64 = AtomicU64::new(0);
 static BENCH_START_PM: AtomicU32 = AtomicU32::new(0);
+static BENCH_START_TSC: AtomicU64 = AtomicU64::new(0);
 
 /// CPU-bound worker. It never calls `yield_now`, so only preemption can rotate
 /// it with the other threads on its CPU.
@@ -42,6 +43,8 @@ extern "C" fn yielder(_arg: usize) -> ! {
     // The first yielder to start records the baseline.
     let now = apic::pm_ticks();
     let _ = BENCH_START_PM.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
+    let now_tsc = crate::arch::x86_64::rdtsc();
+    let _ = BENCH_START_TSC.compare_exchange(0, now_tsc, Ordering::AcqRel, Ordering::Acquire);
 
     for _ in 0..BENCH_YIELDS {
         thread::yield_now();
@@ -55,9 +58,14 @@ extern "C" fn yielder(_arg: usize) -> ! {
         let elapsed_us = elapsed.saturating_mul(1_000_000) / apic::PM_FREQ;
         let switches = BENCH_YIELDS * 2;
         let ns = elapsed_us.saturating_mul(1000) / switches.max(1);
+
+        let start_tsc = BENCH_START_TSC.load(Ordering::Acquire);
+        let cycles = crate::arch::x86_64::rdtsc().wrapping_sub(start_tsc);
+        let cycles_per_switch = cycles / switches.max(1);
+
         println!(
-            "    bench  : {} switches, {} us, {} ns/switch",
-            switches, elapsed_us, ns
+            "    bench  : {} switches, {} us, {} ns/switch, {} cycles/switch",
+            switches, elapsed_us, ns, cycles_per_switch
         );
         println!("xero: alive");
     }
