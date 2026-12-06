@@ -5,6 +5,8 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
+
 #[macro_use]
 mod macros;
 
@@ -56,6 +58,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     arch::x86_64::gdt::load(0);
 
     memory::init(mbi);
+    domain::init();
     domain::self_test();
 
     // Interrupts stay disabled through scheduler and AP bring-up. The timer is
@@ -74,8 +77,19 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     thread::spawn("worker-a", bench::worker, 0);
     thread::spawn("worker-b", bench::worker, 1);
     thread::spawn("monitor", bench::monitor, 0);
-    thread::spawn("ring3", sys::ring3_test, 0);
-    thread::spawn("ring3-fault", sys::ring3_fault, 0);
+
+    // Each ring-3 test gets its own address space and KPTI root. The thread
+    // owns the domain, so reaping it frees the user pages and page tables.
+    let ring3 = Arc::new(
+        domain::Domain::with_address_space(1, "ring3", 64, 128)
+            .expect("ring3: address space"),
+    );
+    let ring3_fault = Arc::new(
+        domain::Domain::with_address_space(2, "ring3-fault", 64, 128)
+            .expect("ring3-fault: address space"),
+    );
+    thread::spawn_in(ring3, "ring3", sys::ring3_test, 0);
+    thread::spawn_in(ring3_fault, "ring3-fault", sys::ring3_fault, 0);
 
     // The boot context is finished; idle takes over and the timer rotates the
     // workers. The monitor prints the final probes and `xero: alive`.

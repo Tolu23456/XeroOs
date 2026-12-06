@@ -24,6 +24,10 @@ pub struct PerCpu {
     /// Self-pointer at offset 0 so `current()` is one `gs:[0]` load instead of
     /// an `rdmsr` on every tick and context switch.
     pub self_ptr: AtomicPtr<PerCpu>,
+    /// Full PML4 for ring 0. The KPTI entry stub loads it from `gs:[8]`.
+    pub kcr3: AtomicU64,
+    /// KPTI PML4 for ring 3. The exit stub loads it from `gs:[16]`.
+    pub ucr3: AtomicU64,
     pub id: AtomicU32,
     pub apic_id: AtomicU32,
     /// The thread currently executing on this CPU.
@@ -44,6 +48,8 @@ impl PerCpu {
     const fn new() -> Self {
         Self {
             self_ptr: AtomicPtr::new(core::ptr::null_mut()),
+            kcr3: AtomicU64::new(0),
+            ucr3: AtomicU64::new(0),
             id: AtomicU32::new(0),
             apic_id: AtomicU32::new(0),
             current: AtomicPtr::new(core::ptr::null_mut()),
@@ -59,11 +65,18 @@ impl PerCpu {
 
 static CPUS: [PerCpu; MAX_CPUS] = [const { PerCpu::new() }; MAX_CPUS];
 
+// The KPTI stubs in `build.rs` address these fields directly.
+const _: () = assert!(core::mem::offset_of!(PerCpu, kcr3) == 8);
+const _: () = assert!(core::mem::offset_of!(PerCpu, ucr3) == 16);
+
 /// Point this CPU's GS base at its `PerCpu` and record its identity.
 pub fn init(id: usize) -> &'static PerCpu {
     assert!(id < MAX_CPUS, "cpu id {id} out of range");
     let cpu = &CPUS[id];
     cpu.id.store(id as u32, Ordering::Relaxed);
+    let kernel_root = crate::memory::pml4_phys() as u64;
+    cpu.kcr3.store(kernel_root, Ordering::Relaxed);
+    cpu.ucr3.store(kernel_root, Ordering::Relaxed);
     cpu.self_ptr
         .store(cpu as *const PerCpu as *mut PerCpu, Ordering::Relaxed);
     // SAFETY: the address is a live static and this runs on the CPU it names.

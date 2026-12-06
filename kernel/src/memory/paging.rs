@@ -1,11 +1,16 @@
 //! 4-level x86_64 paging.
 //!
-//! The kernel owns a small root table in `.bss`. It maps the first 1 GiB of
-//! physical memory twice with 2 MiB huge pages: once at the higher-half base
+//! The kernel owns a root table in `.bss`. It maps the first 1 GiB of physical
+//! memory twice with 2 MiB huge pages: once at the higher-half base
 //! (`KERNEL_BASE`) where the kernel image is linked, and once as a bootstrap
 //! identity map for low-memory structures such as the AP trampoline. Both
 //! mappings share one page directory. `map_page` and `unmap_page` split huge
 //! pages on demand and allocate page tables from the frame allocator.
+//!
+//! The same walk also runs against a domain-owned root. A domain root is a
+//! physical PML4 address; callers reach it through the direct map. Page-table
+//! frames allocated for a domain are charged to it, so a mapping can fail
+//! locally instead of draining the system.
 //!
 //! Page-table entries always hold physical addresses; code reaches the tables
 //! through the direct map, so `next_table` converts with `phys_to_virt`.
@@ -15,6 +20,7 @@
 //! concern: the kernel only adds mappings before an AP starts using them.
 
 use crate::arch::x86_64::{invlpg, write_cr3};
+use crate::domain::Domain;
 use crate::memory::frame;
 use crate::memory::{phys_to_virt, virt_to_phys};
 use crate::sync::SpinLock;
@@ -81,11 +87,20 @@ pub fn init() {
     }
 }
 
+/// Allocate a page-table frame, charging it to `domain` when one is given.
+fn alloc_table(domain: Option<&Domain>) -> Option<usize> {
+    match domain {
+        Some(domain) => domain.alloc_table_frame(),
+        None => frame::alloc_frame(),
+    }
+}
+
 unsafe fn next_table(
     table: *mut PageTable,
     index: usize,
     create: bool,
     user: bool,
+    domain: Option<&Domain>,
 ) -> Option<*mut PageTable> {
     // SAFETY: `table` points at a valid page table reached through the direct map.
     unsafe {
@@ -103,14 +118,14 @@ unsafe fn next_table(
         if !create {
             return None;
         }
-        let frame = frame::alloc_frame()?;
-        let next = phys_to_virt(frame) as *mut PageTable;
-        // `alloc_frame` returns a zeroed frame, so the table starts empty.
+        let phys = alloc_table(domain)?;
+        let next = phys_to_virt(phys) as *mut PageTable;
+        // The frame allocator returns a zeroed frame, so the table is empty.
         let mut flags = PRESENT | WRITABLE;
         if user {
             flags |= USER;
         }
-        (*table).entries[index] = frame as u64 | flags;
+        (*table).entries[index] = phys as u64 | flags;
         Some(next)
     }
 }
@@ -120,12 +135,18 @@ unsafe fn next_table(
 /// `virt` is any address inside the huge page; it is used to invalidate the
 /// cached huge-page translation. Only this CPU is flushed — callers that map
 /// into a table another CPU is using must also shoot it down.
-unsafe fn split_huge(pd: *mut PageTable, index: usize, virt: usize, user: bool) {
+unsafe fn split_huge(
+    pd: *mut PageTable,
+    index: usize,
+    virt: usize,
+    user: bool,
+    domain: Option<&Domain>,
+) -> bool {
     // SAFETY: `pd` is a valid page-directory table.
     unsafe {
         let entry = (*pd).entries[index];
         if entry & HUGE == 0 {
-            return;
+            return true;
         }
 
         let base = entry & ADDR_MASK;
@@ -133,7 +154,9 @@ unsafe fn split_huge(pd: *mut PageTable, index: usize, virt: usize, user: bool) 
         if user {
             flags |= USER;
         }
-        let frame = frame::alloc_frame().expect("out of frames while splitting a huge page");
+        let Some(frame) = alloc_table(domain) else {
+            return false;
+        };
         let pt = phys_to_virt(frame) as *mut PageTable;
 
         for i in 0..512 {
@@ -144,12 +167,74 @@ unsafe fn split_huge(pd: *mut PageTable, index: usize, virt: usize, user: bool) 
         // Invalidate the huge-page translation. A full CR3 reload would flush
         // every TLB entry; INVLPG on the affected page is enough.
         invlpg(virt as u64);
+        true
     }
 }
 
 /// Physical address of the kernel's PML4, for `CR3` and the AP trampoline.
 pub fn pml4_phys() -> usize {
     virt_to_phys(core::ptr::addr_of!(PML4) as usize)
+}
+
+/// Allocate a zeroed PML4 for a domain, charged to that domain.
+pub fn create_root(domain: &Domain) -> Option<usize> {
+    domain.alloc_table_frame()
+}
+
+/// Copy one PML4 entry from `src` to `dst`.
+///
+/// Domain roots share the low-half page tables with their user root; after a
+/// mapping creates or changes a top-level entry, this propagates it.
+pub fn copy_entry(dst: usize, src: usize, index: usize) {
+    assert!(index < 512, "copy_entry: index out of range");
+    let _guard = PAGING.lock();
+    // SAFETY: both roots are valid PML4s reachable through the direct map.
+    unsafe {
+        let d = phys_to_virt(dst) as *mut PageTable;
+        let s = phys_to_virt(src) as *const PageTable;
+        (*d).entries[index] = (*s).entries[index];
+    }
+}
+
+/// Number of 2 MiB pages needed to cover the kernel image and its heap.
+fn kernel_image_pages() -> usize {
+    let pages = crate::memory::kernel_end().div_ceil(0x20_0000).max(1);
+    assert!(pages <= 512, "kernel image exceeds one page directory");
+    pages
+}
+
+/// Give a user root a supervisor-only view of the kernel image.
+///
+/// KPTI runs ring 3 with a root that has no direct map. The CPU still needs the
+/// entry stub, IDT, GDT, TSS, per-CPU data, and kernel stacks to service an
+/// interrupt, so the first few MiB of physical memory are mapped at
+/// `KERNEL_BASE` with the USER bit clear. That is the kernel image and the
+/// static heap, not the rest of RAM.
+pub fn map_kernel_trampoline(user_root: usize, domain: &Domain) -> bool {
+    let _guard = PAGING.lock();
+
+    let Some(pdpt) = domain.alloc_table_frame() else {
+        return false;
+    };
+    let Some(pd) = domain.alloc_table_frame() else {
+        return false;
+    };
+
+    // SAFETY: the roots and the two fresh tables are reachable through the
+    // direct map, and the frames were just allocated to this domain.
+    unsafe {
+        let root = phys_to_virt(user_root) as *mut PageTable;
+        (*root).entries[511] = pdpt as u64 | PRESENT | WRITABLE;
+
+        let pdpt = phys_to_virt(pdpt) as *mut PageTable;
+        (*pdpt).entries[510] = pd as u64 | PRESENT | WRITABLE;
+
+        let pd = phys_to_virt(pd) as *mut PageTable;
+        for i in 0..kernel_image_pages() {
+            (*pd).entries[i] = (i as u64 * 0x20_0000) | PRESENT | WRITABLE | HUGE;
+        }
+    }
+    true
 }
 
 /// Remove the bootstrap identity map (PML4[0]) and flush this CPU's TLB.
@@ -168,46 +253,72 @@ pub fn drop_identity() {
     }
 }
 
-/// Map one 4 KiB page while the caller holds the paging lock.
+/// Map one 4 KiB page into `root` while the caller holds the paging lock.
 ///
 /// # Safety
 /// The paging lock must be held and both addresses must be 4 KiB aligned.
-unsafe fn map_page_locked(virt: usize, phys: usize, flags: u64) {
+unsafe fn map_page_in_locked(
+    root: usize,
+    virt: usize,
+    phys: usize,
+    flags: u64,
+    domain: Option<&Domain>,
+) -> bool {
     let user = flags & USER != 0;
-    // SAFETY: the kernel page tables are valid and the paging lock is held.
+    // SAFETY: the caller guarantees `root` is a valid PML4.
     unsafe {
-        let root = pml4();
-        let pdpt = next_table(root, (virt >> 39) & 0x1FF, true, user)
-            .expect("out of frames for a PDPT");
-        let pd = next_table(pdpt, (virt >> 30) & 0x1FF, true, user)
-            .expect("out of frames for a PD");
+        let root = phys_to_virt(root) as *mut PageTable;
+        let Some(pdpt) = next_table(root, (virt >> 39) & 0x1FF, true, user, domain) else {
+            return false;
+        };
+        let Some(pd) = next_table(pdpt, (virt >> 30) & 0x1FF, true, user, domain) else {
+            return false;
+        };
 
         let pd_index = (virt >> 21) & 0x1FF;
         let pd_entry = (*pd).entries[pd_index];
         if pd_entry & PRESENT != 0 && pd_entry & HUGE != 0 {
-            split_huge(pd, pd_index, virt, user);
+            if !split_huge(pd, pd_index, virt, user, domain) {
+                return false;
+            }
         }
 
-        let pt = next_table(pd, pd_index, true, user).expect("out of frames for a PT");
+        let Some(pt) = next_table(pd, pd_index, true, user, domain) else {
+            return false;
+        };
         (*pt).entries[(virt >> 12) & 0x1FF] = phys as u64 | flags | PRESENT;
         invlpg(virt as u64);
+        true
     }
 }
 
-/// Map one 4 KiB page. `virt` and `phys` must be 4 KiB aligned.
-pub fn map_page(virt: usize, phys: usize, flags: u64) {
-    assert_eq!(virt & 0xFFF, 0, "map_page: unaligned virtual address");
-    assert_eq!(phys & 0xFFF, 0, "map_page: unaligned physical address");
+/// Map one 4 KiB page into `root`. Returns false when a table frame cannot be
+/// allocated (for example, the domain is at its hard cap).
+pub fn map_page_in(
+    root: usize,
+    virt: usize,
+    phys: usize,
+    flags: u64,
+    domain: Option<&Domain>,
+) -> bool {
+    assert_eq!(virt & 0xFFF, 0, "map_page_in: unaligned virtual address");
+    assert_eq!(phys & 0xFFF, 0, "map_page_in: unaligned physical address");
 
     let _guard = PAGING.lock();
-    // SAFETY: the lock is held and the addresses were checked.
-    unsafe { map_page_locked(virt, phys, flags) };
+    // SAFETY: the lock is held, `root` is a valid PML4, and the addresses were
+    // checked.
+    unsafe { map_page_in_locked(root, virt, phys, flags, domain) }
 }
 
-/// Map a list of 4 KiB pages starting at `virt`, taking the paging lock once.
-///
-/// `phys` may be non-contiguous. The pages are mapped in order:
-/// `virt + i * 4096 -> phys[i]`.
+/// Map one 4 KiB page into the kernel root. `virt` and `phys` must be aligned.
+pub fn map_page(virt: usize, phys: usize, flags: u64) {
+    assert!(
+        map_page_in(pml4_phys(), virt, phys, flags, None),
+        "map_page: out of frames"
+    );
+}
+
+/// Map a list of 4 KiB pages into the kernel root, taking the lock once.
 pub fn map_pages(virt: usize, phys: &[usize], flags: u64) {
     assert_eq!(virt & 0xFFF, 0, "map_pages: unaligned virtual address");
 
@@ -215,29 +326,32 @@ pub fn map_pages(virt: usize, phys: &[usize], flags: u64) {
     for (i, &page) in phys.iter().enumerate() {
         assert_eq!(page & 0xFFF, 0, "map_pages: unaligned physical address");
         // SAFETY: the lock is held and this page's addresses were checked.
-        unsafe { map_page_locked(virt + i * 4096, page, flags) };
+        let ok = unsafe {
+            map_page_in_locked(pml4_phys(), virt + i * 4096, page, flags, None)
+        };
+        assert!(ok, "map_pages: out of frames");
     }
 }
 
-/// Remove a 4 KiB mapping and return the physical frame it pointed at.
-pub fn unmap_page(virt: usize) -> Option<usize> {
-    assert_eq!(virt & 0xFFF, 0, "unmap_page: unaligned virtual address");
+/// Remove a 4 KiB mapping from `root` and return its physical frame.
+pub fn unmap_page_in(root: usize, virt: usize) -> Option<usize> {
+    assert_eq!(virt & 0xFFF, 0, "unmap_page_in: unaligned address");
 
     let _guard = PAGING.lock();
 
-    // SAFETY: the kernel page tables are valid and the paging lock is held.
+    // SAFETY: `root` is a valid PML4 and the paging lock is held.
     unsafe {
-        let root = pml4();
-        let pdpt = next_table(root, (virt >> 39) & 0x1FF, false, false)?;
-        let pd = next_table(pdpt, (virt >> 30) & 0x1FF, false, false)?;
+        let root = phys_to_virt(root) as *mut PageTable;
+        let pdpt = next_table(root, (virt >> 39) & 0x1FF, false, false, None)?;
+        let pd = next_table(pdpt, (virt >> 30) & 0x1FF, false, false, None)?;
 
         let pd_index = (virt >> 21) & 0x1FF;
         let pd_entry = (*pd).entries[pd_index];
         if pd_entry & PRESENT != 0 && pd_entry & HUGE != 0 {
-            split_huge(pd, pd_index, virt, false);
+            return None;
         }
 
-        let pt = next_table(pd, pd_index, false, false)?;
+        let pt = next_table(pd, pd_index, false, false, None)?;
         let index = (virt >> 12) & 0x1FF;
         let entry = (*pt).entries[index];
         if entry & PRESENT == 0 {
@@ -249,13 +363,18 @@ pub fn unmap_page(virt: usize) -> Option<usize> {
     }
 }
 
-/// Translate a virtual address using the kernel page tables.
-pub fn translate(virt: usize) -> Option<usize> {
+/// Remove a 4 KiB mapping from the kernel root.
+pub fn unmap_page(virt: usize) -> Option<usize> {
+    unmap_page_in(pml4_phys(), virt)
+}
+
+/// Translate a virtual address using `root`.
+pub fn translate_in(root: usize, virt: usize) -> Option<usize> {
     let _guard = PAGING.lock();
 
-    // SAFETY: the kernel page tables are valid and the paging lock is held.
+    // SAFETY: `root` is a valid PML4 and the paging lock is held.
     unsafe {
-        let root = pml4();
+        let root = phys_to_virt(root) as *const PageTable;
         let e4 = (*root).entries[(virt >> 39) & 0x1FF];
         if e4 & PRESENT == 0 {
             return None;
@@ -286,4 +405,9 @@ pub fn translate(virt: usize) -> Option<usize> {
         }
         Some((e1 & ADDR_MASK) as usize | (virt & 0xFFF))
     }
+}
+
+/// Translate a virtual address using the kernel root.
+pub fn translate(virt: usize) -> Option<usize> {
+    translate_in(pml4_phys(), virt)
 }

@@ -27,9 +27,8 @@ fn main() {
     let mut asm = String::new();
     asm.push_str(".intel_syntax noprefix\n.section .text\n");
     asm.push_str(".global isr_common\n.type isr_common, @function\nisr_common:\n");
-    // At entry the frame is [vector][error][rip][cs][rflags]. If CS says ring 3,
-    // swap to the kernel GS base before any per-CPU access.
-    asm.push_str("    test byte ptr [rsp + 24], 3\n    jz 1f\n    swapgs\n1:\n");
+    // Save the general-purpose registers first; the kernel stack is mapped in
+    // both the full and the KPTI root, so these pushes are safe either way.
     for reg in [
         "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12",
         "r13", "r14", "r15",
@@ -37,17 +36,28 @@ fn main() {
         asm.push_str(&format!("    push {reg}\n"));
     }
     // Keep the SysV 16-byte alignment across the call, and remember the frame
-    // pointer in a callee-saved register.
-    asm.push_str("    mov r12, rsp\n    and rsp, -16\n    mov rdi, r12\n");
-    asm.push_str("    call interrupt_dispatch\n    mov rsp, r12\n");
+    // pointer in a callee-saved register. After 15 pushes the saved CS sits at
+    // [r12 + 144].
+    asm.push_str("    mov r12, rsp\n    and rsp, -16\n");
+    // A ring-3 entry runs on the KPTI root, which has no direct map. Swap to the
+    // kernel GS base and the full root before calling into Rust.
+    asm.push_str("    test byte ptr [r12 + 144], 3\n    jz 1f\n");
+    asm.push_str("    swapgs\n");
+    asm.push_str("    mov rax, qword ptr gs:[8]\n    mov cr3, rax\n");
+    asm.push_str("1:\n    mov rdi, r12\n");
+    asm.push_str("    call interrupt_dispatch\n");
+    // Returning to ring 3: switch back to the user root, then park the kernel
+    // GS base. The kernel image is mapped supervisor-only in that root.
+    asm.push_str("    test byte ptr [r12 + 144], 3\n    jz 2f\n");
+    asm.push_str("    mov rax, qword ptr gs:[16]\n    mov cr3, rax\n");
+    asm.push_str("    swapgs\n");
+    asm.push_str("2:\n    mov rsp, r12\n");
     for reg in [
         "r15", "r14", "r13", "r12", "r11", "r10", "r9", "r8", "rbp", "rdi", "rsi", "rdx",
         "rcx", "rbx", "rax",
     ] {
         asm.push_str(&format!("    pop {reg}\n"));
     }
-    // Returning to ring 3: park the kernel GS base again before `iretq`.
-    asm.push_str("    test byte ptr [rsp + 24], 3\n    jz 2f\n    swapgs\n2:\n");
     asm.push_str("    add rsp, 16\n    iretq\n");
 
     for vector in 0..256 {

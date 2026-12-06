@@ -106,8 +106,7 @@ publish.
 5. After the AP is online, the bootstrap identity map is removed and a TLB
    shootdown makes the AP drop its stale low mappings. From then on the kernel
    reaches physical memory only through the higher-half direct map.
-6. Later: ACPI parsing, per-domain page tables, IPC, and the first user-space
-   `init`.
+6. Later: ACPI parsing, IPC, and the first real user-space `init`.
 
 ## Memory (M1)
 
@@ -116,15 +115,19 @@ publish.
   available ranges, and everything below the physical end of the kernel image
   (stage 1, multiboot info, heap, bitmap, page tables), are reserved at boot.
   Every allocated frame is zeroed through the direct map before it is returned.
-- **Paging:** four-level x86_64 tables live in `.bss`. PML4[511] maps the first
-  1 GiB at `KERNEL_BASE = 0xFFFFFFFF80000000` with 2 MiB pages. PML4[0] starts
-  with a bootstrap identity map for the AP trampoline, sharing the same page
-  directory, and is cleared once the AP is online. `map_page` and `unmap_page`
-  split huge pages on demand and allocate page tables from the frame
-  allocator. Entries store physical addresses; `phys_to_virt`/`virt_to_phys`
-  bridge to the direct map. `invlpg` keeps the TLB coherent; splitting a huge
-  page invalidates only the affected page instead of reloading CR3. `map_pages`
-  maps a list of frames under one lock for bulk mappings.
+- **Paging:** four-level x86_64 tables. The kernel root lives in `.bss`;
+  PML4[511] maps the first 1 GiB at `KERNEL_BASE = 0xFFFFFFFF80000000` with
+  2 MiB pages. PML4[0] starts with a bootstrap identity map for the AP
+  trampoline, sharing the same page directory, and is cleared once the AP is
+  online. `map_page_in`/`unmap_page_in`/`translate_in` walk an explicit root
+  physical address, so a domain can own its own PML4; the kernel wrappers keep
+  using the kernel root. Page-table frames for a domain are charged to it.
+  `map_page` and `unmap_page` split huge pages on demand and allocate page
+  tables from the frame allocator. Entries store physical addresses;
+  `phys_to_virt`/`virt_to_phys` bridge to the direct map. `invlpg` keeps the
+  TLB coherent; splitting a huge page invalidates only the affected page
+  instead of reloading CR3. `map_pages` maps a list of frames under one lock for
+  bulk mappings.
 - **Higher half:** the kernel is linked at `0xFFFFFFFF80100000`. The 64-bit
   entry starts at its physical alias, then jumps to the linked address before
   touching absolute data. The target uses LLVM's `kernel` code model, so static
@@ -139,9 +142,8 @@ publish.
 
 ### Domains and quotas
 
-A `Domain` is the accounting unit that per-domain page tables will hang from.
-Every user domain has a **soft** fair share and a **hard** cap, measured in
-4 KiB frames. Frames are charged when allocated and uncharged when freed, so an
+A `Domain` owns an address space and an accounting budget. Every user domain
+has a **soft** fair share and a **hard** cap, measured in 4 KiB frames. Frames are charged when allocated and uncharged when freed, so an
 over-quota domain fails its own allocation and never drains another domain's
 memory.
 
@@ -158,10 +160,21 @@ The kernel domain is unlimited and is not charged. The boot self-test proves the
 hard cap (pinned regions make allocation fail) and the soft reclaim order (the
 colder region is freed, the warmer one survives).
 
-Per-domain page tables arrive with M4. The low identity map is gone by the end
-of boot: it exists only until the AP has left the real-mode trampoline. The
-kernel GDT and the APIC mapping both live above `KERNEL_BASE`, so interrupt
-delivery no longer depends on low memory.
+Each user domain has two page-table roots. The **full root** copies the
+kernel's `PML4[511]`, so ring 0 runs with the kernel image and the 1 GiB direct
+map. The **KPTI root** maps only the kernel image (`0..kernel_end`) at
+`KERNEL_BASE` with supervisor permissions and has no direct map; ring 3 runs on
+it. User pages are mapped into the full root first and their PML4 entries are
+propagated to the KPTI root, so the two roots share the low-half tables.
+`Domain::with_address_space` creates the pair, `map_region` allocates, maps, and
+records a pinned or reclaimable run, and dropping the last reference frees every
+region and page-table frame.
+
+`Thread` holds an `Arc<Domain>`. The scheduler installs the next thread's roots
+and `RSP0`; reaping a dead thread drops the `Arc` and destroys the domain. The
+low identity map is gone by the end of boot: it exists only until the AP has
+left the real-mode trampoline. The kernel GDT and the APIC mapping both live
+above `KERNEL_BASE`, so interrupt delivery no longer depends on low memory.
 
 ## Interrupts and time (M2)
 
@@ -171,9 +184,11 @@ delivery no longer depends on low memory.
   registers, aligns the stack for the SysV call, invokes `interrupt_dispatch`,
   restores the registers, and executes `iretq`. Vector `0x80` is a DPL3
   interrupt gate so ring 3 can call it; `#DF` runs on IST1.
-- **Privilege-aware frame:** before touching per-CPU state the stub checks the
-  saved CS. A ring-3 entry executes `swapgs` so `gs:[0]` names the kernel
-  `PerCpu`; the epilogue swaps back only when returning to ring 3. The saved
+- **Privilege-aware frame:** the stub saves the general-purpose registers
+  first, then checks the saved CS. A ring-3 entry executes `swapgs` so `gs:[0]`
+  names the kernel `PerCpu`, then loads `kcr3` from `gs:8` so the handler runs
+  with the full root. The epilogue loads `ucr3` from `gs:16` and swaps back
+  only when returning to ring 3; a ring-0 interrupt does neither. The saved
   frame carries the extra RSP and SS slots that hardware pushes on a privilege
   change.
 - **TSS and IST:** each CPU has a 64-bit TSS descriptor in the GDT. `RSP0`
@@ -205,20 +220,24 @@ hard-coded PM timer port, and a deadline queue.
   A `syscall`/`sysret` fast path can sit behind the same dispatcher later.
 - **User mappings:** `map_page`/`map_pages` propagate the `USER` bit through
   every level of the page-table walk, so a leaf mapping is reachable from ring
-  3. `USER` is not yet exposed to untrusted code; the first user thread is a
-  fixed nine-byte program in a kernel-owned frame.
-- **Smoke test:** a kernel thread maps one code and one stack frame, sets
-  `RSP0`, builds a ring-3 `iretq` frame, and enters user mode. The program
-  executes `int 0x80` with `SYS_EXIT`; the handler rewrites the frame to a
-  ring-0 return on the dedicated kernel stack, and the thread frees the user
-  frames and exits. This exercises the TSS stack switch, `swapgs`, the DPL3
-  gate, and the user page-table bits end to end.
+  3. `Domain::map_region` does the same in a domain root and propagates the
+  top-level entry to the KPTI root. `USER` is not yet exposed to untrusted
+  code; the first user threads run fixed programs in domain-owned frames.
+- **Smoke test:** each ring-3 test is spawned with its own address space. The
+  thread maps one code and one stack page into that domain, sets `RSP0`, builds
+  a ring-3 `iretq` frame on its kernel stack, switches CR3 to the KPTI root,
+  and enters user mode. The program executes `int 0x80` with `SYS_EXIT`; the
+  handler rewrites the frame to a ring-0 return on the same kernel stack, and
+  the thread exits. The domain, including its user pages and page tables, is
+  freed when the thread is reaped. This exercises the TSS stack switch,
+  `swapgs`, the CR3 pair, the DPL3 gate, and the user page-table bits end to
+  end.
 - **Faults kill the thread, not the kernel:** an exception whose saved CS says
   ring 3 increments a user-fault counter and calls `thread::exit` instead of
   halting. The rest of the system keeps running and the scheduler reaps the
   dead thread. Kernel-mode faults still halt. A second smoke test enters ring 3
-  at an unmapped address and proves the kill path; the monitor waits for the
-  counter and reports `userfault: ok`.
+  at an unmapped address in its own, otherwise empty domain and proves the kill
+  path; the monitor waits for the counter and reports `userfault: ok`.
 - **Reaper test:** the monitor spawns four threads that exit immediately and
   waits for the live-thread count to fall back, so the teardown path is
   exercised at runtime rather than only in the deterministic free-path check.

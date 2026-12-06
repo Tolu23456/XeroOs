@@ -15,10 +15,14 @@
 //! pinned regions (code, stacks, page tables) are never reclaimed. The UI or
 //! compositor reports focus, which moves a region to the front of the order.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::memory::{alloc_frame, free_frame};
+use crate::memory::{
+    alloc_frame, copy_entry, create_root, free_frame, map_kernel_trampoline, map_page_in,
+    pml4_phys, translate_in, unmap_page_in, USER, WRITABLE,
+};
 use crate::sync::SpinLock;
 
 /// A run of frames owned by a domain.
@@ -29,6 +33,8 @@ pub struct Region {
     pub focus: u64,
     /// Pinned regions are never reclaimed.
     pub pinned: bool,
+    /// Virtual base when the run is mapped into this domain.
+    pub virt: Option<usize>,
 }
 
 /// A resource-accounting domain.
@@ -44,6 +50,12 @@ pub struct Domain {
     pub hard_limit: usize,
     charged: AtomicUsize,
     regions: SpinLock<Vec<Region>>,
+    /// Page-table frames (including both roots) owned by this domain.
+    tables: SpinLock<Vec<usize>>,
+    /// Full PML4: kernel higher half plus this domain's user mappings.
+    root: AtomicUsize,
+    /// KPTI root used in ring 3: user mappings plus the kernel trampoline.
+    user_root: AtomicUsize,
     focus_seq: AtomicU64,
     reclaimed: AtomicUsize,
     kernel: bool,
@@ -63,6 +75,9 @@ impl Domain {
             hard_limit,
             charged: AtomicUsize::new(0),
             regions: SpinLock::new(Vec::new()),
+            tables: SpinLock::new(Vec::new()),
+            root: AtomicUsize::new(0),
+            user_root: AtomicUsize::new(0),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
             kernel: false,
@@ -79,6 +94,9 @@ impl Domain {
             hard_limit: usize::MAX,
             charged: AtomicUsize::new(0),
             regions: SpinLock::new(Vec::new()),
+            tables: SpinLock::new(Vec::new()),
+            root: AtomicUsize::new(pml4_phys()),
+            user_root: AtomicUsize::new(pml4_phys()),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
             kernel: true,
@@ -98,6 +116,108 @@ impl Domain {
     /// Number of live regions.
     pub fn region_count(&self) -> usize {
         self.regions.lock().len()
+    }
+
+    /// Full PML4 physical address (kernel + user), used in ring 0.
+    pub fn root(&self) -> usize {
+        self.root.load(Ordering::Acquire)
+    }
+
+    /// KPTI PML4 physical address (user + trampoline), used in ring 3.
+    pub fn user_root(&self) -> usize {
+        self.user_root.load(Ordering::Acquire)
+    }
+
+    /// Allocate a page-table frame and remember it for teardown.
+    pub fn alloc_table_frame(&self) -> Option<usize> {
+        let frame = self.alloc_frame()?;
+        self.tables.lock().push(frame);
+        Some(frame)
+    }
+
+    /// Create a domain with its own full and KPTI page-table roots.
+    pub fn with_address_space(
+        id: u64,
+        name: &'static str,
+        soft_limit: usize,
+        hard_limit: usize,
+    ) -> Option<Self> {
+        let domain = Self::new(id, name, soft_limit, hard_limit);
+
+        let root = create_root(&domain)?;
+        domain.root.store(root, Ordering::Release);
+
+        let user_root = create_root(&domain)?;
+        domain.user_root.store(user_root, Ordering::Release);
+        if !map_kernel_trampoline(user_root, &domain) {
+            domain.destroy();
+            return None;
+        }
+
+        // The full root keeps the kernel's higher-half direct map.
+        copy_entry(root, pml4_phys(), 511);
+        Some(domain)
+    }
+
+    /// Map one user page into this domain and its KPTI root.
+    pub fn map_user_page(&self, virt: usize, phys: usize, flags: u64) -> bool {
+        let flags = flags | USER;
+        if !map_page_in(self.root(), virt, phys, flags, Some(self)) {
+            return false;
+        }
+        // The user root shares the low-half tables; propagate the PML4 entry.
+        copy_entry(self.user_root(), self.root(), (virt >> 39) & 0x1FF);
+        true
+    }
+
+    /// Allocate, map, and record a run of `pages` user pages at `virt`.
+    pub fn map_region(
+        &self,
+        virt: usize,
+        pages: usize,
+        flags: u64,
+        pinned: bool,
+    ) -> Option<Vec<usize>> {
+        self.ensure_capacity(pages);
+
+        let mut frames = Vec::with_capacity(pages);
+        for _ in 0..pages {
+            match self.alloc_frame() {
+                Some(frame) => frames.push(frame),
+                None => {
+                    for &frame in &frames {
+                        self.free_frame(frame);
+                    }
+                    return None;
+                }
+            }
+        }
+
+        for (i, &phys) in frames.iter().enumerate() {
+            if !self.map_user_page(virt + i * 4096, phys, flags) {
+                for j in 0..i {
+                    unmap_page_in(self.root(), virt + j * 4096);
+                }
+                for &frame in &frames {
+                    self.free_frame(frame);
+                }
+                return None;
+            }
+        }
+
+        let focus = self.focus_seq.fetch_add(1, Ordering::Relaxed);
+        self.regions.lock().push(Region {
+            frames: frames.clone(),
+            focus,
+            pinned,
+            virt: Some(virt),
+        });
+        Some(frames)
+    }
+
+    /// Translate `virt` in this domain's full root.
+    pub fn translate(&self, virt: usize) -> Option<usize> {
+        translate_in(self.root(), virt)
     }
 
     /// Charge and allocate one frame.
@@ -173,6 +293,7 @@ impl Domain {
             frames: frames.clone(),
             focus,
             pinned,
+            virt: None,
         });
         Some(frames)
     }
@@ -216,6 +337,11 @@ impl Domain {
         };
 
         let freed = region.frames.len();
+        if let Some(virt) = region.virt {
+            for i in 0..freed {
+                unmap_page_in(self.root(), virt + i * 4096);
+            }
+        }
         for &addr in &region.frames {
             free_frame(addr);
         }
@@ -239,11 +365,19 @@ impl Domain {
         }
     }
 
-    /// Free every region this domain still owns.
+    /// Free every region and page-table frame this domain still owns.
     pub fn destroy(&self) {
+        if self.kernel {
+            return;
+        }
+
         let regions = {
             let mut regions = self.regions.lock();
             core::mem::take(&mut *regions)
+        };
+        let tables = {
+            let mut tables = self.tables.lock();
+            core::mem::take(&mut *tables)
         };
 
         let mut freed = 0;
@@ -253,10 +387,37 @@ impl Domain {
                 free_frame(addr);
             }
         }
-        if !self.kernel && freed > 0 {
+        for addr in tables {
+            freed += 1;
+            free_frame(addr);
+        }
+        if freed > 0 {
             self.charged.fetch_sub(freed, Ordering::AcqRel);
         }
     }
+}
+
+impl Drop for Domain {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+/// The kernel's own domain. Created once, after paging is up.
+static KERNEL: SpinLock<Option<Arc<Domain>>> = SpinLock::new(None);
+
+/// Create the kernel domain. Must run after `memory::init`.
+pub fn init() {
+    *KERNEL.lock() = Some(Arc::new(Domain::kernel()));
+}
+
+/// The kernel domain. Every kernel thread holds a reference.
+pub fn kernel() -> Arc<Domain> {
+    KERNEL
+        .lock()
+        .as_ref()
+        .expect("domain::init has not run")
+        .clone()
 }
 
 /// Deterministic boot-time check of the accounting and reclaim paths.
@@ -298,4 +459,80 @@ pub fn self_test() {
     soft.destroy();
     assert_eq!(soft.charged(), 0, "quota: soft destroy did not uncharge");
     println!("    quota  : ok (soft reclaim)");
+
+    // Address spaces: two domains map the same virtual page to different
+    // frames, and the KPTI root drops the direct map.
+    let a = Domain::with_address_space(10, "as-a", 64, 128).expect("domain: address space a");
+    let b = Domain::with_address_space(11, "as-b", 64, 128).expect("domain: address space b");
+    const V: usize = 0x4000_0000;
+    let fa = a.map_region(V, 1, WRITABLE, true).expect("domain: map a")[0];
+    let fb = b.map_region(V, 1, WRITABLE, true).expect("domain: map b")[0];
+    // SAFETY: both frames are owned by these domains and reachable through the
+    // direct map.
+    unsafe {
+        (crate::memory::phys_to_virt(fa) as *mut u8).write(b'A');
+        (crate::memory::phys_to_virt(fb) as *mut u8).write(b'B');
+    }
+    assert_eq!(a.translate(V), Some(fa), "domain: a root mapping");
+    assert_eq!(b.translate(V), Some(fb), "domain: b root mapping");
+    assert_eq!(
+        translate_in(a.user_root(), V),
+        Some(fa),
+        "domain: a KPTI low half"
+    );
+    // The KPTI root keeps the kernel image but not the direct map.
+    assert_eq!(
+        translate_in(a.user_root(), crate::memory::KERNEL_BASE + 0x10_0000),
+        Some(0x10_0000),
+        "domain: kernel image missing from KPTI root"
+    );
+    assert_eq!(
+        translate_in(a.user_root(), crate::memory::phys_to_virt(0x2000_0000)),
+        None,
+        "domain: direct map leaked into KPTI root"
+    );
+
+    // Live read through each root proves the switch, then restore the kernel.
+    let kernel = pml4_phys();
+    // SAFETY: both roots map the current kernel stack and code.
+    unsafe {
+        crate::arch::x86_64::write_cr3(a.root() as u64);
+    }
+    // SAFETY: V is mapped in a's root.
+    assert_eq!(unsafe { (V as *const u8).read() }, b'A', "domain: a live read");
+    // SAFETY: as above for b.
+    unsafe {
+        crate::arch::x86_64::write_cr3(b.root() as u64);
+    }
+    assert_eq!(unsafe { (V as *const u8).read() }, b'B', "domain: b live read");
+    // SAFETY: the kernel root is always valid.
+    unsafe {
+        crate::arch::x86_64::write_cr3(kernel as u64);
+    }
+
+    // Dropping a domain must return every frame it charged, including page
+    // tables. Frame counts are deterministic here: this runs before threads and
+    // interrupts start.
+    let before = crate::memory::stats().free;
+    let temp = Arc::new(
+        Domain::with_address_space(12, "as-drop", 64, 128)
+            .expect("domain: temporary address space"),
+    );
+    temp.map_region(0x6000_0000, 2, WRITABLE, true)
+        .expect("domain: temporary region");
+    assert!(
+        crate::memory::stats().free < before,
+        "domain: frames were not charged"
+    );
+    drop(temp);
+    assert_eq!(
+        crate::memory::stats().free,
+        before,
+        "domain: teardown leaked frames"
+    );
+
+    a.destroy();
+    b.destroy();
+    println!("    domain : ok (isolation)");
+    println!("    domain : ok (teardown)");
 }

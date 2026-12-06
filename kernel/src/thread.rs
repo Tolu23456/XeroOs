@@ -12,10 +12,12 @@
 
 use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::x86_64::context::{switch_context, Context};
 use crate::cpu;
+use crate::domain::{self, Domain};
 
 pub const STACK_SIZE: usize = 16 * 1024;
 
@@ -39,9 +41,13 @@ pub struct Thread {
     pub state: AtomicU8,
     /// Base of the heap-allocated stack, or 0 for the boot context.
     pub stack: usize,
+    /// Exclusive top of the stack; `RSP0` for a ring-3 entry.
+    pub stack_top: usize,
     pub stack_layout: Option<Layout>,
     pub cpu: AtomicU32,
     pub switches: AtomicU64,
+    /// The domain this thread belongs to. The scheduler installs its roots.
+    pub domain: Arc<Domain>,
 }
 
 // SAFETY: a `Thread` is owned by exactly one CPU at a time. The scheduler
@@ -60,7 +66,13 @@ pub fn live_count() -> u64 {
     LIVE.load(Ordering::Relaxed)
 }
 
-fn create(cpu_id: usize, name: &'static str, entry: extern "C" fn(usize) -> !, arg: usize) -> *mut Thread {
+fn create(
+    cpu_id: usize,
+    domain: Arc<Domain>,
+    name: &'static str,
+    entry: extern "C" fn(usize) -> !,
+    arg: usize,
+) -> *mut Thread {
     let layout = Layout::from_size_align(STACK_SIZE, 16).expect("invalid stack layout");
     // SAFETY: the layout has a non-zero size.
     let stack = unsafe { alloc(layout) };
@@ -75,9 +87,11 @@ fn create(cpu_id: usize, name: &'static str, entry: extern "C" fn(usize) -> !, a
         name,
         state: AtomicU8::new(State::Ready as u8),
         stack: stack as usize,
+        stack_top,
         stack_layout: Some(layout),
         cpu: AtomicU32::new(cpu_id as u32),
         switches: AtomicU64::new(0),
+        domain,
     });
 
     LIVE.fetch_add(1, Ordering::Relaxed);
@@ -129,7 +143,7 @@ fn reap_pending() {
 /// Deterministic check of the free path, run once before the scheduler starts.
 pub fn self_test() {
     let before = live_count();
-    let thread = create(0, "reap-test", idle_entry, 0);
+    let thread = create(0, domain::kernel(), "reap-test", idle_entry, 0);
     assert_eq!(live_count(), before + 1, "teardown: create did not count");
     // SAFETY: the thread was never scheduled, so nothing runs on its stack.
     unsafe { reap(thread) };
@@ -151,14 +165,16 @@ pub fn init() {
         name: "boot",
         state: AtomicU8::new(State::Running as u8),
         stack: 0,
+        stack_top: 0,
         stack_layout: None,
         cpu: AtomicU32::new(0),
         switches: AtomicU64::new(0),
+        domain: domain::kernel(),
     });
     LIVE.fetch_add(1, Ordering::Relaxed);
     cpu.current.store(Box::into_raw(boot), Ordering::Relaxed);
 
-    let idle = create(0, "idle", idle_entry, 0);
+    let idle = create(0, domain::kernel(), "idle", idle_entry, 0);
     cpu.idle.store(idle, Ordering::Relaxed);
 }
 
@@ -166,14 +182,30 @@ pub fn init() {
 /// installed this CPU's GS base.
 pub fn init_cpu(cpu_id: usize) {
     let cpu = cpu::by_id(cpu_id);
-    let idle = create(cpu_id, "idle", idle_entry, 0);
+    let idle = create(cpu_id, domain::kernel(), "idle", idle_entry, 0);
     cpu.idle.store(idle, Ordering::Relaxed);
 }
 
-/// Spawn a thread on the calling CPU.
+/// Spawn a kernel thread on the calling CPU.
 pub fn spawn(name: &'static str, entry: extern "C" fn(usize) -> !, arg: usize) -> *mut Thread {
+    spawn_in(domain::kernel(), name, entry, arg)
+}
+
+/// Spawn a thread in `domain` on the calling CPU.
+pub fn spawn_in(
+    domain: Arc<Domain>,
+    name: &'static str,
+    entry: extern "C" fn(usize) -> !,
+    arg: usize,
+) -> *mut Thread {
     let cpu = cpu::current();
-    spawn_on(cpu.id.load(Ordering::Relaxed) as usize, name, entry, arg)
+    spawn_on(
+        cpu.id.load(Ordering::Relaxed) as usize,
+        domain,
+        name,
+        entry,
+        arg,
+    )
 }
 
 /// Spawn a thread on a specific CPU's run queue.
@@ -183,16 +215,35 @@ pub fn spawn(name: &'static str, entry: extern "C" fn(usize) -> !, arg: usize) -
 /// scheduler has one.
 pub fn spawn_on(
     cpu_id: usize,
+    domain: Arc<Domain>,
     name: &'static str,
     entry: extern "C" fn(usize) -> !,
     arg: usize,
 ) -> *mut Thread {
-    let thread = create(cpu_id, name, entry, arg);
+    let thread = create(cpu_id, domain, name, entry, arg);
     cpu::by_id(cpu_id)
         .run_queue
         .lock()
         .push_back(thread as usize);
     thread
+}
+
+/// Raw pointer to the calling thread's domain.
+///
+/// The thread holds the `Arc`, so the pointer stays valid until the thread is
+/// reaped. A ring-3 entry path uses this instead of cloning the `Arc`, because
+/// it never returns and would otherwise leak the reference.
+pub fn current_domain_ptr() -> *const Domain {
+    let current = cpu::current().current.load(Ordering::Relaxed);
+    // SAFETY: `current` is the live thread on this CPU.
+    unsafe { (*current).domain.as_ref() as *const Domain }
+}
+
+/// Top of the calling thread's kernel stack, for a ring-0 return from ring 3.
+pub fn current_stack_top() -> usize {
+    let current = cpu::current().current.load(Ordering::Relaxed);
+    // SAFETY: `current` is the live thread on this CPU.
+    unsafe { (*current).stack_top }
 }
 
 /// Give up the CPU for one scheduling round.
@@ -249,6 +300,24 @@ pub fn schedule() {
 
     // SAFETY: both pointers are live threads; the run-queue lock is released.
     unsafe {
+        // Install the next thread's address space before the switch. Every full
+        // root maps the kernel higher half, so `prev`'s stack stays valid until
+        // `switch_context` has moved to `next`'s stack.
+        let next_root = (*next).domain.root();
+        if next_root != (*prev).domain.root() {
+            crate::arch::x86_64::write_cr3(next_root as u64);
+        }
+        cpu.kcr3.store(next_root as u64, Ordering::Relaxed);
+        cpu.ucr3
+            .store((*next).domain.user_root() as u64, Ordering::Relaxed);
+        // A ring-3 entry lands on this thread's own kernel stack.
+        if (*next).stack_top != 0 {
+            crate::arch::x86_64::gdt::set_rsp0(
+                cpu.id.load(Ordering::Relaxed) as usize,
+                (*next).stack_top as u64,
+            );
+        }
+
         (*next).state.store(State::Running as u8, Ordering::Relaxed);
         (*next).switches.fetch_add(1, Ordering::Relaxed);
         (*prev).switches.fetch_add(1, Ordering::Relaxed);
