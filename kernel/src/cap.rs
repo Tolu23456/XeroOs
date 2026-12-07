@@ -97,7 +97,10 @@ impl core::ops::BitOr for Rights {
 /// stay exhaustive as objects are added.
 pub enum Object {
     Endpoint(Endpoint),
-    Memory(MemoryObject),
+    /// The memory object is shared by reference so a mapping can pin it. A
+    /// mapping that kept only the page-table entries would outlive the object
+    /// when the last handle closed, leaving user PTEs pointing at freed frames.
+    Memory(Arc<MemoryObject>),
     Namespace(Namespace),
 }
 
@@ -111,7 +114,7 @@ impl Object {
     }
 
     /// The memory object behind this object, if it is one.
-    pub fn memory(&self) -> Option<&MemoryObject> {
+    pub fn memory(&self) -> Option<&Arc<MemoryObject>> {
         match self {
             Object::Memory(memory) => Some(memory),
             Object::Endpoint(_) | Object::Namespace(_) => None,

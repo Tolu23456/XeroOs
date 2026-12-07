@@ -5,8 +5,9 @@
  * syscall ABI: rax selects the call, rdi/rsi carry arguments. It writes a
  * message through a validated user pointer, proves two invalid pointers are
  * rejected, creates and closes an endpoint handle, binds an endpoint under a
- * name in a namespace, resolves it back to a fresh handle, pings (so a syscall
- * returns to user mode), then exits.
+ * name in a namespace, resolves it back to a fresh handle, proves a bad receive
+ * buffer does not consume the queued message, pings (so a syscall returns to
+ * user mode), then exits with status 0. Every `fail` path exits nonzero.
  */
 
 .intel_syntax noprefix
@@ -119,6 +120,16 @@ _start:
     test rax, rax
     jne fail
 
+    /* A bad destination must be rejected before the queued message is
+     * consumed; the next receive must still see it. */
+    mov rdi, r14
+    mov esi, 0x500000           /* unmapped user address */
+    xor edx, edx
+    mov eax, 5                  /* SYS_RECV */
+    int 0x80
+    cmp rax, -1                 /* EFAULT */
+    jne fail
+
     sub rsp, 40
     mov rdi, r14
     mov rsi, rsp
@@ -143,6 +154,12 @@ fail:
     mov esi, failed_end - failed
     mov eax, 2
     int 0x80
+    /* Exit with a nonzero status so the monitor cannot call this a pass. */
+    mov edi, 1
+    mov eax, 1
+    int 0x80
+fail_halt:
+    jmp fail_halt
 
 ping:
     /* ping() */

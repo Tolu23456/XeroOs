@@ -296,21 +296,43 @@ pub fn check_timeouts(now: u64) {
             if state == State::Blocked as u8 {
                 let deadline = unsafe { (*thread).deadline.load(Ordering::Relaxed) };
                 if deadline != 0 && now >= deadline {
-                    blocked.swap_remove(index);
+                    // Claim the wake while the list lock is held. A sender or
+                    // receiver may be racing to wake the same thread; only the
+                    // CAS winner owns the transition, and only the winner may
+                    // set `timed_out`. Losing here means a real message won,
+                    // so the thread must not report a timeout.
+                    //
                     // SAFETY: the thread is blocked and about to be woken.
-                    unsafe {
-                        (*thread).timed_out.store(true, Ordering::Release);
+                    let claimed = unsafe {
+                        (*thread)
+                            .state
+                            .compare_exchange(
+                                State::Blocked as u8,
+                                State::Ready as u8,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                    };
+                    if claimed {
+                        // SAFETY: we own the transition to Ready.
+                        unsafe {
+                            (*thread).timed_out.store(true, Ordering::Release);
+                        }
+                        blocked.swap_remove(index);
                         expired.push(thread);
+                        continue;
                     }
-                    continue;
                 }
             }
             index += 1;
         }
     }
     for thread in expired {
-        // SAFETY: each thread is blocked and still owned by its CPU.
-        unsafe { wake(thread) };
+        // The thread is already Ready and not yet in a run queue; we are its
+        // only enqueuer. Do not call `wake`, which would race the state check.
+        // SAFETY: each thread was blocked and is now owned by its CPU.
+        unsafe { enqueue_ready(thread) };
     }
 }
 
@@ -336,6 +358,28 @@ pub fn deadline_after_ms(ms: u64) -> u64 {
         .div_ceil(crate::arch::x86_64::apic::TICK_MS)
         .max(1);
     crate::time::ticks().wrapping_add(ticks)
+}
+
+/// Put a thread that is already `Ready` onto its CPU's run queue.
+///
+/// The caller must own the Blocked -> Ready transition and must not enqueue the
+/// thread twice. Taking the run-queue lock here is safe from the timer: the
+/// lock saves and restores the already-disabled interrupt state.
+///
+/// # Safety
+/// `thread` must be a live thread that is `Ready` and not already queued.
+unsafe fn enqueue_ready(thread: *mut Thread) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let target = (*thread).cpu.load(Ordering::Relaxed) as usize;
+        cpu::by_id(target)
+            .run_queue
+            .lock()
+            .push_back(thread as usize);
+        if target != cpu::current().id.load(Ordering::Relaxed) as usize {
+            request_resched(target);
+        }
+    }
 }
 
 /// Ask `cpu` to reschedule. Coalesces repeated requests into one IPI.
@@ -370,15 +414,11 @@ pub unsafe fn wake(thread: *mut Thread) {
             )
             .is_ok()
         {
-            let target = (*thread).cpu.load(Ordering::Relaxed) as usize;
             BLOCKED.lock().retain(|&entry| entry != thread as usize);
-            cpu::by_id(target).run_queue.lock().push_back(thread as usize);
             // The thread may have been parked on another CPU. If that CPU is
             // idle or busy with something long, an IPI makes it pick up the
             // ready thread now instead of at the next timer tick.
-            if target != cpu::current().id.load(Ordering::Relaxed) as usize {
-                request_resched(target);
-            }
+            enqueue_ready(thread);
         }
     }
 }

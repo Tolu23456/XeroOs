@@ -26,18 +26,30 @@ chance to reclaim, because the allocator itself has no notion of a floor.
   allocation goes straight to the bitmap, so boot and the pre-scheduler
   self-tests stay deterministic.
 - **A fast free counter.** `FREE` is updated under the bitmap lock whenever a
-  frame leaves or returns to the bitmap. It is exact for the bitmap; frames in
-  magazines are counted as used. Pressure checks read one atomic instead of
-  walking the bitmap.
+  frame leaves or returns to the bitmap. `CACHED` counts frames in magazines.
+  `free_frames()` returns `FREE + CACHED`, because a cached frame is allocatable
+  (locally, or by stealing). Pressure checks read two atomics instead of walking
+  the bitmap.
 - **Global reserve.** `RESERVE_FRAMES` (256, 1 MiB) is a floor for user domains:
-  `Domain::alloc_frame` fails once the bitmap's free count is at or below it.
-  The kernel domain bypasses the check. The per-domain hard cap remains the
-  primary bound; the reserve only guarantees that the machinery which would
-  reclaim a runaway job can still run.
-- **Double frees.** A freed frame is checked against the local magazine before
-  it is cached; a duplicate already sitting in another CPU's magazine is not
-  detected. The old allocator silently ignored double frees; the magazine keeps
-  the local case safe but a cross-CPU double free is now a caller bug.
+  `Domain::alloc_frame` fails once `free_frames()` is at or below it. The kernel
+  domain bypasses the check. The per-domain hard cap remains the primary bound;
+  the reserve only guarantees that the machinery which would reclaim a runaway
+  job can still run.
+- **Per-frame ownership state.** A second array records `FREE`, `OWNED`,
+  `CACHED`, or `RESERVED` for every frame. Transitions are compare-and-swap:
+  allocating claims `FREE|CACHED -> OWNED`, freeing claims `OWNED -> CACHED`, and
+  flushing claims `CACHED -> FREE`. Two CPUs racing to free the same frame have
+  exactly one winner; the loser is ignored. This detects a cross-CPU double free
+  without taking the bitmap lock, and it also rejects freeing a frame that is
+  still cached or permanently reserved. The bitmap remains authoritative for
+  scanning; the state array only adds the ownership dimension.
+- **No stranded frames.** If the bitmap is empty and the local magazine is dry,
+  allocation steals frames from other CPUs' magazines, one magazine lock at a
+  time, before reporting exhaustion. The frames stay `CACHED`, so stealing does
+  not change the counters. A permanent reservation first flushes every magazine,
+  so a reserved frame cannot still be handed out.
+- **Invalid addresses.** `free_frame` rejects an unaligned or out-of-range
+  address before touching the state array or a magazine.
 
 ## Consequences
 
@@ -45,13 +57,18 @@ chance to reclaim, because the allocator itself has no notion of a floor.
   still there for refills, flushes, `reserve`, and `stats`.
 - A frame freed on one CPU is reused on that CPU first. On a lightly loaded
   system this improves locality; on a busy one, magazines may retain up to 64
-  frames per CPU, which the free counter reports as used.
-- The free counter is conservative under pressure: cached frames are not
-  available to a domain that is checking the reserve. That is the safe
-  direction.
-- `stats().free` no longer returns to the exact pre-allocation value after a
-  free, because the frame may sit in a magazine. The deterministic frame and
-  domain-teardown self-tests run before magazines are enabled and are
-  unaffected.
+  frames per CPU. Those frames are reported as available because another CPU
+  can steal them.
+- The ownership state costs one byte per frame (256 KiB of `.bss` for the 1 GiB
+  direct map). A two-bit packing would cut that to 64 KiB if memory ever
+  matters; it does not at this size.
+- A double free is now safe, not just detected: the duplicate transition fails
+  before the frame is cached or returned to the bitmap. A use-after-free
+  (freeing a frame that has since been reallocated to someone else) is still a
+  caller bug; the state machine has no generation tag to distinguish the two
+  owners.
+- `stats().free` includes frames in magazines, so it is the number of frames a
+  new caller can still obtain. The deterministic frame and domain-teardown
+  self-tests run before magazines are enabled and are unaffected.
 - A batch refill can cross the reserve by up to 15 frames. The reserve is a
   guarantee for the kernel, not an exact accounting boundary.

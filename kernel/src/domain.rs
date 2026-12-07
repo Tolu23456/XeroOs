@@ -46,6 +46,10 @@ pub struct Region {
 struct Mapping {
     virt: usize,
     pages: usize,
+    /// Keeps the object (and therefore its frames) alive for as long as this
+    /// domain has PTEs that point at them. Without this pin, closing or
+    /// transferring the last handle frees the frames under the mapping.
+    _object: Arc<MemoryObject>,
 }
 
 /// Size of a domain's capability table.
@@ -315,7 +319,7 @@ impl Domain {
     /// or a page-table allocation failure.
     pub fn map_object(
         &self,
-        object: &MemoryObject,
+        object: &Arc<MemoryObject>,
         virt: usize,
         writable: bool,
         executable: bool,
@@ -363,6 +367,7 @@ impl Domain {
         self.mappings.lock().push(Mapping {
             virt,
             pages: object.pages(),
+            _object: object.clone(),
         });
         true
     }
@@ -379,12 +384,15 @@ impl Domain {
         else {
             return false;
         };
-        mappings.remove(index);
+        // Hold the pin until the PTEs are gone, then release it. Dropping it
+        // first could free the frames while a stale translation still exists.
+        let mapping = mappings.remove(index);
         drop(mappings);
 
         for i in 0..pages {
             unmap_page_in(self.root(), virt + i * 4096);
         }
+        drop(mapping);
         true
     }
 
@@ -616,12 +624,14 @@ impl Domain {
         };
 
         let mut freed = 0;
-        // Shared mappings are only page-table entries: the memory object still
-        // owns those frames, so drop the entries without freeing anything.
+        // Shared mappings are only page-table entries; the memory object owns
+        // the frames. Unmap first, then let the mapping's pin drop so the
+        // object is never released while these PTEs still point at its frames.
         for mapping in mappings {
             for i in 0..mapping.pages {
                 unmap_page_in(self.root(), mapping.virt + i * 4096);
             }
+            drop(mapping);
         }
         drop(caps);
         for region in regions {
@@ -879,10 +889,37 @@ pub fn self_test() {
         crate::arch::x86_64::write_cr3(kernel_root as u64);
     }
 
+    // The mapping itself must keep the object alive. Drop the last handle while
+    // the mapping is installed, then read through the mapping: the frames must
+    // not have been freed by the object's drop.
+    const PIN_TEST: usize = 0x4000_0000;
+    let pinned = Arc::new(MemoryObject::new(1, &owner).expect("memobj: pinned object"));
+    assert!(
+        mapper.map_object(&pinned, PIN_TEST, true, true),
+        "memobj: pin map"
+    );
+    drop(pinned);
+    // SAFETY: the mapping is live and the mapper root is this domain's; the
+    // self-test runs before hardening, so the user page is directly writable.
+    unsafe {
+        crate::arch::x86_64::write_cr3(mapper.root() as u64);
+        (PIN_TEST as *mut u8).write(b'P');
+        assert_eq!(
+            (PIN_TEST as *const u8).read(),
+            b'P',
+            "memobj: mapping did not pin the object"
+        );
+        crate::arch::x86_64::write_cr3(kernel_root as u64);
+    }
+    assert!(
+        mapper.unmap_object(PIN_TEST, 1),
+        "memobj: pin unmap"
+    );
+
     // A handle without MAP must be refused before any page-table work.
-    let read_only_object = Arc::new(crate::cap::Object::Memory(
+    let read_only_object = Arc::new(crate::cap::Object::Memory(Arc::new(
         MemoryObject::new(1, &owner).expect("memobj: rights object"),
-    ));
+    )));
     let read_only = owner
         .install_cap(read_only_object, Rights::READ)
         .expect("memobj: rights handle");

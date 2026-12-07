@@ -13,7 +13,7 @@
 //! available and directly mapped, so callers may access a frame by its physical
 //! address.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use crate::cpu::MAX_CPUS;
 use crate::memory::multiboot::{MultibootInfo, MMAP_AVAILABLE};
@@ -28,6 +28,35 @@ pub const IDENTITY_LIMIT: usize = 1 << 30;
 
 const FRAME_COUNT: usize = IDENTITY_LIMIT / FRAME_SIZE;
 const WORDS: usize = FRAME_COUNT / 64;
+
+// Per-frame ownership state. The bitmap says whether a frame is free, but it
+// cannot tell "owned by a caller" from "sitting in a magazine": both keep the
+// bit set. That distinction is what makes a cross-CPU double free detectable.
+//
+//   FREE     : in the bitmap and available
+//   OWNED    : handed to a caller (or the kernel) and not freed
+//   CACHED   : held by exactly one CPU magazine
+//   RESERVED : permanently unavailable (kernel image, firmware, trampoline)
+//
+// Transitions are compare-and-swap, so two CPUs racing to free the same frame
+// have exactly one winner. The bitmap remains authoritative for scanning; the
+// state array only adds the ownership dimension.
+const STATE_FREE: u8 = 0;
+const STATE_OWNED: u8 = 1;
+const STATE_CACHED: u8 = 2;
+const STATE_RESERVED: u8 = 3;
+
+static FRAME_STATE: [AtomicU8; FRAME_COUNT] =
+    [const { AtomicU8::new(STATE_RESERVED) }; FRAME_COUNT];
+
+/// The index of a frame, or `None` for an address the allocator does not own.
+fn frame_index(addr: usize) -> Option<usize> {
+    if addr % FRAME_SIZE != 0 {
+        return None;
+    }
+    let frame = addr / FRAME_SIZE;
+    (frame < FRAME_COUNT).then_some(frame)
+}
 
 /// Frames a domain may not take. The kernel and the supervisor can always make
 /// progress even when a workload is allocating as fast as it can. The reserve
@@ -78,6 +107,9 @@ impl BitmapAllocator {
         self.bitmap.fill(u64::MAX);
         self.total = 0;
         self.cursor = 0;
+        for state in &FRAME_STATE {
+            state.store(STATE_RESERVED, Ordering::Relaxed);
+        }
     }
 
     /// Clear `[start, end)` and return how many frames became free.
@@ -91,6 +123,7 @@ impl BitmapAllocator {
                 self.bitmap[word] &= !mask;
                 freed += 1;
             }
+            FRAME_STATE[frame].store(STATE_FREE, Ordering::Relaxed);
         }
         freed
     }
@@ -106,6 +139,7 @@ impl BitmapAllocator {
                 self.bitmap[word] |= mask;
                 used += 1;
             }
+            FRAME_STATE[frame].store(STATE_RESERVED, Ordering::Relaxed);
         }
         used
     }
@@ -160,9 +194,14 @@ impl BitmapAllocator {
 
 static ALLOCATOR: SpinLock<BitmapAllocator> = SpinLock::new(BitmapAllocator::new());
 
-/// Frames the bitmap can hand out right now. Frames sitting in a CPU magazine
-/// are counted as used: they are held by the allocator, not free.
+/// Frames the bitmap can hand out right now.
 static FREE: AtomicUsize = AtomicUsize::new(0);
+
+/// Frames held in CPU magazines. They are not in the bitmap, but they are
+/// allocatable: the owning CPU pops them directly and another CPU can steal
+/// them when the bitmap runs dry. Counting them as available keeps the reserve
+/// check from failing while frames are merely stranded on another CPU.
+static CACHED: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether per-CPU magazines may be used. They need `gs:0`, which only exists
 /// after `cpu::init`; before that every allocation goes straight to the bitmap.
@@ -197,10 +236,6 @@ impl Magazine {
             Some(self.frames[self.len])
         }
     }
-
-    fn contains(&self, addr: usize) -> bool {
-        self.frames[..self.len].contains(&addr)
-    }
 }
 
 static MAGAZINES: [SpinLock<Magazine>; MAX_CPUS] =
@@ -211,9 +246,9 @@ pub fn enable_local_cache() {
     CACHE_READY.store(true, Ordering::Release);
 }
 
-/// Frames available to the bitmap, not counting any CPU magazine.
+/// Frames a caller can obtain: bitmap-free plus frames cached in magazines.
 pub fn free_frames() -> usize {
-    FREE.load(Ordering::Acquire)
+    FREE.load(Ordering::Acquire) + CACHED.load(Ordering::Acquire)
 }
 
 fn zero_frame(addr: usize) {
@@ -224,60 +259,188 @@ fn zero_frame(addr: usize) {
     }
 }
 
+/// Move frames out of other CPUs' magazines into `out`. The frames stay CACHED;
+/// only the owning magazine changes, so the cached count is unchanged.
+///
+/// Only one magazine lock is held at a time, and the caller holds none, so two
+/// CPUs stealing from each other cannot deadlock.
+fn steal_stranded(cpu: usize, out: &mut [usize; BATCH]) -> usize {
+    let mut stolen = 0;
+    for other in 0..MAX_CPUS {
+        if other == cpu {
+            continue;
+        }
+        if stolen == BATCH {
+            break;
+        }
+        let mut magazine = MAGAZINES[other].lock();
+        while stolen < BATCH {
+            let Some(addr) = magazine.pop() else {
+                break;
+            };
+            out[stolen] = addr;
+            stolen += 1;
+        }
+    }
+    stolen
+}
+
 /// Take one frame from `cpu`'s magazine, refilling it from the bitmap first if
-/// it is empty.
+/// it is empty, then stealing stranded frames from other CPUs if the bitmap is
+/// dry too.
 fn cached_alloc(cpu: usize) -> Option<usize> {
     let mut magazine = MAGAZINES[cpu].lock();
-    if let Some(addr) = magazine.pop() {
-        return Some(addr);
-    }
+    loop {
+        if let Some(addr) = magazine.pop() {
+            let frame = addr / FRAME_SIZE;
+            // Claim the frame from the magazine. A frame whose state is no
+            // longer CACHED was freed twice or reserved while it sat here; it
+            // is not ours to hand out, so drop it instead of double-issuing it.
+            if FRAME_STATE[frame]
+                .compare_exchange(
+                    STATE_CACHED,
+                    STATE_OWNED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                CACHED.fetch_sub(1, Ordering::AcqRel);
+                return Some(addr);
+            }
+            continue;
+        }
 
-    // Refill under the magazine lock so two allocations on the same CPU do not
-    // both pull a batch and leave half of it stranded.
-    let mut allocator = ALLOCATOR.lock();
-    let mut pulled = 0;
-    while magazine.len < BATCH {
-        let Some(addr) = allocator.alloc() else {
-            break;
-        };
-        magazine.push(addr);
-        pulled += 1;
+        // Refill under the magazine lock so two allocations on the same CPU do
+        // not both pull a batch and leave half of it stranded.
+        let mut allocator = ALLOCATOR.lock();
+        let mut pulled = 0;
+        while magazine.len < BATCH {
+            let Some(addr) = allocator.alloc() else {
+                break;
+            };
+            FRAME_STATE[addr / FRAME_SIZE].store(STATE_CACHED, Ordering::Relaxed);
+            magazine.push(addr);
+            pulled += 1;
+        }
+        if pulled != 0 {
+            FREE.fetch_sub(pulled, Ordering::AcqRel);
+            CACHED.fetch_add(pulled, Ordering::AcqRel);
+        }
+        drop(allocator);
+        if pulled != 0 {
+            continue;
+        }
+
+        // The bitmap is dry. Before failing, take frames stranded in other
+        // CPUs' magazines. Drop this CPU's lock first; the steal takes one
+        // magazine lock at a time.
+        drop(magazine);
+        let mut stranded = [0usize; BATCH];
+        let stolen = steal_stranded(cpu, &mut stranded);
+        if stolen == 0 {
+            return None;
+        }
+        magazine = MAGAZINES[cpu].lock();
+        for &addr in &stranded[..stolen] {
+            magazine.push(addr);
+        }
     }
-    if pulled != 0 {
-        FREE.fetch_sub(pulled, Ordering::AcqRel);
+}
+
+/// Return every cached frame to the bitmap. Used before a permanent reservation
+/// so a frame cannot be reserved while a magazine still intends to hand it out.
+fn flush_magazines() {
+    for cpu in 0..MAX_CPUS {
+        let mut magazine = MAGAZINES[cpu].lock();
+        if magazine.len == 0 {
+            continue;
+        }
+        let mut allocator = ALLOCATOR.lock();
+        let mut flushed = 0;
+        let mut returned = 0;
+        while let Some(addr) = magazine.pop() {
+            let frame = addr / FRAME_SIZE;
+            if FRAME_STATE[frame]
+                .compare_exchange(
+                    STATE_CACHED,
+                    STATE_FREE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                flushed += 1;
+                if allocator.free(addr) {
+                    returned += 1;
+                }
+            }
+        }
+        if flushed != 0 {
+            CACHED.fetch_sub(flushed, Ordering::AcqRel);
+        }
+        if returned != 0 {
+            FREE.fetch_add(returned, Ordering::AcqRel);
+        }
     }
-    drop(allocator);
-    magazine.pop()
 }
 
 /// Return a frame to the local magazine, flushing half to the bitmap when full.
 fn cached_free(cpu: usize, addr: usize) {
-    let mut magazine = MAGAZINES[cpu].lock();
-    // A magazine keeps the frame's bitmap bit set, so the bitmap cannot catch a
-    // double free for us. Reject a duplicate locally; a duplicate already in
-    // another CPU's magazine is a caller bug and out of scope.
-    if magazine.contains(addr) {
+    // Claim ownership before touching any allocator state. If the frame is
+    // already free or already cached, whether on this CPU or another, the CAS
+    // fails and the duplicate free is ignored. This is what makes a cross-CPU
+    // double free safe rather than silently duplicating the frame.
+    if FRAME_STATE[addr / FRAME_SIZE]
+        .compare_exchange(
+            STATE_OWNED,
+            STATE_CACHED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
         return;
     }
+
+    let mut magazine = MAGAZINES[cpu].lock();
     if magazine.len < MAGAZINE_CAP {
         magazine.push(addr);
+        CACHED.fetch_add(1, Ordering::AcqRel);
         return;
     }
 
     let mut allocator = ALLOCATOR.lock();
+    let mut flushed = 0;
     let mut returned = 0;
     for _ in 0..MAGAZINE_CAP / 2 {
-        if let Some(frame) = magazine.pop() {
-            if allocator.free(frame) {
-                returned += 1;
+        if let Some(frame_addr) = magazine.pop() {
+            let frame = frame_addr / FRAME_SIZE;
+            if FRAME_STATE[frame]
+                .compare_exchange(
+                    STATE_CACHED,
+                    STATE_FREE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                flushed += 1;
+                if allocator.free(frame_addr) {
+                    returned += 1;
+                }
             }
         }
+    }
+    if flushed != 0 {
+        CACHED.fetch_sub(flushed, Ordering::AcqRel);
     }
     if returned != 0 {
         FREE.fetch_add(returned, Ordering::AcqRel);
     }
     drop(allocator);
     magazine.push(addr);
+    CACHED.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Build the free-frame bitmap from the multiboot memory map.
@@ -317,6 +480,7 @@ pub fn init(mbi: &MultibootInfo) {
     alloc.reserve_range(0, reserved_end / FRAME_SIZE);
 
     FREE.store(alloc.free_count(), Ordering::Release);
+    CACHED.store(0, Ordering::Release);
 }
 
 /// Allocate one zeroed 4 KiB frame. Returns its physical address.
@@ -325,6 +489,7 @@ pub fn alloc_frame() -> Option<usize> {
         cached_alloc(crate::cpu::current().id.load(Ordering::Relaxed) as usize)?
     } else {
         let addr = ALLOCATOR.lock().alloc()?;
+        FRAME_STATE[addr / FRAME_SIZE].store(STATE_OWNED, Ordering::Relaxed);
         FREE.fetch_sub(1, Ordering::AcqRel);
         addr
     };
@@ -334,8 +499,24 @@ pub fn alloc_frame() -> Option<usize> {
 
 /// Return a frame to the allocator.
 pub fn free_frame(addr: usize) {
+    let Some(frame) = frame_index(addr) else {
+        return;
+    };
     if CACHE_READY.load(Ordering::Acquire) {
         cached_free(crate::cpu::current().id.load(Ordering::Relaxed) as usize, addr);
+        return;
+    }
+    // Claim ownership first: a frame that is already free, cached on another
+    // CPU, or reserved is not this caller's to free.
+    if FRAME_STATE[frame]
+        .compare_exchange(
+            STATE_OWNED,
+            STATE_FREE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
         return;
     }
     let freed = ALLOCATOR.lock().free(addr);
@@ -349,6 +530,10 @@ pub fn free_frame(addr: usize) {
 /// Used for low-memory structures the firmware does not describe, such as the
 /// AP bring-up trampoline.
 pub fn reserve(start: usize, len: usize) {
+    // A cached frame would otherwise still be handed out after the bitmap bit
+    // was set, so empty every magazine first.
+    flush_magazines();
+
     let first = start / FRAME_SIZE;
     let last = (start + len).div_ceil(FRAME_SIZE);
     let used = ALLOCATOR.lock().reserve_range(first, last);
@@ -394,6 +579,27 @@ pub fn cache_self_test() {
     for &addr in &again {
         free_frame(addr);
     }
+
+    // Cross-CPU duplicate free: two CPUs racing to free one frame must have
+    // exactly one winner. Drive the second CPU's path directly; the ownership
+    // CAS must reject it before it reaches that CPU's magazine.
+    let victim = alloc_frame().expect("frames: double-free alloc");
+    free_frame(victim);
+    let local_after_first = MAGAZINES[0].lock().len;
+    free_frame(victim);
+    assert_eq!(
+        MAGAZINES[0].lock().len,
+        local_after_first,
+        "frames: same-CPU double free was cached twice"
+    );
+    let other_before = MAGAZINES[1].lock().len;
+    cached_free(1, victim);
+    assert_eq!(
+        MAGAZINES[1].lock().len,
+        other_before,
+        "frames: cross-CPU double free was cached"
+    );
+
     println!("    frames : ok (magazines)");
 }
 
@@ -405,7 +611,9 @@ pub struct Stats {
 
 pub fn stats() -> Stats {
     let total = ALLOCATOR.lock().total * FRAME_SIZE;
-    let free = FREE.load(Ordering::Acquire) * FRAME_SIZE;
+    // Cached frames are available through this CPU or by stealing, so report
+    // them as free rather than as used.
+    let free = free_frames() * FRAME_SIZE;
     Stats {
         total,
         used: total.saturating_sub(free),

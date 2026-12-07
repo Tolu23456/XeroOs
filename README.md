@@ -68,9 +68,13 @@ return `ETIMEDOUT`, so a stuck peer cannot park a domain forever, and a wake on
 another CPU sends a reschedule IPI instead of waiting for the next tick.
 
 The frame allocator keeps a per-CPU magazine in front of the bitmap, so the
-per-frame path takes no global lock and refills a batch at a time. A reserve of
-frames is off-limits to user domains, so the kernel and supervisor can still act
-when a workload is consuming memory as fast as it can.
+per-frame path takes no global lock and refills a batch at a time. A per-frame
+ownership state makes freeing the same frame twice safe on any CPU, and
+allocation steals frames stranded on another CPU before it reports exhaustion.
+A reserve of frames is off-limits to user domains, so the kernel and supervisor
+can still act when a workload is consuming memory as fast as it can. A shared
+mapping pins its memory object until the PTEs are gone, so closing the last
+handle cannot free a page that is still mapped.
 
 A namespace object maps a name to a capability. Binding moves the capability into
 the table; looking the name up clones it into a fresh handle. `init` creates a

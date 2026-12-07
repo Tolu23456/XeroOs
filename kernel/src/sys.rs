@@ -71,15 +71,23 @@ static RING3_OK: AtomicBool = AtomicBool::new(false);
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
 static IPC_SERVER_DONE: AtomicBool = AtomicBool::new(false);
 static IPC_CLIENT_DONE: AtomicBool = AtomicBool::new(false);
+// A program that takes a `fail` path still exits, so "done" alone is not
+// success. The exit status (rdi) decides whether the monitor may report `ok`.
+static INIT_FAILED: AtomicBool = AtomicBool::new(false);
+static IPC_SERVER_FAILED: AtomicBool = AtomicBool::new(false);
+static IPC_CLIENT_FAILED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the ring-3 init program has exited.
+/// Whether the ring-3 init program exited successfully.
 pub fn init_done() -> bool {
-    INIT_DONE.load(Ordering::Acquire)
+    INIT_DONE.load(Ordering::Acquire) && !INIT_FAILED.load(Ordering::Acquire)
 }
 
-/// Whether both IPC test programs have exited.
+/// Whether both IPC test programs exited successfully.
 pub fn ipc_done() -> bool {
-    IPC_SERVER_DONE.load(Ordering::Acquire) && IPC_CLIENT_DONE.load(Ordering::Acquire)
+    IPC_SERVER_DONE.load(Ordering::Acquire)
+        && IPC_CLIENT_DONE.load(Ordering::Acquire)
+        && !IPC_SERVER_FAILED.load(Ordering::Acquire)
+        && !IPC_CLIENT_FAILED.load(Ordering::Acquire)
 }
 
 /// The calling thread's domain.
@@ -92,8 +100,10 @@ fn current_domain() -> &'static Domain {
 ///
 /// The first word is the transferred capability's new handle, or zero. The four
 /// message words follow.
-fn message_bytes(words: &[u64; 4], cap: u64) -> [u8; 40] {
-    let mut bytes = [0u8; 40];
+const MESSAGE_BYTES: usize = 40;
+
+fn message_bytes(words: &[u64; 4], cap: u64) -> [u8; MESSAGE_BYTES] {
+    let mut bytes = [0u8; MESSAGE_BYTES];
     bytes[0..8].copy_from_slice(&cap.to_le_bytes());
     for (i, word) in words.iter().enumerate() {
         bytes[8 + i * 8..16 + i * 8].copy_from_slice(&word.to_le_bytes());
@@ -163,17 +173,24 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             let domain = current_domain();
             frame.rax = match domain.cap(frame.rdi, Rights::SEND) {
                 Ok(endpoint_cap) => match endpoint_cap.object.endpoint() {
-                    Some(endpoint) => match domain.take_cap(frame.rsi, Rights::GRANT) {
-                        Ok(cap) => {
-                            let message = ipc::Message {
-                                words: [frame.rdx, frame.r10, frame.r8, frame.r9],
-                                cap: Some(cap),
-                            };
-                            match ipc::send(endpoint, message, 0) {
-                                Ok(()) => 0,
-                                Err(code) => code,
+                    Some(endpoint) => match domain.cap(frame.rsi, Rights::GRANT) {
+                        // Sending an endpoint through itself would make the
+                        // queued message hold the only reference to its own
+                        // queue; the pair could never be collected.
+                        Ok(peek) if Arc::ptr_eq(&endpoint_cap.object, &peek.object) => EACCES,
+                        Ok(_) => match domain.take_cap(frame.rsi, Rights::GRANT) {
+                            Ok(cap) => {
+                                let message = ipc::Message {
+                                    words: [frame.rdx, frame.r10, frame.r8, frame.r9],
+                                    cap: Some(cap),
+                                };
+                                match ipc::send(endpoint, message, 0) {
+                                    Ok(()) => 0,
+                                    Err(code) => code,
+                                }
                             }
-                        }
+                            Err(code) => code,
+                        },
                         Err(code) => code,
                     },
                     None => EBADF,
@@ -189,7 +206,7 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 let owner = crate::thread::current_domain_arc();
                 match MemoryObject::new(pages, &owner) {
                     Some(memory) => {
-                        let object = Arc::new(Object::Memory(memory));
+                        let object = Arc::new(Object::Memory(Arc::new(memory)));
                         match current_domain().install_cap(object, Rights::MEMORY) {
                             Some(handle) => handle,
                             None => ENOMEM,
@@ -302,6 +319,15 @@ pub fn dispatch(frame: &mut InterruptFrame) {
         }
         SYS_RECV => {
             let domain = current_domain();
+            // Validate the destination before dequeuing. A bad buffer must not
+            // consume a message or leave a transferred capability installed
+            // under a handle the caller cannot receive.
+            if let Err(code) =
+                crate::user::validate_in(&domain, frame.rsi as usize, MESSAGE_BYTES, true)
+            {
+                frame.rax = code;
+                return;
+            }
             // Reserve room for a transferred capability before blocking. A
             // domain is single-threaded today, so the slot cannot be taken by
             // another syscall in the meantime.
@@ -317,9 +343,16 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                             Ok(message) => {
                                 let mut cap_handle = 0;
                                 if let Some(cap) = message.cap {
-                                    cap_handle = domain
-                                        .install_cap(cap.object, cap.rights)
-                                        .expect("recv: reserved handle slot disappeared");
+                                    match domain.install_cap(cap.object, cap.rights) {
+                                        Some(handle) => cap_handle = handle,
+                                        // The message is already dequeued, so
+                                        // report the failure instead of
+                                        // panicking in the kernel.
+                                        None => {
+                                            frame.rax = ENOMEM;
+                                            return;
+                                        }
+                                    }
                                 }
                                 let bytes = message_bytes(&message.words, cap_handle);
                                 match crate::user::copy_to_user(frame.rsi as usize, &bytes) {
@@ -344,11 +377,29 @@ pub fn dispatch(frame: &mut InterruptFrame) {
         }
         SYS_EXIT => {
             RING3_OK.store(true, Ordering::Release);
+            // rdi is the exit status: zero is success. The named test programs
+            // use it so a failed assertion cannot be reported as a pass.
+            let success = frame.rdi == 0;
             // SAFETY: the current thread owns its domain for its lifetime.
             match unsafe { (*crate::thread::current_domain_ptr()).name } {
-                "init" => INIT_DONE.store(true, Ordering::Release),
-                "ipc-server" => IPC_SERVER_DONE.store(true, Ordering::Release),
-                "ipc-client" => IPC_CLIENT_DONE.store(true, Ordering::Release),
+                "init" => {
+                    INIT_DONE.store(true, Ordering::Release);
+                    if !success {
+                        INIT_FAILED.store(true, Ordering::Release);
+                    }
+                }
+                "ipc-server" => {
+                    IPC_SERVER_DONE.store(true, Ordering::Release);
+                    if !success {
+                        IPC_SERVER_FAILED.store(true, Ordering::Release);
+                    }
+                }
+                "ipc-client" => {
+                    IPC_CLIENT_DONE.store(true, Ordering::Release);
+                    if !success {
+                        IPC_CLIENT_FAILED.store(true, Ordering::Release);
+                    }
+                }
                 _ => {}
             }
             // Return to ring 0 instead of back to user. CS=0x08 makes the ISR

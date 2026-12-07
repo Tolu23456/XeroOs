@@ -26,7 +26,8 @@ only a small notification through the kernel. A kernel `Channel` object and
 page-fault demand mapping are deferred until a service needs them.
 
 M7 so far: the frame allocator is per-CPU rather than one global lock, with a
-reserve the kernel and supervisor keep. A capability namespace object lets a
+reserve the kernel and supervisor keep and a per-frame ownership state that
+makes a double free safe on any CPU. A capability namespace object lets a
 domain bind a capability under a name and resolve it back to a fresh handle, and
 `init` proves create/bind/lookup plus the moved-handle `EBADF`. Still open for
 M7: the supervisor tree, spawning a real service into its own domain, and the

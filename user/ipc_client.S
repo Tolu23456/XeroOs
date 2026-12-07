@@ -179,6 +179,11 @@ fail:
     mov esi, bad_end - bad
     mov eax, 2
     int 0x80
+    mov edi, 1
+    mov eax, 1                  /* SYS_EXIT, nonzero status */
+    int 0x80
+fail_halt:
+    jmp fail_halt
 
 exit:
     xor edi, edi

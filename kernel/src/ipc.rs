@@ -102,7 +102,10 @@ pub fn send(endpoint: &Endpoint, message: Message, deadline: u64) -> Result<(), 
         state.senders.push_back(current);
         drop(state);
         SEND_BLOCKS.fetch_add(1, Ordering::Relaxed);
-        thread::schedule();
+        // `yield_now` saves the caller's interrupt state and restores it after
+        // the switch. Calling `schedule` directly would leave a kernel thread
+        // with interrupts disabled forever, freezing its timer and IPIs.
+        thread::yield_now();
 
         if thread::take_timeout() {
             let mut state = endpoint.state.lock();
@@ -139,7 +142,7 @@ pub fn recv(endpoint: &Endpoint, deadline: u64) -> Result<Message, u64> {
         unsafe { thread::block_until(current, deadline) };
         state.receivers.push_back(current);
         drop(state);
-        thread::schedule();
+        thread::yield_now();
 
         if thread::take_timeout() {
             let mut state = endpoint.state.lock();

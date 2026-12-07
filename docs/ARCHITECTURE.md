@@ -123,10 +123,15 @@ than the namespace entry that a service chooses to publish.
   wake on one CPU does not serialize another CPU's allocation. Before `cpu::init`
   installs `gs:0`, every allocation goes straight to the bitmap.
 - **Global reserve:** `RESERVE_FRAMES` frames are off-limits to user domains.
-  `Domain::alloc_frame` refuses once the bitmap's free count is at or below the
+  `Domain::alloc_frame` refuses once the available count is at or below the
   reserve, so the kernel and the supervisor can always allocate even when a
   workload is consuming frames as fast as it can. The per-domain hard cap
   remains the primary bound.
+- **Ownership state:** a byte per frame records `FREE`, `OWNED`, `CACHED`, or
+  `RESERVED`. Allocating and freeing are compare-and-swap transitions, so two
+  CPUs racing to free the same frame have one winner and the duplicate is
+  ignored. A cached frame is counted as available; if the bitmap is dry,
+  allocation steals from other CPUs' magazines before failing.
 - **Paging:** four-level x86_64 tables. The kernel root lives in `.bss`;
   PML4[511] maps the first 1 GiB at `KERNEL_BASE = 0xFFFFFFFF80000000` with
   2 MiB pages. PML4[0] starts with a bootstrap identity map for the AP
