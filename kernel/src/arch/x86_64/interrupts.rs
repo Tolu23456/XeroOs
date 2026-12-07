@@ -167,6 +167,8 @@ pub extern "C" fn interrupt_dispatch(frame: *mut InterruptFrame) {
             crate::arch::x86_64::apic::eoi();
             crate::thread::schedule();
         }
+        // Device vectors routed through an IRQ capability.
+        0x50..=0x5F => crate::irq::dispatch(frame.vector),
         // Legacy syscall entry.
         0x80 => crate::sys::dispatch(frame),
         // The LAPIC spurious vector needs no EOI and no action.

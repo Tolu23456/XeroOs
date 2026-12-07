@@ -79,6 +79,10 @@ impl Rights {
     /// Everything a process handle can carry.
     pub const PROCESS: Self = Self::WAIT.union(Self::GRANT).union(Self::CONTROL);
 
+    /// Everything an IRQ line handle can carry. Device discovery installs these.
+    #[allow(dead_code)]
+    pub const IRQ: Self = Self::WAIT.union(Self::GRANT).union(Self::CONTROL);
+
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
@@ -109,6 +113,10 @@ pub enum Object {
     Namespace(Namespace),
     /// A running or finished child process. The parent uses `SYS_WAIT` on it.
     Process(Arc<crate::process::Process>),
+    /// A routed hardware interrupt line. A driver waits on it with `SYS_IRQ_WAIT`.
+    /// Device discovery will construct this; the syscall path already handles it.
+    #[allow(dead_code)]
+    Irq(Arc<crate::irq::IrqLine>),
 }
 
 impl Object {
@@ -140,6 +148,14 @@ impl Object {
     pub fn process(&self) -> Option<&Arc<crate::process::Process>> {
         match self {
             Object::Process(process) => Some(process),
+            _ => None,
+        }
+    }
+
+    /// The IRQ line behind this object, if it is one.
+    pub fn irq(&self) -> Option<&Arc<crate::irq::IrqLine>> {
+        match self {
+            Object::Irq(line) => Some(line),
             _ => None,
         }
     }

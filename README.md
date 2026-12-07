@@ -52,6 +52,11 @@ a ring-3 fault is reported as a nonzero status instead of only killing a
 thread. `init` uses this to start a worker that crashes, observe the failure,
 and restart it.
 
+M8 has started with interrupt routing: device vectors are delivered to an
+`IrqLine` capability, `SYS_IRQ_WAIT` blocks a driver on the line, and the I/O
+APIC is mapped and programmed. The self-test proves the dispatcher and wake path
+with a self-IPI; PCI discovery and the first virtio driver are next.
+
 Domains now hold generation-tagged capability handles with per-handle rights.
 Two user domains share an endpoint through attenuated capabilities — the server
 gets receive only, the client send only — and a blocked `recv` is woken by the

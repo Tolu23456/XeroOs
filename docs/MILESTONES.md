@@ -25,6 +25,13 @@ deadlines, and a user-space ring over a shared page carries bulk records with
 only a small notification through the kernel. A kernel `Channel` object and
 page-fault demand mapping are deferred until a service needs them.
 
+M8 has started: device vectors `0x50..=0x5F` route through an `IrqLine`
+capability, `SYS_IRQ_WAIT` blocks a driver on the line with deadline semantics,
+and the I/O APIC is mapped and programmed (probe plus a masked read-back). The
+self-test uses a self-IPI on the same vector path. Still open for M8: ACPI/MADT
+discovery, PCI enumeration, MMIO capabilities, and the first virtio console and
+block drivers.
+
 M7 so far: the frame allocator is per-CPU rather than one global lock, with a
 reserve the kernel and supervisor keep and a per-frame ownership state that
 makes a double free safe on any CPU. A capability namespace object lets a

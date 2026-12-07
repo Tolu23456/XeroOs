@@ -189,6 +189,17 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         println!("    ipc    : FAIL (blocking)");
     }
 
+    // A routed device vector must wake a blocked driver thread.
+    let irq_start = time::ticks();
+    while !crate::irq::test_done() && time::ticks().wrapping_sub(irq_start) < 50 {
+        core::hint::spin_loop();
+    }
+    if crate::irq::test_done() {
+        println!("    irq    : ok (vector routed)");
+    } else {
+        println!("    irq    : FAIL (no wake)");
+    }
+
     // Spawn a batch of threads that exit at once, then wait for the reaper to
     // bring the live count back down.
     let before = thread::live_count();

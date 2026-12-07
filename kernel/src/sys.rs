@@ -58,6 +58,9 @@ pub const SYS_SPAWN: u64 = 14;
 /// Wait for a process: `rdi` process handle, `rsi` user pointer to a `u64`
 /// status, `rdx` timeout in milliseconds (0 waits forever).
 pub const SYS_WAIT: u64 = 15;
+/// Wait for an interrupt: `rdi` IRQ handle, `rsi` timeout in milliseconds
+/// (0 waits forever). Returns the line's interrupt count.
+pub const SYS_IRQ_WAIT: u64 = 16;
 
 /// Largest memory object, in pages (4 MiB), so one request cannot exhaust the
 /// allocator.
@@ -369,6 +372,22 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     },
                     Err(code) => code,
                 },
+            };
+        }
+        SYS_IRQ_WAIT => {
+            let domain = current_domain();
+            frame.rax = match domain.cap(frame.rdi, Rights::WAIT) {
+                Ok(cap) => match cap.object.irq() {
+                    Some(line) => {
+                        let deadline = crate::thread::deadline_after_ms(frame.rsi);
+                        match crate::irq::wait(line, deadline) {
+                            Ok(count) => count,
+                            Err(code) => code,
+                        }
+                    }
+                    None => EBADF,
+                },
+                Err(code) => code,
             };
         }
         SYS_RECV => {

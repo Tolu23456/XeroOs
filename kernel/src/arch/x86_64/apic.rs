@@ -122,6 +122,22 @@ pub fn send_resched(dest: u32) {
     send_ipi(dest, RESCHED_VECTOR);
 }
 
+/// Deliver `vector` to this CPU through the local APIC.
+///
+/// Used by the IRQ self-test so the vector path is exercised without a
+/// device. The 0x40000 field selects the self destination shorthand.
+pub fn send_self(vector: u32) {
+    write(REG_ICR_LOW, 0x0004_0000 | vector);
+    let mut spins = 0u32;
+    while read(REG_ICR_LOW) & (1 << 12) != 0 {
+        core::hint::spin_loop();
+        spins = spins.wrapping_add(1);
+        if spins == 1_000_000 {
+            break;
+        }
+    }
+}
+
 /// Number of CPUs that have acknowledged the current shootdown.
 pub fn tlb_acks() -> u32 {
     TLB_ACKS.load(Ordering::Acquire)

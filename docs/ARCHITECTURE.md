@@ -243,8 +243,16 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   BSP is not a single point of failure for deadlines. A deadline wheel is a
   scalability improvement, not a correctness requirement.
 
+- **Device interrupts:** vectors `0x50..=0x5F` dispatch to `irq::dispatch`.
+  An `IrqLine` object stores the GSI, vector, an interrupt counter, and a
+  waiter list; a driver holds it as a capability and calls `SYS_IRQ_WAIT`.
+  The I/O APIC is mapped uncached one page past the local APIC and programmed
+  with a masked-write-unmask sequence that is read back. The self-test routes a
+  masked GSI and then uses a local self-IPI to prove the wake path.
+
 Still to come: XMM save/restore in the stubs, FADT parsing to replace the
-hard-coded PM timer port, and a deadline queue.
+hard-coded PM timer port, a deadline queue, and ACPI MADT/PCI discovery to
+replace the hard-coded I/O APIC address.
 
 ## Ring 3 and syscall entry (pre-M4)
 
@@ -353,6 +361,25 @@ hard-coded PM timer port, and a deadline queue.
 - **Blocking proof:** a kernel sender and receiver share a one-slot endpoint.
   The sender's second message blocks until the receiver drains the first, so
   `ipc: ok (blocking)` exercises the wake path independently of the user test.
+
+## Processes and supervision (M7)
+
+- **Spawn:** `SYS_SPAWN` copies a flat image from a validated user range into
+  fresh code frames in a new domain, maps a two-page NX stack, installs an
+  `Object::Process` handle in the parent, and starts the child at `CODE_VIRT`.
+  A full handle table fails before the child is enqueued.
+- **Exit and wait:** the first `SYS_EXIT` or ring-3 fault records the status on
+  the process and wakes every waiter; later exits are ignored. A fault status
+  carries `FAULT_STATUS_BASE + vector`. `SYS_WAIT` validates its status
+  destination, registers under the process lock, and blocks with the usual
+  deadline rules.
+- **Supervisor demo:** `init` spawns a worker that faults, requires a nonzero
+  status, then spawns a clean worker and requires zero. The monitor reports
+  `xero: supervisor ok`, proving creation, crash containment, status delivery,
+  and restart entirely from ring 3.
+- **IRQ wait:** `SYS_IRQ_WAIT` takes an IRQ handle and a timeout, and returns
+  the line's interrupt count. The kernel self-test routes a vector and uses a
+  self-IPI to wake a blocked waiter.
 
 ## Memory objects and zero-copy (M6)
 

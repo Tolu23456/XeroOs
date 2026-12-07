@@ -17,6 +17,7 @@ mod console;
 mod cpu;
 mod domain;
 mod ipc;
+mod irq;
 mod memory;
 mod process;
 mod smp;
@@ -87,6 +88,11 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     thread::self_test();
     ipc::self_test();
     time::init();
+    if irq::init() {
+        println!("  ioapic          : ok ({} gsis)", crate::arch::x86_64::ioapic::max_gsi() + 1);
+    } else {
+        println!("  ioapic          : not present");
+    }
     smp::init();
     // The AP trampoline is finished; from here the kernel reaches physical
     // memory only through the higher-half direct map.
@@ -144,6 +150,8 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     // A kernel-side test forces the full-queue path so blocking is proven even
     // when the user programs happen to use the fast path.
     ipc::spawn_blocking_test();
+    // First M8 step: a routed vector wakes a blocked driver thread.
+    irq::spawn_self_test();
 
     // The boot context is finished; idle takes over and the timer rotates the
     // workers. The monitor prints the final probes and `xero: alive`.

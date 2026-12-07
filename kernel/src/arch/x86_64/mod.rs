@@ -2,6 +2,7 @@ pub mod apic;
 pub mod context;
 pub mod gdt;
 pub mod interrupts;
+pub mod ioapic;
 pub mod port;
 
 use core::arch::asm;
