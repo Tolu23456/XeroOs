@@ -67,6 +67,10 @@ pub const SYS_ATTENUATE: u64 = 17;
 /// Revoke a capability lineage: `rdi` handle carrying CONTROL. Every handle
 /// derived from the grant, including this one, stops working.
 pub const SYS_REVOKE: u64 = 18;
+/// Map a device BAR into the caller: `rdi` device handle, `rsi` BAR index,
+/// `rdx` user virtual address, `r10` flags (bit 0 = writable). The mapping is
+/// uncached and non-executable.
+pub const SYS_MMIO_MAP: u64 = 19;
 
 /// Largest memory object, in pages (4 MiB), so one request cannot exhaust the
 /// allocator.
@@ -88,6 +92,8 @@ static IPC_CLIENT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ipc_c
 static SYSBENCH_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sysbench.bin"));
 /// Ring-3 capability attenuation and revocation probe.
 static CAPS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/caps.bin"));
+/// Ring-3 MMIO capability probe.
+static MMIO_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mmio.bin"));
 
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
@@ -96,6 +102,7 @@ static IPC_SERVER_DONE: AtomicBool = AtomicBool::new(false);
 static IPC_CLIENT_DONE: AtomicBool = AtomicBool::new(false);
 static SYSBENCH_DONE: AtomicBool = AtomicBool::new(false);
 static CAPS_DONE: AtomicBool = AtomicBool::new(false);
+static MMIO_DONE: AtomicBool = AtomicBool::new(false);
 // A program that takes a `fail` path still exits, so "done" alone is not
 // success. The exit status (rdi) decides whether the monitor may report `ok`.
 static INIT_FAILED: AtomicBool = AtomicBool::new(false);
@@ -103,6 +110,14 @@ static IPC_SERVER_FAILED: AtomicBool = AtomicBool::new(false);
 static IPC_CLIENT_FAILED: AtomicBool = AtomicBool::new(false);
 static SYSBENCH_FAILED: AtomicBool = AtomicBool::new(false);
 static CAPS_FAILED: AtomicBool = AtomicBool::new(false);
+static MMIO_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Physical page behind the synthetic device grant, or zero.
+static MMIO_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Value the kernel seeds before the MMIO probe runs.
+pub const MMIO_SEED: u64 = 0x1122_3344_5566_7788;
+/// Value the ring-3 probe writes through its uncached mapping.
+pub const MMIO_USER_TAG: u64 = 0xDEAD_BEEF_CAFE_F00D;
 
 /// Whether the ring-3 init program exited successfully.
 pub fn init_done() -> bool {
@@ -117,6 +132,27 @@ pub fn sysbench_done() -> bool {
 /// Whether the ring-3 capability probe exited successfully.
 pub fn caps_done() -> bool {
     CAPS_DONE.load(Ordering::Acquire) && !CAPS_FAILED.load(Ordering::Acquire)
+}
+
+/// Record the frame behind the synthetic device grant and seed it.
+pub fn mmio_prepare(phys: usize) {
+    // SAFETY: the kernel owns this fresh frame and reaches it through the
+    // direct map; it is not mapped into any user domain yet.
+    unsafe {
+        (crate::memory::phys_to_virt(phys) as *mut u64).write_volatile(MMIO_SEED);
+    }
+    MMIO_FRAME.store(phys as u64, Ordering::Release);
+}
+
+/// Whether the ring-3 MMIO probe exited, and whether its write reached the
+/// physical page through the uncached mapping.
+pub fn mmio_ok() -> bool {
+    let phys = MMIO_FRAME.load(Ordering::Acquire) as usize;
+    if phys == 0 || !MMIO_DONE.load(Ordering::Acquire) || MMIO_FAILED.load(Ordering::Acquire) {
+        return false;
+    }
+    // SAFETY: the kernel owns this frame and the probe has finished.
+    unsafe { (crate::memory::phys_to_virt(phys) as *const u64).read_volatile() == MMIO_USER_TAG }
 }
 
 /// Whether both IPC test programs exited successfully.
@@ -560,6 +596,30 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 Err(code) => code,
             };
         }
+        SYS_MMIO_MAP => {
+            let domain = current_domain();
+            frame.rax = match domain.cap(frame.rdi, Rights::MAP | Rights::READ) {
+                Ok(cap) => match cap.object.device() {
+                    Some(grant) => {
+                        let writable = frame.r10 & 1 != 0;
+                        if writable && !cap.allows(Rights::WRITE) {
+                            EACCES
+                        } else if domain.map_mmio(
+                            grant,
+                            frame.rsi as usize,
+                            frame.rdx as usize,
+                            writable,
+                        ) {
+                            0
+                        } else {
+                            EINVAL
+                        }
+                    }
+                    None => EBADF,
+                },
+                Err(code) => code,
+            };
+        }
         SYS_RECV => {
             let domain = current_domain();
             // Validate the destination before dequeuing. A bad buffer must not
@@ -654,6 +714,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     CAPS_DONE.store(true, Ordering::Release);
                     if !success {
                         CAPS_FAILED.store(true, Ordering::Release);
+                    }
+                }
+                "mmio" => {
+                    MMIO_DONE.store(true, Ordering::Release);
+                    if !success {
+                        MMIO_FAILED.store(true, Ordering::Release);
                     }
                 }
                 _ => {}
@@ -996,6 +1062,11 @@ pub extern "C" fn caps(_arg: usize) -> ! {
     run_image(CAPS_IMAGE, 0)
 }
 
+/// Run the MMIO capability probe with its device handle in `rdi`.
+pub extern "C" fn mmio(handle: usize) -> ! {
+    run_image(MMIO_IMAGE, handle)
+}
+
 #[no_mangle]
 extern "C" fn ring3_done() -> ! {
     // The domain and its user pages are freed when this thread is reaped.
@@ -1015,7 +1086,7 @@ extern "C" fn ring3_done() -> ! {
     let supervised = !current.is_null()
         && unsafe { (*current).process.lock().is_some() }; // SAFETY: current is live.
 
-    if name != "init" && name != "sysbench" && name != "caps" && !supervised {
+    if name != "init" && name != "sysbench" && name != "caps" && name != "mmio" && !supervised {
         assert!(
             PINGS.load(Ordering::Relaxed) >= 2,
             "ring3: SYS_PING did not return to user mode"

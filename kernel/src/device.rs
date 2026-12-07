@@ -1,0 +1,119 @@
+//! Device grants: the authority to map one PCI function's MMIO.
+//!
+//! A `DeviceGrant` is an immutable description of a function's decoded BARs and
+//! interrupt routing. It is wrapped in a capability, so a driver domain that
+//! was not given the handle cannot name the physical range. Mapping goes
+//! through `SYS_MMIO_MAP`, which checks the handle's rights and the requested
+//! BAR before installing an uncached, non-executable user mapping.
+//!
+//! The grant deliberately does not encode a user virtual address. The same
+//! device can be mapped at different addresses in different domains, and a
+//! driver chooses where inside its own address space the BAR appears.
+
+use alloc::sync::Arc;
+
+use crate::pci::{Bar, Device};
+
+/// One PCI function a driver may own.
+pub struct DeviceGrant {
+    pub address: u16,
+    pub vendor: u16,
+    pub id: u16,
+    pub class: u32,
+    pub bars: [Bar; 6],
+    pub irq_line: u8,
+    pub irq_pin: u8,
+}
+
+impl DeviceGrant {
+    /// Describe a function recorded by the PCI scan.
+    pub fn from_pci(device: &Device) -> Arc<Self> {        Arc::new(Self {
+            address: device.address,
+            vendor: device.vendor,
+            id: device.id,
+            class: device.class,
+            bars: device.mmio,
+            irq_line: device.irq_line,
+            irq_pin: device.irq_pin,
+        })
+    }
+
+    /// The grantable memory BAR at `index`, if there is one.
+    pub fn bar(&self, index: usize) -> Option<Bar> {
+        self.bars.get(index).copied().filter(Bar::is_mmio)
+    }
+
+    /// A one-BAR grant over an arbitrary physical range.
+    ///
+    /// Used by the boot self-test with a frame the kernel owns, so the mapping
+    /// path is exercised even on a machine with no virtio function.
+    pub fn synthetic(base: usize, size: usize) -> Arc<Self> {
+        let mut bars = [Bar::EMPTY; 6];
+        bars[0] = Bar {
+            base: base as u64,
+            size: size as u64,
+            is_io: false,
+            is_64: false,
+            prefetchable: false,
+        };
+        Arc::new(Self {
+            address: 0,
+            vendor: 0,
+            id: 0,
+            class: 0,
+            bars,
+            irq_line: 0,
+            irq_pin: 0,
+        })
+    }
+}
+
+/// Prove the mapping path and its page flags without needing a real device.
+///
+/// A synthetic grant points at a fresh frame. The check maps it writable and
+/// read-only and inspects the leaf PTE: it must be present, user, uncached
+/// (`PCD|PWT`), and non-executable, and only the writable request may set
+/// `WRITABLE`. Invalid BAR indices and kernel addresses must be refused.
+pub fn self_test() -> bool {
+    use crate::memory::{alloc_frame, free_frame, translate_flags_in, NX, PCD, PWT, PRESENT, USER, WRITABLE};
+
+    let Some(phys) = alloc_frame() else {
+        return false;
+    };
+    let grant = DeviceGrant::synthetic(phys, 4096);
+    let virt = 0x200_0000;
+    let Some(domain) =
+        crate::domain::Domain::with_address_space(14, "mmio-selftest", 32, 64)
+    else {
+        free_frame(phys);
+        return false;
+    };
+
+    let mut ok = domain.map_mmio(&grant, 0, virt, true);
+    match translate_flags_in(domain.root(), virt) {
+        Some((mapped, flags)) => {
+            let want = PRESENT | USER | WRITABLE | NX | PCD | PWT;
+            ok &= mapped == phys && flags & want == want;
+        }
+        None => ok = false,
+    }
+
+    // Re-map read-only and confirm WRITABLE is the only bit that changed.
+    ok &= domain.unmap_object(virt, 1);
+    ok &= domain.map_mmio(&grant, 0, virt, false);
+    match translate_flags_in(domain.root(), virt) {
+        Some((mapped, flags)) => {
+            let want = PRESENT | USER | NX | PCD | PWT;
+            ok &= mapped == phys && flags & (want | WRITABLE) == want;
+        }
+        None => ok = false,
+    }
+
+    // A missing BAR and a kernel address must both be refused.
+    ok &= !domain.map_mmio(&grant, 5, 0x210_0000, true);
+    ok &= !domain.map_mmio(&grant, 0, crate::memory::KERNEL_BASE, true);
+
+    drop(domain);
+    free_frame(phys);
+    ok
+}

@@ -199,6 +199,18 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         println!("    caps   : FAIL (ring-3 capability probe)");
     }
 
+    // The MMIO probe maps a synthetic device BAR uncached and writes a tag the
+    // kernel checks through the direct map.
+    let mmio_start = time::ticks();
+    while !crate::sys::mmio_ok() && time::ticks().wrapping_sub(mmio_start) < 100 {
+        core::hint::spin_loop();
+    }
+    if crate::sys::mmio_ok() {
+        println!("    mmio   : ok (uncached device mapping)");
+    } else {
+        println!("    mmio   : FAIL (device mapping)");
+    }
+
     // One user domain must be able to send to another through a capability.
     let ipc_start = time::ticks();
     while !crate::sys::ipc_done() && time::ticks().wrapping_sub(ipc_start) < 50 {

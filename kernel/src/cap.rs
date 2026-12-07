@@ -86,6 +86,14 @@ impl Rights {
     /// Everything a process handle can carry.
     pub const PROCESS: Self = Self::WAIT.union(Self::GRANT).union(Self::CONTROL);
 
+    /// Everything a device MMIO grant can carry. Executable is deliberately
+    /// absent: a BAR is configuration registers, never code.
+    pub const DEVICE: Self = Self::MAP
+        .union(Self::READ)
+        .union(Self::WRITE)
+        .union(Self::GRANT)
+        .union(Self::CONTROL);
+
     /// Everything an IRQ line handle can carry. Device discovery installs these.
     #[allow(dead_code)]
     pub const IRQ: Self = Self::WAIT.union(Self::GRANT).union(Self::CONTROL);
@@ -144,6 +152,9 @@ pub enum Object {
     /// Device discovery will construct this; the syscall path already handles it.
     #[allow(dead_code)]
     Irq(Arc<crate::irq::IrqLine>),
+    /// The authority to map a PCI function's memory BARs. The grant holds only
+    /// decoded geometry; no physical page is mapped until `SYS_MMIO_MAP`.
+    Device(Arc<crate::device::DeviceGrant>),
 }
 
 impl Object {
@@ -183,6 +194,14 @@ impl Object {
     pub fn irq(&self) -> Option<&Arc<crate::irq::IrqLine>> {
         match self {
             Object::Irq(line) => Some(line),
+            _ => None,
+        }
+    }
+
+    /// The device grant behind this object, if it is one.
+    pub fn device(&self) -> Option<&Arc<crate::device::DeviceGrant>> {
+        match self {
+            Object::Device(grant) => Some(grant),
             _ => None,
         }
     }

@@ -16,6 +16,7 @@ mod bench;
 mod cap;
 mod console;
 mod cpu;
+mod device;
 mod domain;
 mod ipc;
 mod irq;
@@ -98,6 +99,14 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         features.smep, features.smap
     );
 
+    // NX and WP are on now, so the device self-test can validate the MMIO page
+    // flags -- including NX -- against the same mechanism a driver will use.
+    if device::self_test() {
+        println!("  dev             : ok (uncached, non-executable mmio)");
+    } else {
+        println!("  dev             : FAIL");
+    }
+
     // Interrupts stay disabled through scheduler and AP bring-up. The timer is
     // armed before the AP starts but is not delivered until `time::start`.
     arch::x86_64::interrupts::init();
@@ -152,6 +161,23 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     thread::spawn_in(init, "init", sys::user_init, 0);
     thread::spawn_in(sysbench, "sysbench", sys::sysbench, 0);
     thread::spawn_in(caps, "caps", sys::caps, 0);
+
+    // MMIO capability: a synthetic one-page device grant over a frame the
+    // kernel owns. The ring-3 probe maps it uncached, reads the kernel's seed,
+    // and writes a tag the monitor checks through the direct map. This proves
+    // the syscall and mapping path without requiring a virtio function to be
+    // attached to the test machine.
+    let mmio = Arc::new(
+        domain::Domain::with_address_space(9, "mmio", 64, 128).expect("mmio: address space"),
+    );
+    if let Some(phys) = memory::alloc_frame() {
+        sys::mmio_prepare(phys);
+        let grant = device::DeviceGrant::synthetic(phys, 4096);
+        let object = Arc::new(cap::Object::Device(grant));
+        if let Some(handle) = mmio.install_cap(object, cap::Rights::DEVICE) {
+            thread::spawn_in(mmio, "mmio", sys::mmio, handle as usize);
+        }
+    }
 
     // Two domains share one endpoint through different capabilities: the
     // server gets RECV, the client gets SEND. Neither can do the other's job.

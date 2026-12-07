@@ -61,8 +61,13 @@ address comes from the firmware instead of a constant. The ring-3 entry is now
 reports about 818 cycles/call against 1127 for the gate on QEMU/KVM. The
 self-test proves the dispatcher and wake path with a self-IPI. PCIe discovery
 parses the MCFG ECAM region, follows bridges, and records vendor/device/class,
-raw BARs, and IRQ routing for each function; MMIO grants and the first virtio
-driver are next.
+raw BARs, and IRQ routing for each function. A BAR is sized with the all-ones
+probe, and a decoded device grant can be installed as a capability;
+`SYS_MMIO_MAP` maps a granted BAR into the owning domain as uncached,
+non-executable memory. A ring-3 probe maps a synthetic grant, reads a kernel
+seed, writes a tag the monitor checks through the direct map, and is refused for
+a bad BAR, a kernel address, and a clashing mapping. IRQ grants, restricted DMA,
+and the first virtio driver are next.
 
 Domains now hold generation-tagged capability handles with per-handle rights.
 Two user domains share an endpoint through attenuated capabilities — the server

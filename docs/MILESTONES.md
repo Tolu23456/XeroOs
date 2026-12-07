@@ -33,8 +33,13 @@ RSDP, RSDT/XSDT, and MADT: SMP starts every enabled CPU the firmware reports, up
 to `MAX_CPUS`, and the I/O APIC address and GSI base come from the same table.
 PCIe discovery reads the MCFG ECAM region and walks the bus hierarchy, so the
 boot log lists the host bridge, storage, network, and virtio functions actually
-present. Still open for M8: MMIO capabilities, BAR mapping, and the first virtio
-console and block drivers.
+present. Each function's BARs are sized by the all-ones probe, and a decoded
+`DeviceGrant` can be installed as a capability; `SYS_MMIO_MAP` maps a granted BAR
+into the owning domain as uncached, non-executable memory. A ring-3 probe maps a
+synthetic grant, reads a kernel seed, writes a tag the monitor verifies through
+the direct map, and is refused for a bad BAR, a kernel address, and a clash.
+Still open for M8: IRQ grants, restricted DMA, and the first virtio console and
+block drivers.
 
 The ring-3 entry is now `syscall`/`sysret`, with `int 0x80` kept for
 compatibility and the ring-0 self-test. The `init` and IPC programs use the fast

@@ -31,7 +31,7 @@ pub fn next_id() -> u64 {
 }
 use crate::memory::{
     alloc_frame, copy_entry, create_root, free_frame, map_kernel_trampoline, map_page_in,
-    pml4_phys, translate_in, unmap_page_in, unmap_page_in_domain, USER, WRITABLE, NX,
+    pml4_phys, translate_in, unmap_page_in, unmap_page_in_domain, NX, PCD, PWT, USER, WRITABLE,
 };
 use crate::sync::SpinLock;
 
@@ -52,13 +52,20 @@ pub struct Region {
 /// The object owns the frames, so teardown only clears the page-table entries;
 /// it never frees them here. The object frees them when its last handle goes
 /// away.
+/// What keeps a user mapping valid.
+///
+/// A shared memory mapping pins its `MemoryObject` so the frames outlive the
+/// PTEs. A device mapping pins the grant for the same reason: the description
+/// of the BAR must not disappear while a driver still has it mapped.
+enum MappingOwner {
+    Memory { _object: Arc<MemoryObject> },
+    Device { _grant: Arc<crate::device::DeviceGrant> },
+}
+
 struct Mapping {
     virt: usize,
     pages: usize,
-    /// Keeps the object (and therefore its frames) alive for as long as this
-    /// domain has PTEs that point at them. Without this pin, closing or
-    /// transferring the last handle frees the frames under the mapping.
-    _object: Arc<MemoryObject>,
+    _owner: MappingOwner,
 }
 
 /// Size of a domain's capability table.
@@ -404,7 +411,70 @@ impl Domain {
         self.mappings.lock().push(Mapping {
             virt,
             pages: object.pages(),
-            _object: object.clone(),
+            _owner: MappingOwner::Memory {
+                _object: object.clone(),
+            },
+        });
+        true
+    }
+
+    /// Map one device BAR into this domain as uncached, non-executable memory.
+    ///
+    /// The mapping is user-accessible, so ring 3 touches the registers
+    /// directly. `PCD|PWT` selects the uncached memory type; `NX` keeps a BAR
+    /// from ever being executed. The whole BAR must be page-aligned and power
+    /// of two, which PCI sizing guarantees. Returns false on a bad BAR, an
+    /// address outside the user half, or a clash with an existing mapping.
+    pub fn map_mmio(
+        &self,
+        grant: &Arc<crate::device::DeviceGrant>,
+        index: usize,
+        virt: usize,
+        writable: bool,
+    ) -> bool {
+        let Some(bar) = grant.bar(index) else {
+            return false;
+        };
+        let size = bar.size as usize;
+        if size == 0 || size & 0xFFF != 0 || bar.base & 0xFFF != 0 {
+            return false;
+        }
+        let pages = size / 4096;
+        if virt & 0xFFF != 0 || virt < 0x1000 {
+            return false;
+        }
+        let Some(end) = virt.checked_add(size) else {
+            return false;
+        };
+        if end > crate::user::USER_TOP {
+            return false;
+        }
+        for i in 0..pages {
+            if self.translate(virt + i * 4096).is_some() {
+                return false;
+            }
+        }
+
+        let mut flags = NX | PCD | PWT;
+        if writable {
+            flags |= WRITABLE;
+        }
+        let phys = bar.base as usize;
+        for i in 0..pages {
+            if !self.map_user_page(virt + i * 4096, phys + i * 4096, flags) {
+                for j in 0..i {
+                    self.unmap_user_page(virt + j * 4096);
+                }
+                return false;
+            }
+        }
+
+        self.mappings.lock().push(Mapping {
+            virt,
+            pages,
+            _owner: MappingOwner::Device {
+                _grant: grant.clone(),
+            },
         });
         true
     }

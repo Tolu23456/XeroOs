@@ -30,6 +30,11 @@ static PAGING: SpinLock<()> = SpinLock::new(());
 pub const PRESENT: u64 = 1 << 0;
 pub const WRITABLE: u64 = 1 << 1;
 pub const USER: u64 = 1 << 2;
+/// Page-level write-through. Together with `PCD` this selects the uncached
+/// memory type, which is what a device BAR needs.
+pub const PWT: u64 = 1 << 3;
+/// Page-level cache disable.
+pub const PCD: u64 = 1 << 4;
 pub const HUGE: u64 = 1 << 7;
 /// No-execute; only meaningful once `EFER.NXE` is set.
 pub const NX: u64 = 1 << 63;

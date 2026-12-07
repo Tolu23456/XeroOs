@@ -263,10 +263,29 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   records the vendor/device/class, raw BARs, and IRQ line/pin for up to 32
   functions. The MCFG allocation array starts at offset 44, after the standard
   36-byte header and eight reserved bytes.
+- **BAR sizing:** each function's memory decode is disabled, all ones are
+  written to every BAR, and the mask is read back to recover the size. The
+  original command register and BAR contents are restored before the scan
+  continues. A 32-bit BAR is sized in 32 bits; a 64-bit BAR pairs with the next
+  slot. Only a page-aligned power of two with an assigned non-zero base is
+  considered grantable, so a mis-decoded BAR cannot become a giant mapping.
+- **Device grant:** the scan produces an immutable `DeviceGrant` (identity,
+  decoded BARs, IRQ pin/line). It is wrapped in `Object::Device` and installed
+  as a capability carrying `DEVICE` rights (`MAP`, `READ`, `WRITE`, `GRANT`,
+  `CONTROL`). `SYS_MMIO_MAP` requires `MAP|READ`, checks `WRITE` when the caller
+  asks for a writable mapping, and maps the selected BAR at a user virtual
+  address as `USER|NX|PCD|PWT`. The PCD/PWT pair selects the uncached memory
+  type; `NX` means a BAR can never be executed. Only the owning domain can name
+  the range, because the physical address is reachable only through the handle.
+- **Proof:** a kernel self-test maps a fresh frame through a synthetic grant and
+  checks the user mapping, while a ring-3 `mmio` probe maps the page, reads the
+  kernel's seed, writes a tag, and has the monitor verify the tag through the
+  direct map. The probe also proves a bad BAR index, a kernel address, and a
+  clashing mapping are refused.
 
 Still to come: XMM save/restore in the stubs, FADT parsing to replace the
-hard-coded PM timer port, a deadline queue, and MMIO capabilities plus BAR
-mapping for the first virtio driver.
+hard-coded PM timer port, a deadline queue, IRQ grants to the owning domain,
+restricted DMA, and the first virtio driver.
 
 ## Ring 3 and syscall entry
 
