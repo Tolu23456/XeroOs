@@ -20,6 +20,7 @@ mod domain;
 mod ipc;
 mod irq;
 mod memory;
+mod pci;
 mod process;
 mod smp;
 mod sync;
@@ -75,6 +76,11 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         }
     } else {
         println!("  acpi            : not present");
+    }
+    if pci::init() {
+        pci::self_test();
+    } else {
+        println!("  pci             : not present");
     }
     domain::init();
     domain::self_test();

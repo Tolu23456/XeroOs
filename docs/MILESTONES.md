@@ -31,7 +31,9 @@ and the I/O APIC is mapped and programmed (probe plus a masked read-back). The
 self-test uses a self-IPI on the same vector path. ACPI discovery now parses the
 RSDP, RSDT/XSDT, and MADT: SMP starts every enabled CPU the firmware reports, up
 to `MAX_CPUS`, and the I/O APIC address and GSI base come from the same table.
-Still open for M8: PCI enumeration, MMIO capabilities, and the first virtio
+PCIe discovery reads the MCFG ECAM region and walks the bus hierarchy, so the
+boot log lists the host bridge, storage, network, and virtio functions actually
+present. Still open for M8: MMIO capabilities, BAR mapping, and the first virtio
 console and block drivers.
 
 The ring-3 entry is now `syscall`/`sysret`, with `int 0x80` kept for

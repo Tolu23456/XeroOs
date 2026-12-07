@@ -256,10 +256,17 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   serially with its own bootstrap stack), and the first I/O APIC supplies the
   controller address and GSI base. Tables above the 1 GiB direct map are read
   through a temporary scratch mapping.
+- **PCIe discovery:** the MCFG table supplies the ECAM base and bus range. Each
+  function's 4 KiB configuration page is mapped into a fixed kernel window
+  (`KERNEL_BASE + 0x5100_0000`) for the read, serialized by a lock. The scan
+  walks the root bus, follows PCI-to-PCI bridges to their secondary buses, and
+  records the vendor/device/class, raw BARs, and IRQ line/pin for up to 32
+  functions. The MCFG allocation array starts at offset 44, after the standard
+  36-byte header and eight reserved bytes.
 
 Still to come: XMM save/restore in the stubs, FADT parsing to replace the
-hard-coded PM timer port, a deadline queue, and PCI enumeration plus MMIO
-capabilities for the first virtio driver.
+hard-coded PM timer port, a deadline queue, and MMIO capabilities plus BAR
+mapping for the first virtio driver.
 
 ## Ring 3 and syscall entry
 

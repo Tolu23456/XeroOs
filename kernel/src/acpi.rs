@@ -11,7 +11,7 @@
 //! maps the pages it needs into a scratch window in the unused upper half.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::memory::multiboot::MultibootInfo;
 use crate::memory::{map_page, unmap_page};
@@ -24,6 +24,12 @@ static CPU_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Physical address of the first I/O APIC, or zero when the MADT has none.
 static IOAPIC_ADDRESS: AtomicU32 = AtomicU32::new(0);
 static IOAPIC_GSI_BASE: AtomicU32 = AtomicU32::new(0);
+
+/// First PCIe ECAM region reported by the MCFG table.
+static ECAM_BASE: AtomicU64 = AtomicU64::new(0);
+static ECAM_SEGMENT: AtomicU32 = AtomicU32::new(0);
+static ECAM_START_BUS: AtomicU32 = AtomicU32::new(0);
+static ECAM_END_BUS: AtomicU32 = AtomicU32::new(0);
 
 /// A page-aligned window above the direct map used to read firmware tables.
 const WINDOW: usize = crate::memory::KERNEL_BASE + 0x5000_0000;
@@ -50,10 +56,15 @@ pub fn init(mbi_addr: u32) -> bool {
     let Some(root) = root_table(rsdp) else {
         return false;
     };
-    let Some(madt) = find_table(root) else {
-        return false;
-    };
-    parse_madt(madt)
+    // ACPI discovery runs before PCI, so the MCFG region is recorded here and
+    // consumed by `pci::init`. A missing MCFG is not fatal.
+    if let Some(mcfg) = find_table(root, b"MCFG") {
+        parse_mcfg(mcfg);
+    }
+    match find_table(root, b"APIC") {
+        Some(madt) => parse_madt(madt),
+        None => false,
+    }
 }
 
 /// Number of enabled CPUs the firmware reported.
@@ -80,6 +91,22 @@ pub fn ioapic_address() -> Option<usize> {
 /// First GSI handled by that I/O APIC.
 pub fn ioapic_gsi_base() -> u32 {
     IOAPIC_GSI_BASE.load(Ordering::Acquire)
+}
+
+/// The first PCIe ECAM region: physical base, segment, first bus, last bus.
+///
+/// Returns `None` when the firmware supplied no MCFG table.
+pub fn pcie_ecam() -> Option<(usize, u16, u8, u8)> {
+    let base = ECAM_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    Some((
+        base as usize,
+        ECAM_SEGMENT.load(Ordering::Acquire) as u16,
+        ECAM_START_BUS.load(Ordering::Acquire) as u8,
+        ECAM_END_BUS.load(Ordering::Acquire) as u8,
+    ))
 }
 
 /// Run `f` over a slice of physical memory, mapping it into the scratch window.
@@ -186,8 +213,8 @@ fn root_table(rsdp: usize) -> Option<(usize, usize)> {
     Some((rsdt, 4))
 }
 
-/// Walk the root table and return the first MADT ("APIC") table.
-fn find_table((root, entry_size): (usize, usize)) -> Option<usize> {
+/// Walk the root table and return the first table with `signature`.
+fn find_table((root, entry_size): (usize, usize), signature: &[u8; 4]) -> Option<usize> {
     let length = with_window(root, 36, |bytes| {
         (
             &bytes[..4] == b"RSDT" || &bytes[..4] == b"XSDT",
@@ -231,7 +258,7 @@ fn find_table((root, entry_size): (usize, usize)) -> Option<usize> {
     })?;
 
     entries.into_iter().find(|&address| {
-        with_window(address, 4, |bytes| &bytes[..4] == b"APIC").unwrap_or(false)
+        with_window(address, 4, |bytes| &bytes[..4] == signature).unwrap_or(false)
     })
 }
 
@@ -320,4 +347,57 @@ fn parse_madt(phys: usize) -> bool {
     });
 
     parsed.unwrap_or(false)
+}
+
+/// Parse the MCFG and record the first ECAM region.
+fn parse_mcfg(phys: usize) -> bool {
+    let length = match with_window(phys, 36, |bytes| {
+        if &bytes[..4] != b"MCFG" {
+            return 0;
+        }
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize
+    }) {
+        Some(length) if (60..=WINDOW_MAX_PAGES * 4096).contains(&length) => length,
+        _ => return false,
+    };
+
+    let parsed = with_window(phys, length, |bytes| {
+        if !checksum(&bytes[..length]) {
+            return None;
+        }
+        // The MCFG header is followed by eight reserved bytes; the first
+        // configuration-space allocation starts at offset 44.
+        let mut offset = 44;
+        while offset + 16 <= bytes.len() {
+            let base = u64::from_le_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+                bytes[offset + 4],
+                bytes[offset + 5],
+                bytes[offset + 6],
+                bytes[offset + 7],
+            ]) as usize;
+            let segment = u16::from_le_bytes([bytes[offset + 8], bytes[offset + 9]]) as u32;
+            let start = bytes[offset + 10];
+            let end = bytes[offset + 11];
+            if base != 0 && start <= end {
+                return Some((base, segment, start, end));
+            }
+            offset += 16;
+        }
+        None
+    });
+
+    match parsed {
+        Some(Some((base, segment, start, end))) => {
+            ECAM_BASE.store(base as u64, Ordering::Release);
+            ECAM_SEGMENT.store(segment, Ordering::Release);
+            ECAM_START_BUS.store(start as u32, Ordering::Release);
+            ECAM_END_BUS.store(end as u32, Ordering::Release);
+            true
+        }
+        _ => false,
+    }
 }

@@ -59,8 +59,10 @@ MADT, so SMP starts every enabled CPU the firmware reports and the I/O APIC
 address comes from the firmware instead of a constant. The ring-3 entry is now
 `syscall`/`sysret`; the legacy `int 0x80` gate remains, and a ring-3 benchmark
 reports about 818 cycles/call against 1127 for the gate on QEMU/KVM. The
-self-test proves the dispatcher and wake path with a self-IPI; PCI discovery and
-the first virtio driver are next.
+self-test proves the dispatcher and wake path with a self-IPI. PCIe discovery
+parses the MCFG ECAM region, follows bridges, and records vendor/device/class,
+raw BARs, and IRQ routing for each function; MMIO grants and the first virtio
+driver are next.
 
 Domains now hold generation-tagged capability handles with per-handle rights.
 Two user domains share an endpoint through attenuated capabilities — the server
