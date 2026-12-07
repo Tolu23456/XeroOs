@@ -20,6 +20,34 @@ pub fn halt_loop() -> ! {
 /// `IA32_EFER`: extended feature enable register.
 const IA32_EFER: u32 = 0xC000_0080;
 const EFER_NXE: u64 = 1 << 11;
+const EFER_SCE: u64 = 1 << 0;
+
+/// `IA32_STAR`: ring-3/ring-0 selectors for `syscall`/`sysret`.
+const IA32_STAR: u32 = 0xC000_0081;
+/// `IA32_LSTAR`: `syscall` entry point.
+const IA32_LSTAR: u32 = 0xC000_0082;
+/// `IA32_FMASK`: RFLAGS bits cleared on `syscall` entry.
+const IA32_FMASK: u32 = 0xC000_0084;
+
+/// RFLAGS cleared by `IA32_FMASK`: TF, IF, DF, IOPL, NT, and AC.
+pub const SYSCALL_FMASK: u64 = 0x0000_0000_0004_7700;
+
+/// Enable `syscall`/`sysret` on this CPU and point it at `entry`.
+///
+/// STAR is set so `syscall` loads kernel CS `0x08`/SS `0x10`, and `sysret`
+/// loads user CS `0x20`/SS `0x18` (with RPL 3). The GDT emits those selectors.
+pub fn enable_syscall(entry: u64) {
+    // SAFETY: these MSRs are architectural and the values name live selectors
+    // and a mapped kernel entry point.
+    unsafe {
+        let efer = rdmsr(IA32_EFER);
+        wrmsr(IA32_EFER, efer | EFER_SCE);
+        // STAR[47:32] = kernel CS, STAR[63:48] = user CS base.
+        wrmsr(IA32_STAR, (0x10u64 << 48) | (0x08u64 << 32));
+        wrmsr(IA32_LSTAR, entry);
+        wrmsr(IA32_FMASK, SYSCALL_FMASK);
+    }
+}
 
 /// Read CR0.
 pub fn read_cr0() -> u64 {

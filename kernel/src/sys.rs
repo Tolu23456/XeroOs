@@ -142,7 +142,124 @@ global_asm!(
 
 extern "C" {
     fn ring3_done_entry();
+    fn syscall_entry();
 }
+
+/// Install the `syscall` fast path on this CPU. The legacy `int 0x80` gate
+/// stays available for compatibility and for the ring-0 self-test.
+pub fn init() {
+    crate::arch::x86_64::enable_syscall(syscall_entry as *const () as usize as u64);
+}
+
+// `syscall` entry. It builds the same frame the ISR stubs build, so the Rust
+// dispatcher stays unchanged, then returns with `sysret` to ring 3. The kernel
+// stack top comes from this CPU's `PerCpu`; star/ldtr are not involved.
+global_asm!(
+    r#"
+    .section .text
+    .global syscall_entry
+    .type syscall_entry, @function
+syscall_entry:
+    swapgs
+    mov qword ptr gs:[{scratch}], rsp
+    mov rsp, qword ptr gs:[{rsp0}]
+
+    /* iret/sysret frame, low to high: r15..rax, vector, error, rip, cs,
+       rflags, rsp, ss. */
+    push 0x1B
+    push qword ptr gs:[{scratch}]
+    push r11
+    push 0x23
+    push rcx
+    push 0
+    push 0x80
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    /* Run the dispatcher on the full kernel root. `rax` is already saved in the
+       frame, so it can hold the CR3 value. */
+    mov r12, rsp
+    mov rax, qword ptr gs:[{kcr3}]
+    mov cr3, rax
+    and rsp, -16
+    mov rdi, r12
+    call syscall_dispatch
+    mov rsp, r12
+
+    /* A normal syscall returns to ring 3. SYS_EXIT rewrites the frame for a
+       ring-0 continuation, which uses iretq below. The saved CS sits at
+       frame + 144 after the 15 register slots, vector, and error code. */
+    test byte ptr [r12 + 144], 3
+    jz 2f
+
+    mov r13, qword ptr gs:[{ucr3}]
+    mov cr3, r13
+    swapgs
+
+    mov rsp, r12
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    mov rcx, qword ptr [rsp]       /* return RIP */
+    mov r11, qword ptr [rsp + 16]  /* return RFLAGS */
+    mov rsp, qword ptr [rsp + 24]  /* user RSP */
+    /* Keep the user's arithmetic flags but clear TF/DF/IOPL/NT/RF/VM/AC and
+       force IF. */
+    and r11, -0x77500
+    or r11, 0x202
+    sysretq
+
+2:
+    mov rsp, r12
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    iretq
+    "#,
+    rsp0 = const crate::cpu::SYSCALL_RSP_OFFSET,
+    scratch = const crate::cpu::SYSCALL_SCRATCH_OFFSET,
+    kcr3 = const 8,
+    ucr3 = const 16,
+);
 
 /// Handle a syscall frame. The return value goes back in `rax`.
 pub fn dispatch(frame: &mut InterruptFrame) {
@@ -500,6 +617,14 @@ pub fn dispatch(frame: &mut InterruptFrame) {
     }
 }
 
+/// C entry point used by `syscall_entry`. The asm stub built a frame that is
+/// layout-identical to the ISR frame.
+#[no_mangle]
+pub extern "C" fn syscall_dispatch(frame: *mut InterruptFrame) {
+    // SAFETY: `syscall_entry` passes a complete frame on the kernel stack.
+    unsafe { dispatch(&mut *frame) };
+}
+
 /// Prove the vector reaches the dispatcher. This runs in ring 0, so it checks
 /// the IDT/DPL plumbing but not the TSS stack switch.
 pub fn self_test() {
@@ -589,22 +714,22 @@ pub extern "C" fn ring3_test(_arg: usize) -> ! {
         )
         .expect("ring3: stack frame");
 
-    // mov eax, SYS_PING; int 0x80; mov eax, SYS_EXIT; int 0x80; jmp $
+    // mov eax, SYS_PING; syscall; mov eax, SYS_EXIT; syscall; jmp $
     let program: [u8; 16] = [
         0xB8,
         SYS_PING as u8,
         0x00,
         0x00,
         0x00, // mov eax, SYS_PING
-        0xCD,
-        0x80, // int 0x80 — must return to user mode
+        0x0F,
+        0x05, // syscall — must return to user mode
         0xB8,
         SYS_EXIT as u8,
         0x00,
         0x00,
         0x00, // mov eax, SYS_EXIT
-        0xCD,
-        0x80, // int 0x80
+        0x0F,
+        0x05, // syscall
         0xEB,
         0xFE, // jmp $
     ];

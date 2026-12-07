@@ -50,6 +50,7 @@ pub extern "C" fn ap_entry(cpu_id: u32) -> ! {
     crate::cpu::init(id);
     crate::arch::x86_64::interrupts::load();
     apic::init_ap();
+    crate::sys::init();
     crate::cpu::by_id(id)
         .apic_id
         .store(apic::id(), Ordering::Relaxed);

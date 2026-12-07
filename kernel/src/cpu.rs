@@ -44,6 +44,11 @@ pub struct PerCpu {
     pub online: AtomicBool,
     /// A reschedule IPI is in flight or pending; coalesces wakeups.
     pub resched_pending: AtomicBool,
+    /// Kernel stack top loaded by the `syscall` entry stub. Updated on every
+    /// context switch so it always names the running thread's stack.
+    pub syscall_rsp: AtomicU64,
+    /// Scratch slot holding the user RSP while the entry stub switches stacks.
+    pub syscall_scratch: AtomicU64,
 }
 
 impl PerCpu {
@@ -62,6 +67,8 @@ impl PerCpu {
             switches: AtomicU64::new(0),
             online: AtomicBool::new(false),
             resched_pending: AtomicBool::new(false),
+            syscall_rsp: AtomicU64::new(0),
+            syscall_scratch: AtomicU64::new(0),
         }
     }
 }
@@ -71,6 +78,10 @@ static CPUS: [PerCpu; MAX_CPUS] = [const { PerCpu::new() }; MAX_CPUS];
 // The KPTI stubs in `build.rs` address these fields directly.
 const _: () = assert!(core::mem::offset_of!(PerCpu, kcr3) == 8);
 const _: () = assert!(core::mem::offset_of!(PerCpu, ucr3) == 16);
+
+/// Offsets used by the `syscall` entry stub.
+pub const SYSCALL_RSP_OFFSET: usize = core::mem::offset_of!(PerCpu, syscall_rsp);
+pub const SYSCALL_SCRATCH_OFFSET: usize = core::mem::offset_of!(PerCpu, syscall_scratch);
 
 /// Point this CPU's GS base at its `PerCpu` and record its identity.
 pub fn init(id: usize) -> &'static PerCpu {

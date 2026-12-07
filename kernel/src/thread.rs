@@ -580,6 +580,10 @@ pub fn schedule() {
                 cpu.id.load(Ordering::Relaxed) as usize,
                 (*next).stack_top as u64,
             );
+            cpu.syscall_rsp
+                .store((*next).stack_top as u64, Ordering::Relaxed);
+        } else {
+            cpu.syscall_rsp.store(0, Ordering::Relaxed);
         }
 
         (*next).state.store(State::Running as u8, Ordering::Relaxed);

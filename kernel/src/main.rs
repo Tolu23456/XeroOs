@@ -95,6 +95,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     // Interrupts stay disabled through scheduler and AP bring-up. The timer is
     // armed before the AP starts but is not delivered until `time::start`.
     arch::x86_64::interrupts::init();
+    sys::init();
     sys::self_test();
     thread::init();
     memory::cache_self_test();
