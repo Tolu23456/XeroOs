@@ -23,13 +23,13 @@ _start:
     xor r8d, r8d
     xor r9d, r9d                /* no timeout */
     mov eax, 4                  /* SYS_SEND */
-    int 0x80
+    syscall
     test rax, rax
     jne fail
 
     /* Create an endpoint and remember its handle. */
     mov eax, 3                  /* SYS_ENDPOINT_CREATE */
-    int 0x80
+    syscall
     test rax, rax
     jle fail
     mov r13, rax
@@ -42,7 +42,7 @@ _start:
     xor r8d, r8d
     xor r9d, r9d
     mov eax, 7                  /* SYS_SEND_CAP */
-    int 0x80
+    syscall
     test rax, rax
     jne fail
 
@@ -54,19 +54,19 @@ _start:
     xor r8d, r8d
     xor r9d, r9d                /* no timeout */
     mov eax, 4                  /* SYS_SEND */
-    int 0x80
+    syscall
     cmp rax, -3                 /* EBADF */
     jne fail
 
     lea rdi, [rip + moved]
     mov esi, moved_end - moved
     mov eax, 2                  /* SYS_WRITE */
-    int 0x80
+    syscall
 
     /* Create one shared page, map it writable, and write a tag. */
     mov edi, 1
     mov eax, 8                  /* SYS_MEMORY_CREATE */
-    int 0x80
+    syscall
     test rax, rax
     jle fail
     mov r14, rax                /* memory handle */
@@ -75,7 +75,7 @@ _start:
     mov esi, 0x1000000          /* shared page in the client */
     mov edx, 1                  /* writable */
     mov eax, 9                  /* SYS_MAP */
-    int 0x80
+    syscall
     test rax, rax
     jne fail
     movabs rax, 0x55AA55AA55AA55AA
@@ -113,7 +113,7 @@ _start:
     xor r8d, r8d
     xor r9d, r9d
     mov eax, 7                  /* SYS_SEND_CAP */
-    int 0x80
+    syscall
     test rax, rax
     jne fail
 
@@ -122,7 +122,7 @@ _start:
     xor esi, esi
     xor edx, edx
     mov eax, 9                  /* SYS_MAP */
-    int 0x80
+    syscall
     cmp rax, -3                 /* EBADF */
     jne fail
 
@@ -134,13 +134,13 @@ _start:
     xor r8d, r8d
     xor r9d, r9d                /* no timeout */
     mov eax, 4                  /* SYS_SEND */
-    int 0x80
+    syscall
     test rax, rax
     jne fail
 
     /* A receive with a deadline on an idle endpoint must time out, not hang. */
     mov eax, 3                  /* SYS_ENDPOINT_CREATE */
-    int 0x80
+    syscall
     test rax, rax
     jle fail
     mov r15, rax
@@ -149,18 +149,18 @@ _start:
     mov rsi, rsp
     mov edx, 20                 /* 20 ms deadline */
     mov eax, 5                  /* SYS_RECV */
-    int 0x80
+    syscall
     add rsp, 40
     cmp rax, -6                 /* ETIMEDOUT */
     jne fail
     mov rdi, r15
     mov eax, 6                  /* SYS_CLOSE */
-    int 0x80
+    syscall
 
     lea rdi, [rip + timeout]
     mov esi, timeout_end - timeout
     mov eax, 2                  /* SYS_WRITE */
-    int 0x80
+    syscall
 
     /* The bootstrap handle is send-only: receiving must be denied. */
     sub rsp, 40
@@ -168,7 +168,7 @@ _start:
     mov rsi, rsp
     xor edx, edx                /* no timeout */
     mov eax, 5                  /* SYS_RECV */
-    int 0x80
+    syscall
     add rsp, 40
     cmp rax, -4                 /* EACCES */
     jne fail
@@ -178,17 +178,17 @@ fail:
     lea rdi, [rip + bad]
     mov esi, bad_end - bad
     mov eax, 2
-    int 0x80
+    syscall
     mov edi, 1
     mov eax, 1                  /* SYS_EXIT, nonzero status */
-    int 0x80
+    syscall
 fail_halt:
     jmp fail_halt
 
 exit:
     xor edi, edi
     mov eax, 1                  /* SYS_EXIT */
-    int 0x80
+    syscall
 1:
     jmp 1b
 

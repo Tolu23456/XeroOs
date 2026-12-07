@@ -79,21 +79,29 @@ static INIT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/init.bin"))
 /// IPC test programs. Each is linked at `CODE_VIRT` but runs in its own domain.
 static IPC_SERVER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ipc_server.bin"));
 static IPC_CLIENT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ipc_client.bin"));
+static SYSBENCH_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sysbench.bin"));
 
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
 static IPC_SERVER_DONE: AtomicBool = AtomicBool::new(false);
 static IPC_CLIENT_DONE: AtomicBool = AtomicBool::new(false);
+static SYSBENCH_DONE: AtomicBool = AtomicBool::new(false);
 // A program that takes a `fail` path still exits, so "done" alone is not
 // success. The exit status (rdi) decides whether the monitor may report `ok`.
 static INIT_FAILED: AtomicBool = AtomicBool::new(false);
 static IPC_SERVER_FAILED: AtomicBool = AtomicBool::new(false);
 static IPC_CLIENT_FAILED: AtomicBool = AtomicBool::new(false);
+static SYSBENCH_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the ring-3 init program exited successfully.
 pub fn init_done() -> bool {
     INIT_DONE.load(Ordering::Acquire) && !INIT_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the syscall benchmark completed and reported success.
+pub fn sysbench_done() -> bool {
+    SYSBENCH_DONE.load(Ordering::Acquire) && !SYSBENCH_FAILED.load(Ordering::Acquire)
 }
 
 /// Whether both IPC test programs exited successfully.
@@ -591,6 +599,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         IPC_CLIENT_FAILED.store(true, Ordering::Release);
                     }
                 }
+                "sysbench" => {
+                    SYSBENCH_DONE.store(true, Ordering::Release);
+                    if !success {
+                        SYSBENCH_FAILED.store(true, Ordering::Release);
+                    }
+                }
                 _ => {}
             }
             // Return to ring 0 instead of back to user. CS=0x08 makes the ISR
@@ -622,7 +636,21 @@ pub fn dispatch(frame: &mut InterruptFrame) {
 #[no_mangle]
 pub extern "C" fn syscall_dispatch(frame: *mut InterruptFrame) {
     // SAFETY: `syscall_entry` passes a complete frame on the kernel stack.
-    unsafe { dispatch(&mut *frame) };
+    unsafe {
+        // The return RIP was written by the CPU from its own instruction
+        // pointer, so it is always canonical. The check guards future paths
+        // that restore a saved user context (signals, exec) into the frame.
+        debug_assert!(
+            is_canonical((*frame).rip),
+            "syscall: non-canonical return RIP"
+        );
+        dispatch(&mut *frame);
+    }
+}
+
+/// Whether `addr` sign-extends from bit 47 (the canonical-user test).
+fn is_canonical(addr: u64) -> bool {
+    ((addr as i64) << 16 >> 16) == addr as i64
 }
 
 /// Prove the vector reaches the dispatcher. This runs in ring 0, so it checks
@@ -907,6 +935,11 @@ pub extern "C" fn ipc_client(handle: usize) -> ! {
     run_image(IPC_CLIENT_IMAGE, handle)
 }
 
+/// Run the ring-3 comparison of the legacy gate and the fast path.
+pub extern "C" fn sysbench(_arg: usize) -> ! {
+    run_image(SYSBENCH_IMAGE, 0)
+}
+
 #[no_mangle]
 extern "C" fn ring3_done() -> ! {
     // The domain and its user pages are freed when this thread is reaped.
@@ -926,7 +959,7 @@ extern "C" fn ring3_done() -> ! {
     let supervised = !current.is_null()
         && unsafe { (*current).process.lock().is_some() }; // SAFETY: current is live.
 
-    if name != "init" && !supervised {
+    if name != "init" && name != "sysbench" && !supervised {
         assert!(
             PINGS.load(Ordering::Relaxed) >= 2,
             "ring3: SYS_PING did not return to user mode"

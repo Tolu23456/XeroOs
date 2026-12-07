@@ -261,15 +261,20 @@ Still to come: XMM save/restore in the stubs, FADT parsing to replace the
 hard-coded PM timer port, a deadline queue, and PCI enumeration plus MMIO
 capabilities for the first virtio driver.
 
-## Ring 3 and syscall entry (pre-M4)
+## Ring 3 and syscall entry
 
 - **Segments:** the GDT holds kernel code/data at `0x08`/`0x10` and user
   code/data at `0x20`/`0x18` (selectors `0x23`/`0x1B`, DPL3). The TSS supplies
   the kernel stack on the privilege change.
-- **Syscall ABI:** the first entry is the legacy `int 0x80` gate. A frame
-  carries the syscall number in `rax`; `dispatch` returns the result in the
-  same slot. `SYS_PING` proves the path and `SYS_EXIT` ends the smoke test.
-  A `syscall`/`sysret` fast path can sit behind the same dispatcher later.
+- **Syscall ABI:** `syscall` is the normal entry. `IA32_STAR`, `IA32_LSTAR`, and
+  `IA32_FMASK` are programmed on every CPU; an assembly stub switches to the
+  running thread's kernel stack (tracked in `PerCpu`), builds the same frame the
+  ISR path uses, and calls the shared `dispatch`. It returns with `sysretq`,
+  except when `SYS_EXIT` has rewritten the frame for a ring-0 continuation, in
+  which case it uses `iretq`. `FMASK` clears TF/IF/DF/IOPL/NT/AC on entry and
+  the stub sanitizes the saved RFLAGS before returning. The legacy `int 0x80`
+  gate remains for compatibility and for the ring-0 self-test. `SYS_PING`
+  proves the path and `SYS_EXIT` ends the smoke test.
 - **User mappings:** `map_page`/`map_pages` propagate the `USER` bit through
   every level of the page-table walk, so a leaf mapping is reachable from ring
   3. `Domain::map_region` does the same in a domain root and propagates the
@@ -548,6 +553,9 @@ Measured against Linux on the same VM from M3 onward. No benchmark, no claim.
 
 M3's yield benchmark measures roughly 0.2–0.6 µs per context switch on
 QEMU/KVM. That is a scheduler round trip, not a full user/kernel switch.
+The ring-3 syscall benchmark measures about 818 cycles per `SYS_PING` through
+`syscall`/`sysret` on QEMU/KVM, against 1127 through `int 0x80` (best of 32
+rounds of 256 calls, so timer ticks are filtered out).
 
 ## Compatibility roadmap
 

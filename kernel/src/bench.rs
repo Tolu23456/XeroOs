@@ -175,6 +175,18 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         println!("    init   : FAIL");
     }
 
+    // The ring-3 benchmark compares the legacy gate with syscall/sysret. Its
+    // numeric lines come from user space; this line only reports completion.
+    let sysbench_start = time::ticks();
+    while !crate::sys::sysbench_done() && time::ticks().wrapping_sub(sysbench_start) < 200 {
+        core::hint::spin_loop();
+    }
+    if crate::sys::sysbench_done() {
+        println!("    syscall: ok (fast path benchmark)");
+    } else {
+        println!("    syscall: FAIL (benchmark did not finish)");
+    }
+
     // One user domain must be able to send to another through a capability.
     let ipc_start = time::ticks();
     while !crate::sys::ipc_done() && time::ticks().wrapping_sub(ipc_start) < 50 {

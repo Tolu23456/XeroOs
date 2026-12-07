@@ -22,7 +22,7 @@ _start:
     mov rsi, rsp
     xor edx, edx                /* no timeout */
     mov eax, 5                  /* SYS_RECV */
-    int 0x80
+    syscall
     test rax, rax
     jne fail
     movabs rax, 0x1122334455667788
@@ -36,7 +36,7 @@ _start:
     mov rsi, rsp
     xor edx, edx                /* no timeout */
     mov eax, 5
-    int 0x80
+    syscall
     test rax, rax
     jne fail
     movabs rax, 0x8877665544332211
@@ -54,7 +54,7 @@ _start:
     xor r8d, r8d
     xor r9d, r9d                /* no timeout */
     mov eax, 4                  /* SYS_SEND */
-    int 0x80
+    syscall
     test rax, rax
     jne fail
 
@@ -63,7 +63,7 @@ _start:
     mov rsi, rsp
     xor edx, edx                /* no timeout */
     mov eax, 5                  /* SYS_RECV */
-    int 0x80
+    syscall
     test rax, rax
     jne fail
     movabs rax, 0xABCD
@@ -73,19 +73,19 @@ _start:
     lea rdi, [rip + ok]
     mov esi, ok_end - ok
     mov eax, 2                  /* SYS_WRITE */
-    int 0x80
+    syscall
 
     lea rdi, [rip + transferred]
     mov esi, transferred_end - transferred
     mov eax, 2
-    int 0x80
+    syscall
 
     /* Third message: carries a memory object holding the client's tag. */
     mov rdi, r12
     mov rsi, rsp
     xor edx, edx                /* no timeout */
     mov eax, 5                  /* SYS_RECV */
-    int 0x80
+    syscall
     test rax, rax
     jne fail
     movabs rax, 0x55AA55AA55AA55AA
@@ -100,7 +100,7 @@ _start:
     mov esi, 0x2000000          /* different address in the server */
     xor edx, edx                /* read-only */
     mov eax, 9                  /* SYS_MAP */
-    int 0x80
+    syscall
     test rax, rax
     jne fail
     movabs rax, 0x55AA55AA55AA55AA
@@ -110,7 +110,7 @@ _start:
     lea rdi, [rip + shared]
     mov esi, shared_end - shared
     mov eax, 2                  /* SYS_WRITE */
-    int 0x80
+    syscall
 
     /*
      * Fourth message: the ring notification. The payload travelled through the
@@ -120,7 +120,7 @@ _start:
     mov rsi, rsp
     xor edx, edx                /* no timeout */
     mov eax, 5                  /* SYS_RECV */
-    int 0x80
+    syscall
     test rax, rax
     jne fail
     movabs rax, 0xC0FFEE
@@ -159,7 +159,7 @@ _start:
     lea rdi, [rip + channel]
     mov esi, channel_end - channel
     mov eax, 2                  /* SYS_WRITE */
-    int 0x80
+    syscall
 
     /* The bootstrap handle is receive-only: sending must be denied. */
     mov rdi, r12
@@ -169,7 +169,7 @@ _start:
     xor r8d, r8d
     xor r9d, r9d                /* no timeout */
     mov eax, 4                  /* SYS_SEND */
-    int 0x80
+    syscall
     cmp rax, -4                 /* EACCES */
     jne fail
     jmp exit
@@ -178,17 +178,17 @@ fail:
     lea rdi, [rip + bad]
     mov esi, bad_end - bad
     mov eax, 2
-    int 0x80
+    syscall
     mov edi, 1
     mov eax, 1                  /* SYS_EXIT, nonzero status */
-    int 0x80
+    syscall
 fail_halt:
     jmp fail_halt
 
 exit:
     xor edi, edi
     mov eax, 1                  /* SYS_EXIT */
-    int 0x80
+    syscall
 1:
     jmp 1b
 
