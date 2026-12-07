@@ -72,10 +72,24 @@ that took a `fail` path still exited with status zero, so the monitor reported
   timeout instead of a silent hang.
 - Exit status checks make the user test suite honest. A failed assertion now
   fails `make test` instead of printing `ok` after a `FAIL` line.
+- Unmapping now reclaims empty page-table levels bottom-up. The low-half tables
+  are physically shared between the full and KPTI roots, so an intermediate
+  table is unlinked once; only the top-level PML4 entry is copied, so it is
+  cleared in both roots before the PDPT is freed. Each reclaimed frame is also
+  removed from `Domain::tables`, which keeps teardown from freeing a frame that
+  the allocator has already reused. The map-failure, unmap, and reclaim paths
+  all use the owning variant; `Domain::destroy` still frees the remaining
+  tables wholesale.
+- Global time no longer belongs to CPU 0. Any CPU may advance the clock from
+  the ACPI PM timer while holding the clock lock, and a late CPU catches up
+  every elapsed tick. Losing the BSP therefore cannot freeze deadlines. The
+  timer interrupt still scans the blocked list; a wheel is a scalability
+  improvement, not a correctness requirement.
 - Deferred, and recorded here so they are not mistaken for fixed:
-  - Empty page tables are not freed on unmap. The full root and the KPTI root
-    share low-half tables, so reclaiming an intermediate table requires
-    clearing its entry in both roots; doing it per unmap without that is a
-    use-after-free. The current backstop is `Domain::destroy`.
-  - SMP bring-up still hardcodes LAPIC IDs and starts one AP.
-  - Global time still depends on CPU 0 taking timer interrupts.
+  - SMP bring-up still hardcodes LAPIC IDs and starts one AP. MADT parsing and
+    a full APIC-ID map are needed before more CPUs can be started.
+  - The blocked list is still a global scan on each tick. It is bounded by the
+    number of blocked threads, but a deadline wheel would remove the scan.
+  - TLB shootdown on unmap is still absent. The current kernel only adds
+    mappings for APs before they start; per-page invalidation on a shared
+    address space will need an IPI path.

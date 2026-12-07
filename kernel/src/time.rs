@@ -10,13 +10,30 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::x86_64::apic;
 use crate::cpu;
+use crate::sync::SpinLock;
 use crate::thread;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
+/// Wall-clock conversion shared by every CPU.
+///
+/// A tick is one 10 ms interval of the ACPI PM timer, not "one timer IRQ on
+/// CPU 0". Any CPU may advance the clock when its LAPIC timer fires, and the
+/// PM timer's elapsed count decides how many ticks actually passed. That keeps
+/// deadlines tied to wall time even if the BSP is stuck or offline.
+struct Clock {
+    /// PM-timer value at the last tick boundary.
+    last_pm: u32,
+}
+
+static CLOCK: SpinLock<Clock> = SpinLock::new(Clock { last_pm: 0 });
+
 /// Calibrate the LAPIC timer and arm the first one-shot. Interrupts stay off.
 pub fn init() {
     apic::init();
+    let mut clock = CLOCK.lock();
+    clock.last_pm = apic::pm_ticks();
+    TICKS.store(0, Ordering::Relaxed);
 }
 
 /// Enable interrupts and prove a tick arrives. The scheduler must already be
@@ -29,25 +46,44 @@ pub fn start() {
 /// Called from the interrupt dispatcher for the timer vector.
 pub fn on_timer_tick() {
     let cpu = cpu::current();
-    let cpu_id = cpu.id.load(Ordering::Relaxed);
     cpu.ticks.fetch_add(1, Ordering::Relaxed);
-    // Only the BSP advances the global clock. Every CPU has its own timer at
-    // the same interval, so counting every CPU's ticks would make the global
-    // clock run at N times wall speed. Deadlines are expressed in these ticks,
-    // so they must match wall time on a machine with any number of CPUs.
-    if cpu_id == 0 {
-        TICKS.fetch_add(1, Ordering::Relaxed);
-    }
 
     apic::eoi();
     apic::start_one_shot_ms(apic::TICK_MS);
 
+    let now = advance();
+
     // Release any blocked IPC that has passed its deadline before choosing the
     // next thread, so a timed-out waiter becomes runnable on this tick.
-    thread::check_timeouts(TICKS.load(Ordering::Relaxed));
+    thread::check_timeouts(now);
 
     // Interrupt gates leave IF clear, which is exactly what `schedule` expects.
     thread::schedule();
+}
+
+/// Advance the global clock from the PM timer. Safe to call from any CPU's
+/// timer interrupt: the lock serializes the read-and-add, and a late CPU
+/// catches up every tick that elapsed instead of losing them.
+fn advance() -> u64 {
+    let per_tick = apic::pm_per_tick();
+
+    // Read the PM timer while holding the lock. If CPUs sampled before taking
+    // the lock, a slower CPU could present an older value after a faster one
+    // had already advanced `last_pm`, and the unsigned subtraction would look
+    // like almost a full counter wrap.
+    let mut clock = CLOCK.lock();
+    let now_pm = apic::pm_ticks();
+    let elapsed = now_pm.wrapping_sub(clock.last_pm) & 0x00FF_FFFF;
+    if elapsed >= per_tick {
+        let steps = (elapsed / per_tick) as u64;
+        clock.last_pm = clock
+            .last_pm
+            .wrapping_add((steps * per_tick as u64) as u32)
+            & 0x00FF_FFFF;
+        TICKS.fetch_add(steps, Ordering::Relaxed);
+    }
+    drop(clock);
+    TICKS.load(Ordering::Relaxed)
 }
 
 /// Global tick count since boot.

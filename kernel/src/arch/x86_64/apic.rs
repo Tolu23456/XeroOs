@@ -43,6 +43,12 @@ const PM_TIMER_PORT: u16 = 0x608;
 /// Re-arm interval. A real scheduler will replace this with a deadline queue.
 pub const TICK_MS: u64 = 10;
 
+/// ACPI PM ticks in one scheduler tick. The PM timer is global, so every CPU
+/// can use it to advance the wall clock without agreeing on who owns it.
+pub fn pm_per_tick() -> u32 {
+    ((PM_FREQ * TICK_MS) / 1000).max(1) as u32
+}
+
 static TICKS_PER_MS: AtomicU64 = AtomicU64::new(0);
 static TLB_ACKS: AtomicU32 = AtomicU32::new(0);
 

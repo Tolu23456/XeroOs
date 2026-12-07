@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::cap::{Cap, MemoryObject, Rights, EACCES, EBADF};
 use crate::memory::{
     alloc_frame, copy_entry, create_root, free_frame, map_kernel_trampoline, map_page_in,
-    pml4_phys, translate_in, unmap_page_in, USER, WRITABLE, NX,
+    pml4_phys, translate_in, unmap_page_in, unmap_page_in_domain, USER, WRITABLE, NX,
 };
 use crate::sync::SpinLock;
 
@@ -276,6 +276,24 @@ impl Domain {
         Some(frame)
     }
 
+    /// Release a page-table frame that was reclaimed on unmap.
+    ///
+    /// Removing it from `tables` is what keeps teardown from freeing a frame
+    /// that the allocator may already have given to someone else.
+    pub fn release_table_frame(&self, addr: usize) {
+        let mut tables = self.tables.lock();
+        if let Some(index) = tables.iter().position(|&frame| frame == addr) {
+            tables.swap_remove(index);
+        }
+        drop(tables);
+        self.free_frame(addr);
+    }
+
+    /// Unmap one user page and reclaim any page-table levels it emptied.
+    fn unmap_user_page(&self, virt: usize) {
+        unmap_page_in_domain(self.root(), self.user_root(), virt, self);
+    }
+
     /// Create a domain with its own full and KPTI page-table roots.
     pub fn with_address_space(
         id: u64,
@@ -358,7 +376,7 @@ impl Domain {
             };
             if !self.map_user_page(virt + i * 4096, phys, flags) {
                 for j in 0..i {
-                    unmap_page_in(self.root(), virt + j * 4096);
+                    self.unmap_user_page(virt + j * 4096);
                 }
                 return false;
             }
@@ -390,7 +408,7 @@ impl Domain {
         drop(mappings);
 
         for i in 0..pages {
-            unmap_page_in(self.root(), virt + i * 4096);
+            self.unmap_user_page(virt + i * 4096);
         }
         drop(mapping);
         true
@@ -422,7 +440,7 @@ impl Domain {
         for (i, &phys) in frames.iter().enumerate() {
             if !self.map_user_page(virt + i * 4096, phys, flags) {
                 for j in 0..i {
-                    unmap_page_in(self.root(), virt + j * 4096);
+                    self.unmap_user_page(virt + j * 4096);
                 }
                 for &frame in &frames {
                     self.free_frame(frame);
@@ -572,7 +590,7 @@ impl Domain {
         let freed = region.frames.len();
         if let Some(virt) = region.virt {
             for i in 0..freed {
-                unmap_page_in(self.root(), virt + i * 4096);
+                self.unmap_user_page(virt + i * 4096);
             }
         }
         for &addr in &region.frames {
@@ -783,6 +801,30 @@ pub fn self_test() {
         before,
         "domain: teardown leaked frames"
     );
+
+    // Unmapping a region must return its page tables too. A long-running
+    // supervisor that maps and unmaps repeatedly would otherwise leak one
+    // table per region it ever touched.
+    let reclaim = Domain::with_address_space(14, "as-reclaim", 64, 128)
+        .expect("domain: reclaim address space");
+    let baseline = crate::memory::stats().free;
+    reclaim
+        .map_region(0x8000_0000, 2, WRITABLE, false)
+        .expect("domain: reclaim region");
+    assert!(
+        crate::memory::stats().free < baseline,
+        "domain: reclaim region was not charged"
+    );
+    assert!(
+        reclaim.reclaim_lru() >= 2,
+        "domain: reclaim freed too few frames"
+    );
+    assert_eq!(
+        crate::memory::stats().free,
+        baseline,
+        "domain: unmap leaked page tables"
+    );
+    drop(reclaim);
 
     // Handles: a stale handle must not alias the next object that reuses the
     // slot, and a live handle must still enforce its rights mask.

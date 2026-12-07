@@ -236,10 +236,12 @@ that read user pages from ring 0 run before hardening for exactly this reason.
 - **LAPIC:** the APIC page is mapped uncached at `KERNEL_BASE + 0x4000_0000`;
   the legacy 8259 PIC is masked. The timer is calibrated against the ACPI PM
   timer (3.579545 MHz, q35 port `0x608`) over a 10 ms window.
-- **Timer:** vector `0x40`, one-shot, divide by 1. Each expiry increments a
-  global and per-CPU tick, sends EOI, re-arms for 10 ms, and asks the scheduler
-  for a new thread. This is the tickless skeleton: the handler chooses the next
-  deadline; a deadline queue replaces the fixed interval when sleeping arrives.
+- **Timer:** vector `0x40`, one-shot, divide by 1. Each expiry sends EOI,
+  re-arms for 10 ms, advances the global clock from the ACPI PM timer, and asks
+  the scheduler for a new thread. Any CPU may advance the clock: the PM reading
+  is taken under the clock lock and a late CPU adds every elapsed tick, so the
+  BSP is not a single point of failure for deadlines. A deadline wheel is a
+  scalability improvement, not a correctness requirement.
 
 Still to come: XMM save/restore in the stubs, FADT parsing to replace the
 hard-coded PM timer port, and a deadline queue.
@@ -312,17 +314,18 @@ hard-coded PM timer port, and a deadline queue.
   and `recv` wakes a blocked sender when it drains one. An empty queue blocks
   the receiver.
 - **Blocking:** `send`/`recv` register the calling thread on the endpoint and
-  call `schedule`, which leaves a `Blocked` thread out of the run queue until a
-  wake transitions it back to `Ready` and pushes it onto its pinned CPU. The
-  endpoint lock covers the queue and both wait lists; a blocked syscall still
-  holds the endpoint `Arc`, so the object outlives the wait.
+  call `yield_now`, which saves and restores the caller's interrupt state around
+  `schedule`. A `Blocked` thread stays out of the run queue until a wake
+  transitions it back to `Ready` and pushes it onto its pinned CPU. The endpoint
+  lock covers the queue and both wait lists; a blocked syscall still holds the
+  endpoint `Arc`, so the object outlives the wait.
 - **Deadlines:** a blocked call may carry a timeout in milliseconds (`0` blocks
   forever). The thread's absolute deadline is published in a global blocked
-  list before its state flips to `Blocked`. The BSP timer scans that list each
-  tick and wakes expired waiters with `ETIMEDOUT`; the woken call removes itself
-  from the endpoint wait list before returning, so a peer cannot hand a message
-  to a call that has already given up. A delivery that races the deadline wins
-  and the message is still received.
+  list before its state flips to `Blocked`. Every CPU's timer scans that list
+  and claims `Blocked -> Ready` with a compare-and-swap, so exactly one wake
+  wins and a real delivery is not reported as a timeout. The woken call removes
+  itself from the endpoint wait list before returning, so a peer cannot hand a
+  message to a call that has already given up.
 - **Cross-CPU wakeups:** waking a thread parked on another CPU pushes it onto
   that CPU's run queue and sends a reschedule IPI (vector `0x42`). The target
   clears a coalescing flag, acknowledges the APIC, and runs the scheduler, so a

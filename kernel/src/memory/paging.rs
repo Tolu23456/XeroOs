@@ -335,7 +335,112 @@ pub fn map_pages(virt: usize, phys: &[usize], flags: u64) {
     }
 }
 
+/// Whether every entry of a page table is empty.
+///
+/// # Safety
+/// `table` must be a valid table reached through the direct map.
+unsafe fn table_empty(table: *const PageTable) -> bool {
+    // SAFETY: the caller guarantees `table` is valid.
+    unsafe { (*table).entries.iter().all(|entry| entry & PRESENT == 0) }
+}
+
+/// Give a reclaimed page-table frame back to the domain that owned it.
+///
+/// The frame is dropped from `Domain::tables` as well, so `Domain::destroy`
+/// does not free it a second time after it has been reallocated.
+fn release_table(domain: Option<&Domain>, phys: usize) {
+    match domain {
+        Some(domain) => domain.release_table_frame(phys),
+        None => frame::free_frame(phys),
+    }
+}
+
+/// Remove a 4 KiB user mapping and reclaim every page-table level that becomes
+/// empty.
+///
+/// `root` is the domain's full root and `user_root` its KPTI root. The low-half
+/// tables are shared between the two roots through a copied PML4 entry, so an
+/// intermediate table is unlinked once. Only the top-level PML4 entry is copied
+/// rather than shared, so it is cleared in both roots before the PDPT is freed.
+/// Without this, a long-lived process that maps and unmaps repeatedly would
+/// leak a table for every region it ever touched.
+pub fn unmap_page_in_domain(
+    root: usize,
+    user_root: usize,
+    virt: usize,
+    domain: &Domain,
+) -> Option<usize> {
+    assert_eq!(virt & 0xFFF, 0, "unmap_page_in_domain: unaligned address");
+
+    let _guard = PAGING.lock();
+
+    // SAFETY: all roots and tables are valid PML4s reachable through the direct
+    // map, and the paging lock is held.
+    unsafe {
+        let root_table = phys_to_virt(root) as *mut PageTable;
+        let i4 = (virt >> 39) & 0x1FF;
+        let e4 = (*root_table).entries[i4];
+        if e4 & PRESENT == 0 {
+            return None;
+        }
+        let pdpt_phys = (e4 & ADDR_MASK) as usize;
+        let pdpt = phys_to_virt(pdpt_phys) as *mut PageTable;
+
+        let i3 = (virt >> 30) & 0x1FF;
+        let e3 = (*pdpt).entries[i3];
+        if e3 & PRESENT == 0 || e3 & HUGE != 0 {
+            return None;
+        }
+        let pd_phys = (e3 & ADDR_MASK) as usize;
+        let pd = phys_to_virt(pd_phys) as *mut PageTable;
+
+        let i2 = (virt >> 21) & 0x1FF;
+        let e2 = (*pd).entries[i2];
+        if e2 & PRESENT == 0 || e2 & HUGE != 0 {
+            return None;
+        }
+        let pt_phys = (e2 & ADDR_MASK) as usize;
+        let pt = phys_to_virt(pt_phys) as *mut PageTable;
+
+        let i1 = (virt >> 12) & 0x1FF;
+        let entry = (*pt).entries[i1];
+        if entry & PRESENT == 0 {
+            return None;
+        }
+        (*pt).entries[i1] = 0;
+        invlpg(virt as u64);
+
+        // Reclaim bottom-up. A table is freed only after its parent entry has
+        // been cleared, so another walk can never reach a frame that the
+        // allocator may have handed to a new owner.
+        if table_empty(pt) {
+            (*pd).entries[i2] = 0;
+            release_table(Some(domain), pt_phys);
+
+            if table_empty(pd) {
+                (*pdpt).entries[i3] = 0;
+                release_table(Some(domain), pd_phys);
+
+                if table_empty(pdpt) {
+                    (*root_table).entries[i4] = 0;
+                    if user_root != root {
+                        let kpti = phys_to_virt(user_root) as *mut PageTable;
+                        if (*kpti).entries[i4] & ADDR_MASK == e4 & ADDR_MASK {
+                            (*kpti).entries[i4] = 0;
+                        }
+                    }
+                    release_table(Some(domain), pdpt_phys);
+                }
+            }
+        }
+
+        Some((entry & ADDR_MASK) as usize)
+    }
+}
+
 /// Remove a 4 KiB mapping from `root` and return its physical frame.
+/// Page-table frames are left in place; use `unmap_page_in_domain` when the
+/// domain owns them and the empty tables should be reclaimed.
 pub fn unmap_page_in(root: usize, virt: usize) -> Option<usize> {
     assert_eq!(virt & 0xFFF, 0, "unmap_page_in: unaligned address");
 
