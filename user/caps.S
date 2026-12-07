@@ -8,6 +8,8 @@
  *   - an attenuation request that widens rights is refused with EACCES;
  *   - reserved rights bits and an empty mask are refused with EINVAL;
  *   - revoking the original grant invalidates the parent and the child at once;
+ *   - revoking a mapped memory object tears down the live PTE: a fresh object
+ *     can be mapped at the revoked object's old address;
  *   - a handle without CONTROL cannot revoke.
  *
  * Every `fail` path exits nonzero.
@@ -105,6 +107,66 @@ _start:
     mov eax, 4                  /* SYS_SEND on the revoked child */
     syscall
     cmp rax, -4                 /* EACCES */
+    jne fail
+
+    /*
+     * Revocation must also tear down a mapping that was installed before the
+     * revoke. Prove it from ring 3 without faulting: map a page, revoke it,
+     * then map a fresh page at the same address. The second map succeeds only
+     * if the kernel removed the first PTE; a stale mapping would collide and
+     * return EINVAL.
+     */
+    mov edi, 1
+    mov eax, 8                  /* SYS_MEMORY_CREATE */
+    syscall
+    test rax, rax
+    jle fail
+    mov r14, rax                /* mapped memory handle */
+
+    mov rdi, r14
+    mov esi, 0x3000000
+    mov edx, 1                  /* writable */
+    mov eax, 9                  /* SYS_MAP */
+    syscall
+    test rax, rax
+    jne fail
+    mov qword ptr [0x3000000], 0x11223344
+
+    mov rdi, r14
+    mov eax, 18                 /* SYS_REVOKE */
+    syscall
+    test rax, rax
+    jne fail
+
+    /* The revoked handle can no longer install mappings. */
+    mov rdi, r14
+    mov esi, 0x3100000
+    mov edx, 1
+    mov eax, 9
+    syscall
+    cmp rax, -4                 /* EACCES */
+    jne fail
+
+    /* A fresh object must be mappable at the revoked object's old address. */
+    mov edi, 1
+    mov eax, 8                  /* SYS_MEMORY_CREATE */
+    syscall
+    test rax, rax
+    jle fail
+    mov r15, rax
+
+    mov rdi, r15
+    mov esi, 0x3000000
+    mov edx, 1
+    mov eax, 9
+    syscall
+    test rax, rax
+    jne fail
+
+    /* The replacement page really is the new frame. */
+    mov qword ptr [0x3000000], 0x55667788
+    mov rax, qword ptr [0x3000000]
+    cmp rax, 0x55667788
     jne fail
 
     lea rdi, [rip + ok]

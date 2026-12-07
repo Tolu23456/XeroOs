@@ -12,8 +12,8 @@ pub use frame::{
 };
 pub use paging::{
     copy_entry, create_root, drop_identity, map_kernel_trampoline, map_page, map_page_in,
-    map_pages, pml4_phys, translate, translate_flags_in, translate_in, unmap_page, unmap_page_in,
-    unmap_page_in_domain, NX, PRESENT, PCD, PWT, USER, WRITABLE,
+    map_pages, pages_have_flags, pml4_phys, range_free, translate, translate_flags_in, translate_in,
+    unmap_page, unmap_page_in, unmap_page_in_domain, NX, PRESENT, PCD, PWT, USER, WRITABLE,
 };
 
 use multiboot::MultibootInfo;

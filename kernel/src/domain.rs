@@ -15,11 +15,11 @@
 //! pinned regions (code, stacks, page tables) are never reclaimed. The UI or
 //! compositor reports focus, which moves a region to the front of the order.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::cap::{Cap, MemoryObject, Rights, EACCES, EBADF};
+use crate::cap::{Cap, MemoryObject, Revocation, Rights, EACCES, EBADF};
 
 /// Domain IDs handed to processes created after boot. The early test domains
 /// use small IDs, so starting at 100 keeps a spawned service unambiguous.
@@ -58,8 +58,26 @@ pub struct Region {
 /// PTEs. A device mapping pins the grant for the same reason: the description
 /// of the BAR must not disappear while a driver still has it mapped.
 enum MappingOwner {
-    Memory { _object: Arc<MemoryObject> },
-    Device { _grant: Arc<crate::device::DeviceGrant> },
+    Memory {
+        _object: Arc<MemoryObject>,
+        lineage: Option<Arc<Revocation>>,
+    },
+    Device {
+        _grant: Arc<crate::device::DeviceGrant>,
+        lineage: Option<Arc<Revocation>>,
+    },
+}
+
+impl MappingOwner {
+    /// Whether the capability lineage that created this mapping has been
+    /// revoked. A mapping without a lineage (kernel-internal test mapping) is
+    /// never revoked.
+    fn is_revoked(&self) -> bool {
+        let lineage = match self {
+            MappingOwner::Memory { lineage, .. } | MappingOwner::Device { lineage, .. } => lineage,
+        };
+        lineage.as_ref().is_some_and(|lineage| lineage.is_revoked())
+    }
 }
 
 struct Mapping {
@@ -367,8 +385,12 @@ impl Domain {
         virt: usize,
         writable: bool,
         executable: bool,
+        lineage: Option<Arc<Revocation>>,
     ) -> bool {
         if virt & 0xFFF != 0 || virt == 0 || object.pages() == 0 {
+            return false;
+        }
+        if lineage.as_ref().is_some_and(|lineage| lineage.is_revoked()) {
             return false;
         }
         // The whole run must stay inside the user half, so a caller cannot
@@ -382,10 +404,8 @@ impl Domain {
         if virt < 0x1000 || end > crate::user::USER_TOP {
             return false;
         }
-        for i in 0..object.pages() {
-            if self.translate(virt + i * 4096).is_some() {
-                return false;
-            }
+        if !crate::memory::range_free(self.root(), virt, object.pages()) {
+            return false;
         }
 
         let mut flags = 0;
@@ -413,6 +433,7 @@ impl Domain {
             pages: object.pages(),
             _owner: MappingOwner::Memory {
                 _object: object.clone(),
+                lineage,
             },
         });
         true
@@ -431,10 +452,17 @@ impl Domain {
         index: usize,
         virt: usize,
         writable: bool,
+        lineage: Option<Arc<Revocation>>,
     ) -> bool {
         let Some(bar) = grant.bar(index) else {
             return false;
         };
+        if !bar.is_mmio() {
+            return false;
+        }
+        if lineage.as_ref().is_some_and(|lineage| lineage.is_revoked()) {
+            return false;
+        }
         let size = bar.size as usize;
         if size == 0 || size & 0xFFF != 0 || bar.base & 0xFFF != 0 {
             return false;
@@ -449,10 +477,12 @@ impl Domain {
         if end > crate::user::USER_TOP {
             return false;
         }
-        for i in 0..pages {
-            if self.translate(virt + i * 4096).is_some() {
-                return false;
-            }
+        // A BAR is a physical range; it must not wrap the address space.
+        if (bar.base as usize).checked_add(size).is_none() {
+            return false;
+        }
+        if !crate::memory::range_free(self.root(), virt, pages) {
+            return false;
         }
 
         let mut flags = NX | PCD | PWT;
@@ -474,6 +504,7 @@ impl Domain {
             pages,
             _owner: MappingOwner::Device {
                 _grant: grant.clone(),
+                lineage,
             },
         });
         true
@@ -501,6 +532,41 @@ impl Domain {
         }
         drop(mapping);
         true
+    }
+
+    /// Remove every mapping whose capability lineage has been revoked.
+    ///
+    /// Revocation happens after the PTEs were installed, so a plain rights
+    /// check is not enough: without this, a revoked driver would keep the BAR
+    /// mapped and continue to touch the device. The mappings are detached from
+    /// the list under the lock, then unmapped after it is released so the
+    /// paging lock is never taken under `mappings`.
+    ///
+    /// Returns the number of pages removed.
+    pub fn prune_revoked_mappings(&self) -> usize {
+        let revoked: Vec<Mapping> = {
+            let mut mappings = self.mappings.lock();
+            let mut revoked = Vec::new();
+            let mut index = 0;
+            while index < mappings.len() {
+                if mappings[index]._owner.is_revoked() {
+                    revoked.push(mappings.remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            revoked
+        };
+
+        let mut removed = 0;
+        for mapping in revoked {
+            for i in 0..mapping.pages {
+                self.unmap_user_page(mapping.virt + i * 4096);
+            }
+            removed += mapping.pages;
+            drop(mapping);
+        }
+        removed
     }
 
     /// Allocate, map, and record a run of `pages` user pages at `virt`.
@@ -768,7 +834,9 @@ static KERNEL: SpinLock<Option<Arc<Domain>>> = SpinLock::new(None);
 
 /// Create the kernel domain. Must run after `memory::init`.
 pub fn init() {
-    *KERNEL.lock() = Some(Arc::new(Domain::kernel()));
+    let kernel = Arc::new(Domain::kernel());
+    register(&kernel);
+    *KERNEL.lock() = Some(kernel);
 }
 
 /// The kernel domain. Every kernel thread holds a reference.
@@ -778,6 +846,47 @@ pub fn kernel() -> Arc<Domain> {
         .as_ref()
         .expect("domain::init has not run")
         .clone()
+}
+
+/// Live domains, held weakly so a registry scan never keeps an address space
+/// alive. A domain is registered before its first thread can run.
+static DOMAINS: SpinLock<Vec<Weak<Domain>>> = SpinLock::new(Vec::new());
+
+/// Add `domain` to the registry used by revocation.
+///
+/// Duplicate registration is harmless because entries are deduplicated by
+/// pointer; dead entries are dropped on the next registration or scan.
+pub fn register(domain: &Arc<Domain>) {
+    let pointer = Arc::as_ptr(domain);
+    let mut domains = DOMAINS.lock();
+    domains.retain(|entry| entry.strong_count() > 0);
+    if !domains
+        .iter()
+        .any(|entry| core::ptr::eq(entry.as_ptr(), pointer))
+    {
+        domains.push(Arc::downgrade(domain));
+    }
+}
+
+/// Tear down live mappings whose capability was revoked, in every domain.
+///
+/// Returns the number of pages removed. The caller has already flipped the
+/// revocation cell; this walks the registry and drops the PTEs. A TLB shootdown
+/// follows because the affected domain may have run on another CPU.
+pub fn revoke_mappings() -> usize {
+    let domains: Vec<Arc<Domain>> = {
+        let domains = DOMAINS.lock();
+        domains.iter().filter_map(Weak::upgrade).collect()
+    };
+
+    let mut removed = 0;
+    for domain in domains {
+        removed += domain.prune_revoked_mappings();
+    }
+    if removed != 0 {
+        crate::smp::tlb_shootdown();
+    }
+    removed
 }
 
 /// Deterministic boot-time check of the accounting and reclaim paths.
@@ -988,15 +1097,15 @@ pub fn self_test() {
     const SHARED_A: usize = 0x3000_0000;
     const SHARED_B: usize = 0x3800_0000;
     assert!(
-        owner.map_object(&shared, SHARED_A, true, true),
+        owner.map_object(&shared, SHARED_A, true, true, None),
         "memobj: owner map"
     );
     assert!(
-        mapper.map_object(&shared, SHARED_B, false, true),
+        mapper.map_object(&shared, SHARED_B, false, true, None),
         "memobj: mapper map"
     );
     assert!(
-        !mapper.map_object(&shared, SHARED_B, false, true),
+        !mapper.map_object(&shared, SHARED_B, false, true, None),
         "memobj: overwrote an existing mapping"
     );
     assert_eq!(
@@ -1026,7 +1135,7 @@ pub fn self_test() {
     const PIN_TEST: usize = 0x4000_0000;
     let pinned = Arc::new(MemoryObject::new(1, &owner).expect("memobj: pinned object"));
     assert!(
-        mapper.map_object(&pinned, PIN_TEST, true, true),
+        mapper.map_object(&pinned, PIN_TEST, true, true, None),
         "memobj: pin map"
     );
     drop(pinned);

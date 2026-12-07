@@ -68,28 +68,39 @@ impl DeviceGrant {
     }
 }
 
-/// Prove the mapping path and its page flags without needing a real device.
+/// Prove the mapping path, its page flags, and revocation without needing a
+/// real device.
 ///
 /// A synthetic grant points at a fresh frame. The check maps it writable and
 /// read-only and inspects the leaf PTE: it must be present, user, uncached
 /// (`PCD|PWT`), and non-executable, and only the writable request may set
 /// `WRITABLE`. Invalid BAR indices and kernel addresses must be refused.
+///
+/// The same grant is then mapped into two other domains and revoked. Both
+/// mappings must disappear, because a revoked capability must not leave a live
+/// PTE behind.
 pub fn self_test() -> bool {
+    use crate::cap::{Cap, Object, Rights};
     use crate::memory::{alloc_frame, free_frame, translate_flags_in, NX, PCD, PWT, PRESENT, USER, WRITABLE};
 
     let Some(phys) = alloc_frame() else {
         return false;
     };
     let grant = DeviceGrant::synthetic(phys, 4096);
+    let cap = Cap::new(
+        Arc::new(Object::Device(grant.clone())),
+        Rights::DEVICE,
+    );
     let virt = 0x200_0000;
-    let Some(domain) =
-        crate::domain::Domain::with_address_space(14, "mmio-selftest", 32, 64)
+    let Some(domain) = crate::domain::Domain::with_address_space(14, "mmio-selftest", 32, 64)
+        .map(Arc::new)
     else {
         free_frame(phys);
         return false;
     };
+    crate::domain::register(&domain);
 
-    let mut ok = domain.map_mmio(&grant, 0, virt, true);
+    let mut ok = domain.map_mmio(&grant, 0, virt, true, Some(cap.lineage()));
     match translate_flags_in(domain.root(), virt) {
         Some((mapped, flags)) => {
             let want = PRESENT | USER | WRITABLE | NX | PCD | PWT;
@@ -100,7 +111,7 @@ pub fn self_test() -> bool {
 
     // Re-map read-only and confirm WRITABLE is the only bit that changed.
     ok &= domain.unmap_object(virt, 1);
-    ok &= domain.map_mmio(&grant, 0, virt, false);
+    ok &= domain.map_mmio(&grant, 0, virt, false, Some(cap.lineage()));
     match translate_flags_in(domain.root(), virt) {
         Some((mapped, flags)) => {
             let want = PRESENT | USER | NX | PCD | PWT;
@@ -110,9 +121,50 @@ pub fn self_test() -> bool {
     }
 
     // A missing BAR and a kernel address must both be refused.
-    ok &= !domain.map_mmio(&grant, 5, 0x210_0000, true);
-    ok &= !domain.map_mmio(&grant, 0, crate::memory::KERNEL_BASE, true);
+    ok &= !domain.map_mmio(&grant, 5, 0x210_0000, true, Some(cap.lineage()));
+    ok &= !domain.map_mmio(
+        &grant,
+        0,
+        crate::memory::KERNEL_BASE,
+        true,
+        Some(cap.lineage()),
+    );
 
+    // Two more domains map the same grant; revocation must unmap both.
+    let Some(first) = crate::domain::Domain::with_address_space(15, "mmio-revoke-a", 32, 64)
+    else {
+        free_frame(phys);
+        return false;
+    };
+    let Some(second) = crate::domain::Domain::with_address_space(16, "mmio-revoke-b", 32, 64)
+    else {
+        free_frame(phys);
+        return false;
+    };
+    let first = Arc::new(first);
+    let second = Arc::new(second);
+    crate::domain::register(&first);
+    crate::domain::register(&second);
+    const FIRST_VIRT: usize = 0x220_0000;
+    const SECOND_VIRT: usize = 0x240_0000;
+    ok &= first.map_mmio(&grant, 0, FIRST_VIRT, true, Some(cap.lineage()));
+    ok &= second.map_mmio(&grant, 0, SECOND_VIRT, true, Some(cap.lineage()));
+    ok &= first.translate(FIRST_VIRT).is_some();
+    ok &= second.translate(SECOND_VIRT).is_some();
+
+    cap.revoke();
+    let removed = crate::domain::revoke_mappings();
+    ok &= removed >= 3; // the read-only mapping plus the two new domains
+    ok &= domain.translate(virt).is_none();
+    ok &= first.translate(FIRST_VIRT).is_none();
+    ok &= second.translate(SECOND_VIRT).is_none();
+
+    // A revoked lineage cannot install a new mapping, even if a stale handle
+    // somehow reached the mapping path.
+    ok &= !first.map_mmio(&grant, 0, FIRST_VIRT, true, Some(cap.lineage()));
+
+    drop(first);
+    drop(second);
     drop(domain);
     free_frame(phys);
     ok

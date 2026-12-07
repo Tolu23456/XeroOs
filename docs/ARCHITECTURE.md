@@ -27,8 +27,10 @@ They are load-bearing for each other:
 ### Order I — Yield
 
 1. **Bounded kill:** any process terminates within `T_kill = 250 ms`,
-   regardless of what it is doing. No syscall may block forever; all waits are
-   interruptible and timeout-bounded.
+   regardless of what it is doing. Waits accept an explicit millisecond
+   deadline and return `ETIMEDOUT`; a zero deadline currently means "no
+   deadline" until the job-control kill path lands (ADR-0029), so a blocked
+   thread parks only itself and never stops the scheduler.
 2. **Bounded detach:** the window close action is a control-plane operation
    handled by the supervisor. It works even when the application's event loop
    is frozen.
@@ -326,10 +328,12 @@ restricted DMA, and the first virtio driver.
 - **User pointers:** the kernel never dereferences a raw user pointer.
   `user::validate_in` proves that every page in a range is below `USER_TOP`,
   present, and has the `USER` bit in the caller's domain; a write also needs
-  `WRITABLE`. `copy_from_user` then disables interrupts, raises `AC` with
-  `STAC`, copies into a kernel buffer, clears `AC` with `CLAC`, and restores
-  the flags. The ISR stub clears `AC` on every ring-3 entry, so a user cannot
-  leave SMAP disabled for the kernel.
+  `WRITABLE`. The whole range is walked under one paging-lock acquisition
+  (`pages_have_flags`), so a 40-byte message or a syscall string does not take
+  the lock once per page. `copy_from_user` then disables interrupts, raises
+  `AC` with `STAC`, copies into a kernel buffer, clears `AC` with `CLAC`, and
+  restores the flags. The ISR stub clears `AC` on every ring-3 entry, so a user
+  cannot leave SMAP disabled for the kernel.
 - **`SYS_WRITE`:** `rax=2`, `rdi` is a user pointer, `rsi` is the length. The
   handler copies at most 256 bytes to the console and returns `EFAULT` for a
   rejected range or `EINVAL` for an oversized request.
@@ -365,11 +369,18 @@ restricted DMA, and the first virtio driver.
   all stop working at once. Revocation is checked in `Cap::allows`, which is
   the single gateway every syscall and lookup uses, so a revoked handle cannot
   slip through a path that forgot to check it.
+- **Mappings follow revocation:** a mapping records the lineage that created
+  it. `SYS_REVOKE` also walks a registry of live domains and removes every
+  mapping whose lineage is revoked, then flushes the other CPUs with a bounded
+  TLB shootdown. A revoked lineage cannot install a new mapping even if a stale
+  handle reaches the path. Revoking a driver therefore removes the BAR it had
+  already mapped, instead of leaving a live PTE behind (ADR-0029).
+- **W^X at the syscall boundary:** `SYS_MAP` refuses a request that is both
+  writable and executable with `EACCES`. Loaded code stays read-only and
+  executable, data and stacks stay writable and `NX`.
 - **Object lifetime:** closing a handle clears its slot. The object is freed
   when the last `Arc` goes away, which happens when every holding domain has
-  closed it or been destroyed. Revoking does not by itself close handles or
-  unmap pages; it withdraws authority, which is the separate operation the
-  architecture calls for.
+  closed it or been destroyed.
 - **Endpoint:** a bounded queue (default eight messages) of four `u64` words.
   If a receiver is blocked, `send` hands the message directly to that thread and
   wakes it; otherwise it appends to the queue. A full queue blocks the sender,
@@ -497,8 +508,11 @@ restricted DMA, and the first virtio driver.
 - **Proof of attenuation:** a ring-3 `caps` probe creates an endpoint,
   attenuates it to `SEND`, checks that `RECV` is denied, checks that widening,
   reserved bits, and an empty mask are refused, then revokes the original grant
-  and checks that both the parent and the attenuated child fail. The monitor
-  reports `caps : ok (attenuation and revocation)`.
+  and checks that both the parent and the attenuated child fail. It also maps a
+  memory page, revokes the object, proves the revoked handle cannot map again,
+  and maps a fresh object at the same address; that last map succeeds only if
+  the first PTE was actually removed. The monitor reports
+  `caps : ok (attenuation and revocation)`.
 - **Not yet:** names are flat, there is no directory or inheritance, and lookup
   does not attenuate per requester beyond the rights the entry already holds.
 
@@ -509,6 +523,12 @@ restricted DMA, and the first virtio driver.
   stack. A new thread starts at an assembly trampoline that pops its entry
   point, moves its argument from `r12` to `rdi`, enables interrupts, and calls
   it. Returning from an entry terminates the thread.
+- **Admission:** `MAX_THREADS` (40) bounds live thread records. A CAS on the
+  live counter reserves a slot before the stack is allocated, so concurrent
+  spawns cannot overshoot, and 40 stacks fit the 1 MiB heap with room for
+  metadata. `SYS_SPAWN` uses a fallible spawn and returns `ENOMEM` at the cap;
+  a ring-3 fork bomb can no longer exhaust the heap and panic the kernel
+  (ADR-0029).
 - **Scheduling:** each CPU has its own run queue and idle thread. The timer
   handler calls `schedule`, which requeues the running thread, pops the next
   ready one, and switches. A thread can also call `yield_now`. Threads are

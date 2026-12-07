@@ -480,17 +480,14 @@ pub fn unmap_page(virt: usize) -> Option<usize> {
     unmap_page_in(pml4_phys(), virt)
 }
 
-/// Translate a virtual address using `root`, returning the physical address and
-/// the leaf entry's flags.
+/// Translate `virt` using a root whose `PAGING` lock is already held.
 ///
-/// A huge-page leaf returns the huge entry's flags; callers that need the
-/// effective permissions of a 4 KiB page should split it first.
-pub fn translate_flags_in(root: usize, virt: usize) -> Option<(usize, u64)> {
-    let _guard = PAGING.lock();
-
-    // SAFETY: `root` is a valid PML4 and the paging lock is held.
+/// # Safety
+/// The paging lock must be held and `root` must be a valid PML4 reached through
+/// the direct map.
+unsafe fn translate_flags_locked(root: *const PageTable, virt: usize) -> Option<(usize, u64)> {
+    // SAFETY: the caller guarantees `root` is a valid PML4.
     unsafe {
-        let root = phys_to_virt(root) as *const PageTable;
         let e4 = (*root).entries[(virt >> 39) & 0x1FF];
         if e4 & PRESENT == 0 {
             return None;
@@ -521,6 +518,62 @@ pub fn translate_flags_in(root: usize, virt: usize) -> Option<(usize, u64)> {
         }
         Some(((e1 & ADDR_MASK) as usize | (virt & 0xFFF), e1))
     }
+}
+
+/// Translate a virtual address using `root`, returning the physical address and
+/// the leaf entry's flags.
+///
+/// A huge-page leaf returns the huge entry's flags; callers that need the
+/// effective permissions of a 4 KiB page should split it first.
+pub fn translate_flags_in(root: usize, virt: usize) -> Option<(usize, u64)> {
+    let _guard = PAGING.lock();
+    // SAFETY: the lock is held and `root` is a valid PML4.
+    unsafe { translate_flags_locked(phys_to_virt(root) as *const PageTable, virt) }
+}
+
+/// Whether every page in `[virt, virt + pages * 4096)` is unmapped in `root`.
+///
+/// One lock is taken for the whole run, so checking a large mapping costs one
+/// acquire instead of one per page.
+pub fn range_free(root: usize, virt: usize, pages: usize) -> bool {
+    if pages == 0 {
+        return true;
+    }
+    let _guard = PAGING.lock();
+    // SAFETY: the lock is held and `root` is a valid PML4.
+    unsafe {
+        let root = phys_to_virt(root) as *const PageTable;
+        for i in 0..pages {
+            if translate_flags_locked(root, virt + i * 4096).is_some() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether every page in `[start, end)` carries `required` in its leaf entry.
+///
+/// `start` must be page aligned and `end` exclusive. A single lock covers the
+/// whole run, which is the hot path for syscall buffer validation.
+pub fn pages_have_flags(root: usize, start: usize, end: usize, required: u64) -> bool {
+    if start >= end {
+        return true;
+    }
+    let _guard = PAGING.lock();
+    // SAFETY: the lock is held and `root` is a valid PML4.
+    unsafe {
+        let root = phys_to_virt(root) as *const PageTable;
+        let mut page = start;
+        while page < end {
+            match translate_flags_locked(root, page) {
+                Some((_, flags)) if flags & required == required => {}
+                _ => return false,
+            }
+            page += 4096;
+        }
+    }
+    true
 }
 
 /// Translate a virtual address using `root`.

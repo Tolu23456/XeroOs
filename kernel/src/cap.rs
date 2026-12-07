@@ -436,7 +436,7 @@ impl Drop for MemoryObject {
 /// Handles derived by attenuation share the revocation cell. Revoking any one
 /// of them invalidates every handle and future operation in the lineage; the
 /// handles remain in their tables until closed, but `Cap::allows` refuses them.
-struct Revocation {
+pub struct Revocation {
     revoked: AtomicBool,
 }
 
@@ -451,7 +451,11 @@ impl Revocation {
         self.revoked.store(true, Ordering::Release);
     }
 
-    fn is_revoked(&self) -> bool {
+    /// Whether this lineage has been revoked.
+    ///
+    /// A mapping records its lineage, so revocation can tear down page-table
+    /// entries that would otherwise keep working after the handle stopped.
+    pub fn is_revoked(&self) -> bool {
         self.revoked.load(Ordering::Acquire)
     }
 }
@@ -500,5 +504,13 @@ impl Cap {
     /// Invalidate every handle derived from this grant.
     pub fn revoke(&self) {
         self.revocation.revoke();
+    }
+
+    /// The shared revocation state of this grant lineage.
+    ///
+    /// A mapping keeps this so a later `SYS_REVOKE` can find and remove the
+    /// pages it installed, rather than leaving authority alive in a PTE.
+    pub fn lineage(&self) -> Arc<Revocation> {
+        self.revocation.clone()
     }
 }

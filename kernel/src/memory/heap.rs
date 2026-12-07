@@ -59,8 +59,13 @@ impl Heap {
             return ptr::null_mut();
         }
 
-        let size = align_up(layout.size().max(1), 16);
-        let needed = size + HEADER;
+        let size = match layout.size().max(1).checked_add(15) {
+            Some(value) => value & !15,
+            None => return ptr::null_mut(),
+        };
+        let Some(needed) = size.checked_add(HEADER) else {
+            return ptr::null_mut();
+        };
 
         let mut prev: *mut FreeBlock = ptr::null_mut();
         let mut cur = self.head;
@@ -145,10 +150,6 @@ impl Heap {
             }
         }
     }
-}
-
-fn align_up(value: usize, align: usize) -> usize {
-    (value + align - 1) & !(align - 1)
 }
 
 struct LockedHeap(SpinLock<Heap>);

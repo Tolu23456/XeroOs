@@ -41,6 +41,18 @@ the direct map, and is refused for a bad BAR, a kernel address, and a clash.
 Still open for M8: IRQ grants, restricted DMA, and the first virtio console and
 block drivers.
 
+A security increment closed the gaps that were reachable from ring 3 before the
+device work continues. Revocation now walks live domains and removes PTEs whose
+capability lineage was revoked, with a bounded TLB shootdown, so a revoked
+driver cannot keep touching a BAR it had already mapped; a revoked lineage also
+cannot remap. `SYS_MAP` enforces W^X. Live threads are capped at 40 with a
+CAS-based admission point and `SYS_SPAWN` reports `ENOMEM` instead of letting a
+fork bomb exhaust the heap and panic the kernel. Heap size arithmetic is
+checked, and user-pointer validation walks a range under one paging lock. The
+ring-3 `caps` probe proves revocation removes a live mapping by remapping a
+fresh object at the revoked object's old address (ADR-0029). Kernel W^X is
+deferred because the image and direct map share one huge-page directory.
+
 The ring-3 entry is now `syscall`/`sysret`, with `int 0x80` kept for
 compatibility and the ring-0 self-test. The `init` and IPC programs use the fast
 path, and a ring-3 benchmark reports 818 cycles/call against 1127 through the

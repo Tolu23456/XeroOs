@@ -414,12 +414,23 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     Some(memory) => {
                         let writable = flags & 1 != 0;
                         let executable = flags & 2 != 0;
-                        if writable && !cap.allows(Rights::WRITE) {
+                        if writable && executable {
+                            // W^X: a mapping may be written or executed, never
+                            // both. This removes the classic "write shellcode,
+                            // then jump to it" primitive from a compromised
+                            // domain.
+                            EACCES
+                        } else if writable && !cap.allows(Rights::WRITE) {
                             EACCES
                         } else if executable && !cap.allows(Rights::EXEC) {
                             EACCES
-                        } else if domain.map_object(memory, frame.rsi as usize, writable, executable)
-                        {
+                        } else if domain.map_object(
+                            memory,
+                            frame.rsi as usize,
+                            writable,
+                            executable,
+                            Some(cap.lineage()),
+                        ) {
                             0
                         } else {
                             EINVAL
@@ -591,6 +602,10 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             frame.rax = match current_domain().cap(frame.rdi, Rights::CONTROL) {
                 Ok(cap) => {
                     cap.revoke();
+                    // A capability can already be installed in page tables.
+                    // Tear those mappings down now; otherwise revocation would
+                    // stop new lookups but leave the old authority usable.
+                    crate::domain::revoke_mappings();
                     0
                 }
                 Err(code) => code,
@@ -609,6 +624,7 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                             frame.rsi as usize,
                             frame.rdx as usize,
                             writable,
+                            Some(cap.lineage()),
                         ) {
                             0
                         } else {
@@ -1027,7 +1043,10 @@ fn spawn_image(image: &[u8]) -> Result<u64, u64> {
         return Err(ENOMEM);
     }
 
-    crate::thread::spawn_in_process(child, "service", child_entry, 0, process);
+    if crate::thread::try_spawn_in_process(child, "service", child_entry, 0, process).is_none() {
+        parent.close_cap(handle);
+        return Err(ENOMEM);
+    }
     Ok(handle)
 }
 

@@ -69,6 +69,21 @@ seed, writes a tag the monitor checks through the direct map, and is refused for
 a bad BAR, a kernel address, and a clashing mapping. IRQ grants, restricted DMA,
 and the first virtio driver are next.
 
+A security pass hardened the boundaries before the next device step.
+`SYS_REVOKE` now tears down mappings the revoked lineage had already installed
+in any live domain, then flushes the other CPUs with a bounded TLB shootdown, so
+a revoked driver loses a BAR it had mapped rather than keeping a live PTE.
+`SYS_MAP` enforces W^X: writable-and-executable requests are refused. Live
+threads are capped at 40 with a CAS-based admission point, and `SYS_SPAWN`
+returns `ENOMEM` at the cap instead of letting a ring-3 fork bomb exhaust the
+kernel heap and panic. The heap's size arithmetic is checked, and user-pointer
+validation walks a whole range under one paging lock. The ring-3 `caps` probe
+now proves revocation removes a live mapping without faulting: it revokes a
+mapped memory object and maps a fresh page at the same address, which can only
+succeed if the old PTE was removed. Kernel W^X remains open because the image
+and direct map currently share one huge-page directory; see
+[`docs/adr/0029-security-hardening.md`](docs/adr/0029-security-hardening.md).
+
 Domains now hold generation-tagged capability handles with per-handle rights.
 Two user domains share an endpoint through attenuated capabilities — the server
 gets receive only, the client send only — and a blocked `recv` is woken by the

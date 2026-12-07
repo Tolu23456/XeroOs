@@ -24,6 +24,15 @@ use crate::sync::SpinLock;
 
 pub const STACK_SIZE: usize = 16 * 1024;
 
+/// Hard cap on live thread records.
+///
+/// Every thread reserves a 16 KiB kernel stack from the 1 MiB heap. Without a
+/// bound, a ring-3 fork bomb could exhaust the arena and turn a failed
+/// allocation into a kernel panic. 40 threads (about 640 KiB of stacks) leaves
+/// headroom for the allocator's own metadata while still allowing a service to
+/// spawn a reasonable number of children.
+pub const MAX_THREADS: u64 = 40;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum State {
@@ -84,11 +93,50 @@ fn create(
     entry: extern "C" fn(usize) -> !,
     arg: usize,
     process: Option<Arc<crate::process::Process>>,
-) -> *mut Thread {
+) -> Option<*mut Thread> {
+    create_capped(cpu_id, domain, name, entry, arg, process, MAX_THREADS)
+}
+
+/// Like `create`, but with an explicit admission limit.
+///
+/// Production always uses `MAX_THREADS`; the self-test passes a small limit so
+/// it can prove the admission path rejects the extra thread without allocating
+/// a full arena's worth of stacks.
+fn create_capped(
+    cpu_id: usize,
+    domain: Arc<Domain>,
+    name: &'static str,
+    entry: extern "C" fn(usize) -> !,
+    arg: usize,
+    process: Option<Arc<crate::process::Process>>,
+    limit: u64,
+) -> Option<*mut Thread> {
+    // Reserve a slot before touching the heap. The CAS loop is the single
+    // admission point for thread creation, so concurrent spawns on different
+    // CPUs cannot overshoot the cap.
+    let mut live = LIVE.load(Ordering::Acquire);
+    loop {
+        if live >= limit {
+            return None;
+        }
+        match LIVE.compare_exchange_weak(
+            live,
+            live + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => live = actual,
+        }
+    }
+
     let layout = Layout::from_size_align(STACK_SIZE, 16).expect("invalid stack layout");
     // SAFETY: the layout has a non-zero size.
     let stack = unsafe { alloc(layout) };
-    assert!(!stack.is_null(), "thread: out of memory for a stack");
+    if stack.is_null() {
+        LIVE.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
 
     let stack_top = stack as usize + STACK_SIZE;
     let context = Context::for_thread(entry as usize, arg, stack_top);
@@ -110,8 +158,7 @@ fn create(
         process: SpinLock::new(process),
     });
 
-    LIVE.fetch_add(1, Ordering::Relaxed);
-    Box::into_raw(thread)
+    Some(Box::into_raw(thread))
 }
 
 /// Free a dead thread's stack and record.
@@ -159,11 +206,30 @@ fn reap_pending() {
 /// Deterministic check of the free path, run once before the scheduler starts.
 pub fn self_test() {
     let before = live_count();
-    let thread = create(0, domain::kernel(), "reap-test", idle_entry, 0, None);
+    let thread = create(0, domain::kernel(), "reap-test", idle_entry, 0, None)
+        .expect("thread: reap test");
     assert_eq!(live_count(), before + 1, "teardown: create did not count");
     // SAFETY: the thread was never scheduled, so nothing runs on its stack.
     unsafe { reap(thread) };
     assert_eq!(live_count(), before, "teardown: reap did not count");
+
+    // Admission must stop at the cap. Use a two-slot limit so the check does
+    // not need to allocate the whole arena.
+    let limit = before + 2;
+    let first = create_capped(0, domain::kernel(), "cap-a", idle_entry, 0, None, limit)
+        .expect("thread: cap slot a");
+    let second = create_capped(0, domain::kernel(), "cap-b", idle_entry, 0, None, limit)
+        .expect("thread: cap slot b");
+    assert!(
+        create_capped(0, domain::kernel(), "cap-c", idle_entry, 0, None, limit).is_none(),
+        "thread: cap admitted an extra thread"
+    );
+    // SAFETY: neither thread was scheduled.
+    unsafe {
+        reap(first);
+        reap(second);
+    }
+    assert_eq!(live_count(), before, "thread: cap did not release slots");
     println!("    teardown: ok");
 }
 
@@ -194,7 +260,8 @@ pub fn init() {
     LIVE.fetch_add(1, Ordering::Relaxed);
     cpu.current.store(Box::into_raw(boot), Ordering::Relaxed);
 
-    let idle = create(0, domain::kernel(), "idle", idle_entry, 0, None);
+    let idle = create(0, domain::kernel(), "idle", idle_entry, 0, None)
+        .expect("thread: boot idle");
     cpu.idle.store(idle, Ordering::Relaxed);
 }
 
@@ -202,7 +269,8 @@ pub fn init() {
 /// installed this CPU's GS base.
 pub fn init_cpu(cpu_id: usize) {
     let cpu = cpu::by_id(cpu_id);
-    let idle = create(cpu_id, domain::kernel(), "idle", idle_entry, 0, None);
+    let idle = create(cpu_id, domain::kernel(), "idle", idle_entry, 0, None)
+        .expect("thread: cpu idle");
     cpu.idle.store(idle, Ordering::Relaxed);
 }
 
@@ -243,16 +311,32 @@ pub fn spawn_on(
     spawn_on_process(cpu_id, domain, name, entry, arg, None)
 }
 
-/// Spawn a thread that records its exit status in `process`.
-pub fn spawn_in_process(
+fn spawn_on_process(
+    cpu_id: usize,
+    domain: Arc<Domain>,
+    name: &'static str,
+    entry: extern "C" fn(usize) -> !,
+    arg: usize,
+    process: Option<Arc<crate::process::Process>>,
+) -> *mut Thread {
+    try_spawn_on_process(cpu_id, domain, name, entry, arg, process)
+        .expect("thread: spawn failed")
+}
+
+/// Fallible spawn used by ring-3 `SYS_SPAWN`.
+///
+/// Returns `None` when the live-thread cap is reached or the stack cannot be
+/// allocated. The caller turns that into `ENOMEM` instead of letting an
+/// allocation failure panic the kernel.
+pub fn try_spawn_in_process(
     domain: Arc<Domain>,
     name: &'static str,
     entry: extern "C" fn(usize) -> !,
     arg: usize,
     process: Arc<crate::process::Process>,
-) -> *mut Thread {
+) -> Option<*mut Thread> {
     let cpu = cpu::current();
-    spawn_on_process(
+    try_spawn_on_process(
         cpu.id.load(Ordering::Relaxed) as usize,
         domain,
         name,
@@ -262,20 +346,24 @@ pub fn spawn_in_process(
     )
 }
 
-fn spawn_on_process(
+fn try_spawn_on_process(
     cpu_id: usize,
     domain: Arc<Domain>,
     name: &'static str,
     entry: extern "C" fn(usize) -> !,
     arg: usize,
     process: Option<Arc<crate::process::Process>>,
-) -> *mut Thread {
-    let thread = create(cpu_id, domain, name, entry, arg, process);
+) -> Option<*mut Thread> {
+    // Any domain that runs a thread may hold user mappings, so join the
+    // revocation registry here: it is the one chokepoint every user thread
+    // passes through. Registration deduplicates and drops dead entries.
+    crate::domain::register(&domain);
+    let thread = create(cpu_id, domain, name, entry, arg, process)?;
     cpu::by_id(cpu_id)
         .run_queue
         .lock()
         .push_back(thread as usize);
-    thread
+    Some(thread)
 }
 
 /// The thread currently running on this CPU.

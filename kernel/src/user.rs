@@ -8,7 +8,7 @@
 //! AC flag.
 
 use crate::domain::Domain;
-use crate::memory::{translate_flags_in, PRESENT, USER, WRITABLE};
+use crate::memory::{pages_have_flags, PRESENT, USER, WRITABLE};
 
 /// Exclusive top of the low canonical half. Everything at or above this is
 /// kernel space.
@@ -33,18 +33,14 @@ pub fn validate_in(domain: &Domain, ptr: usize, len: usize, write: bool) -> Resu
         return Err(EFAULT);
     }
 
-    let mut page = ptr & !0xFFF;
-    while page < end {
-        let Some((_, flags)) = translate_flags_in(domain.root(), page) else {
-            return Err(EFAULT);
-        };
-        if flags & (PRESENT | USER) != (PRESENT | USER) {
-            return Err(EFAULT);
-        }
-        if write && flags & WRITABLE == 0 {
-            return Err(EFAULT);
-        }
-        page += 4096;
+    let mut required = PRESENT | USER;
+    if write {
+        required |= WRITABLE;
+    }
+    // One paging-lock acquisition covers the whole range. A 40-byte message or
+    // a syscall string used to take the lock once per page.
+    if !pages_have_flags(domain.root(), ptr & !0xFFF, end, required) {
+        return Err(EFAULT);
     }
 
     Ok(())

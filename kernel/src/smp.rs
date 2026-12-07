@@ -213,6 +213,30 @@ pub fn drop_identity() {
     println!("  identity map    : dropped");
 }
 
+/// Flush stale translations on every other online CPU and wait for them to
+/// acknowledge.
+///
+/// The caller has already changed the calling CPU's page tables and invalidated
+/// its own TLB entries; `broadcast_tlb_shootdown` skips the sender, so only the
+/// other CPUs are counted. Waiting is bounded: a CPU stuck with interrupts
+/// masked cannot lose the kernel here, it only risks a stale view until its
+/// next CR3 reload, which is no worse than before the call.
+pub fn tlb_shootdown() {
+    let expected = crate::cpu::online_count().saturating_sub(1) as u32;
+    if expected == 0 {
+        return;
+    }
+    apic::broadcast_tlb_shootdown();
+
+    let start = apic::pm_ticks();
+    while apic::tlb_acks() < expected {
+        if apic::pm_elapsed(start) > apic::PM_FREQ as u32 {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 fn wait_pm(ticks: u32) {
     let start = apic::pm_ticks();
     while apic::pm_elapsed(start) < ticks {
