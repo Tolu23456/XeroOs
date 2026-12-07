@@ -246,13 +246,20 @@ that read user pages from ring 0 run before hardening for exactly this reason.
 - **Device interrupts:** vectors `0x50..=0x5F` dispatch to `irq::dispatch`.
   An `IrqLine` object stores the GSI, vector, an interrupt counter, and a
   waiter list; a driver holds it as a capability and calls `SYS_IRQ_WAIT`.
-  The I/O APIC is mapped uncached one page past the local APIC and programmed
-  with a masked-write-unmask sequence that is read back. The self-test routes a
-  masked GSI and then uses a local self-IPI to prove the wake path.
+  The I/O APIC address and GSI base come from the ACPI MADT; the controller is
+  mapped uncached one page past the local APIC and programmed with a
+  masked-write-unmask sequence that is read back. The self-test routes a masked
+  GSI and then uses a local self-IPI to prove the wake path.
+- **ACPI discovery:** early boot locates the RSDP through the multiboot config
+  table or by scanning the EBDA and BIOS ROM, walks the RSDT/XSDT, and parses the
+  MADT. The enabled local APIC IDs drive SMP bring-up (each AP is started
+  serially with its own bootstrap stack), and the first I/O APIC supplies the
+  controller address and GSI base. Tables above the 1 GiB direct map are read
+  through a temporary scratch mapping.
 
 Still to come: XMM save/restore in the stubs, FADT parsing to replace the
-hard-coded PM timer port, a deadline queue, and ACPI MADT/PCI discovery to
-replace the hard-coded I/O APIC address.
+hard-coded PM timer port, a deadline queue, and PCI enumeration plus MMIO
+capabilities for the first virtio driver.
 
 ## Ring 3 and syscall entry (pre-M4)
 
@@ -488,10 +495,11 @@ replace the hard-coded I/O APIC address.
   trip, reported in both nanoseconds and TSC cycles. On QEMU/KVM the round trip
   is roughly 150–220 ns after the hot-path pass (down from 250–450 ns).
 
-The M3 limits are deliberate: threads are pinned, APIC IDs are assumed to be 0
-and 1, the TLB shootdown is one global broadcast with no address range, and the
-timer period is approximate. Load balancing, MADT parsing, ranged shootdowns,
-and a deadline queue come later.
+The M3 limits are deliberate: threads are pinned, the TLB shootdown is one
+global broadcast with no address range, and the timer period is approximate.
+SMP bring-up now uses the MADT to start every enabled CPU (bounded by
+`MAX_CPUS`); load balancing, ranged shootdowns, and a deadline queue come
+later.
 
 ## Isolation invariants (tested, not promised)
 

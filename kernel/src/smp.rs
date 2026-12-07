@@ -2,30 +2,33 @@
 //!
 //! The BSP copies a small real-mode trampoline to physical `0x7000`, patches in
 //! the kernel PML4, an AP stack, and the Rust entry point, then sends
-//! INIT-SIPI-SIPI to the next local APIC. The AP walks real → protected → long
-//! mode and enters `ap_entry`, which installs its per-CPU state and starts its
-//! own scheduler.
+//! INIT-SIPI-SIPI to each application processor the ACPI MADT describes. The AP
+//! walks real → protected → long mode and enters `ap_entry`, which installs its
+//! per-CPU state and starts its own scheduler.
 //!
-//! M3 assumes QEMU's default APIC IDs (0 for the BSP, 1 for the AP) and starts a
-//! single AP. MADT parsing and a full APIC-ID map come with device discovery.
+//! APs are started one at a time. Each gets its own bootstrap stack and CPU id,
+//! and the trampoline is repatched only after the previous AP has left it, so
+//! the single real-mode landing page is never shared. When no MADT is present
+//! the BSP falls back to the QEMU convention of one AP at APIC ID 1.
 
 use core::sync::atomic::Ordering;
 
 use crate::arch::x86_64::apic;
+use crate::cpu::MAX_CPUS;
 use crate::memory;
 use crate::thread;
 
 const TRAMP_BASE: usize = 0x7000;
 const TRAMP_VECTOR: u8 = (TRAMP_BASE >> 12) as u8;
-const AP_CPU: usize = 1;
 const AP_STACK_SIZE: usize = 16 * 1024;
 
 #[repr(C, align(16))]
 struct Stack([u8; AP_STACK_SIZE]);
 
-/// Bootstrap stack for the AP. It is used only until `start_cpu` switches to
-/// the AP's idle thread.
-static mut AP_STACK: Stack = Stack([0; AP_STACK_SIZE]);
+/// Bootstrap stack for each AP. It is used only until `start_cpu` switches to
+/// the AP's idle thread, so one stack per CPU id is enough for a serial
+/// bring-up.
+static mut AP_STACKS: [Stack; MAX_CPUS] = [const { Stack([0; AP_STACK_SIZE]) }; MAX_CPUS];
 
 extern "C" {
     static ap_trampoline_start: u8;
@@ -36,7 +39,7 @@ extern "C" {
     static ap_trampoline_cpu: u8;
 }
 
-/// First Rust code to run on an AP, in long mode on `AP_STACK`.
+/// First Rust code to run on an AP, in long mode on its bootstrap stack.
 #[no_mangle]
 pub extern "C" fn ap_entry(cpu_id: u32) -> ! {
     let id = cpu_id as usize;
@@ -62,11 +65,25 @@ pub extern "C" fn ap_entry(cpu_id: u32) -> ! {
     thread::start_cpu()
 }
 
-/// Start the second CPU. Runs on the BSP with interrupts disabled.
+/// Write a 64-bit value into a trampoline symbol in the copied blob.
+///
+/// `start` is the link-time address of the blob, used to turn the symbol into
+/// an offset from `TRAMP_BASE`.
+fn patch(symbol: usize, start: usize, value: u64) {
+    let offset = symbol - start;
+    // SAFETY: `symbol` is inside the blob copied to `TRAMP_BASE`, and the blob
+    // is mapped writable during bring-up.
+    unsafe {
+        core::ptr::write_volatile((TRAMP_BASE + offset) as *mut u64, value);
+    }
+}
+
+/// Start every AP the firmware describes. Runs on the BSP with interrupts
+/// disabled.
 pub fn init() {
     // SAFETY: the trampoline symbols delimit a read-only blob in the kernel
     // image; 0x7000 is reserved below and identity mapped.
-    unsafe {
+    let start = unsafe {
         let start = core::ptr::addr_of!(ap_trampoline_start) as usize;
         let end = core::ptr::addr_of!(ap_trampoline_end) as usize;
         let len = end - start;
@@ -74,38 +91,83 @@ pub fn init() {
 
         core::ptr::copy_nonoverlapping(start as *const u8, TRAMP_BASE as *mut u8, len);
         memory::reserve(TRAMP_BASE, 4096);
+        start
+    };
 
-        let patch = |symbol: usize, value: u64| {
-            let offset = symbol - start;
-            core::ptr::write_volatile((TRAMP_BASE + offset) as *mut u64, value);
-        };
-
-        let stack_top = core::ptr::addr_of!(AP_STACK) as usize + AP_STACK_SIZE;
-        patch(
-            core::ptr::addr_of!(ap_trampoline_pml4) as usize,
-            memory::pml4_phys() as u64,
-        );
-        patch(
-            core::ptr::addr_of!(ap_trampoline_stack) as usize,
-            stack_top as u64,
-        );
-        patch(
-            core::ptr::addr_of!(ap_trampoline_entry) as usize,
-            ap_entry as *const () as usize as u64,
-        );
-        patch(
-            core::ptr::addr_of!(ap_trampoline_cpu) as usize,
-            AP_CPU as u64,
-        );
-    }
-
-    // Make the patched blob visible before the AP can fetch it.
-    core::sync::atomic::fence(Ordering::SeqCst);
+    // Fields that do not change between APs.
+    patch(
+        core::ptr::addr_of!(ap_trampoline_pml4) as usize,
+        start,
+        memory::pml4_phys() as u64,
+    );
+    patch(
+        core::ptr::addr_of!(ap_trampoline_entry) as usize,
+        start,
+        ap_entry as *const () as usize as u64,
+    );
 
     let bsp = apic::id();
     crate::cpu::by_id(0).apic_id.store(bsp, Ordering::Relaxed);
-    let target = if bsp == 0 { 1 } else { 0 };
-    println!("  apic ids        : bsp {}, ap {}", bsp, target);
+
+    // Collect the APIC IDs of every enabled CPU except the BSP.
+    let mut targets = [0u32; MAX_CPUS];
+    let mut count = 0usize;
+    for index in 0..crate::acpi::cpu_count() {
+        let Some(id) = crate::acpi::cpu_apic_id(index) else {
+            continue;
+        };
+        if id != bsp && count < MAX_CPUS - 1 {
+            targets[count] = id;
+            count += 1;
+        }
+    }
+    if count == 0 && crate::acpi::cpu_count() == 0 {
+        // No MADT: keep the old single-AP convention so a minimal machine still
+        // boots. On QEMU the APIC IDs are 0 and 1.
+        targets[0] = if bsp == 0 { 1 } else { 0 };
+        count = 1;
+    }
+
+    print!("  apic ids        : bsp {bsp}");
+    for &target in &targets[..count] {
+        print!(", {target}");
+    }
+    println!();
+
+    for (index, &target) in targets[..count].iter().enumerate() {
+        let cpu_id = index + 1;
+        start_ap(cpu_id, target, start);
+        if crate::cpu::by_id(cpu_id).online.load(Ordering::Acquire) {
+            println!("  smp             : cpu {cpu_id} online (apic {target})");
+        } else {
+            println!("  smp             : apic {target} did not come online");
+        }
+    }
+}
+
+/// Patch the per-AP fields, send INIT-SIPI-SIPI, and wait for the AP to report
+/// itself online. The trampoline is reused only after the previous AP has left
+/// it, so this is serialized by the caller.
+fn start_ap(cpu_id: usize, target: u32, start: usize) {
+    let stack_top = {
+        // SAFETY: `AP_STACKS[cpu_id]` is a distinct static array element and
+        // `cpu_id` is below `MAX_CPUS`.
+        let stacks = core::ptr::addr_of_mut!(AP_STACKS) as *mut Stack;
+        unsafe { stacks.add(cpu_id) as usize + AP_STACK_SIZE }
+    };
+    patch(
+        core::ptr::addr_of!(ap_trampoline_stack) as usize,
+        start,
+        stack_top as u64,
+    );
+    patch(
+        core::ptr::addr_of!(ap_trampoline_cpu) as usize,
+        start,
+        cpu_id as u64,
+    );
+
+    // Make the patched blob visible before the AP can fetch it.
+    core::sync::atomic::fence(Ordering::SeqCst);
 
     apic::send_init(target);
     wait_ms(10);
@@ -113,16 +175,14 @@ pub fn init() {
     wait_us(200);
     apic::send_sipi(target, TRAMP_VECTOR);
 
-    let start = apic::pm_ticks();
+    let started = apic::pm_ticks();
     let timeout = apic::PM_FREQ as u32 * 2;
-    while !crate::cpu::by_id(AP_CPU).online.load(Ordering::Acquire) {
-        if apic::pm_elapsed(start) > timeout {
-            println!("  smp             : ap did not come online");
+    while !crate::cpu::by_id(cpu_id).online.load(Ordering::Acquire) {
+        if apic::pm_elapsed(started) > timeout {
             return;
         }
         core::hint::spin_loop();
     }
-    println!("  smp             : ap {} online", AP_CPU);
 }
 
 /// Remove the low identity map after every AP is online and make the other

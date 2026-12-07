@@ -28,9 +28,11 @@ page-fault demand mapping are deferred until a service needs them.
 M8 has started: device vectors `0x50..=0x5F` route through an `IrqLine`
 capability, `SYS_IRQ_WAIT` blocks a driver on the line with deadline semantics,
 and the I/O APIC is mapped and programmed (probe plus a masked read-back). The
-self-test uses a self-IPI on the same vector path. Still open for M8: ACPI/MADT
-discovery, PCI enumeration, MMIO capabilities, and the first virtio console and
-block drivers.
+self-test uses a self-IPI on the same vector path. ACPI discovery now parses the
+RSDP, RSDT/XSDT, and MADT: SMP starts every enabled CPU the firmware reports, up
+to `MAX_CPUS`, and the I/O APIC address and GSI base come from the same table.
+Still open for M8: PCI enumeration, MMIO capabilities, and the first virtio
+console and block drivers.
 
 M7 so far: the frame allocator is per-CPU rather than one global lock, with a
 reserve the kernel and supervisor keep and a per-frame ownership state that

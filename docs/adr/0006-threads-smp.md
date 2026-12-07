@@ -65,8 +65,8 @@ existing interrupt path without assuming a separate kernel stack.
   and a stack arena, so it is deferred.
 - There is no TSS/IST and no user mode. A double fault still uses the current
   stack.
-- The APIC ID map is assumed to be `0` for the BSP and `1` for the AP. MADT
-  parsing will replace this.
+- The APIC ID map is assumed to be `0` for the BSP and `1` for the AP. (M8
+  replaced this with MADT discovery; see ADR-0024.)
 - There is no TLB shootdown. The AP is started only after the APIC mapping and
   trampoline page are final, so it never observes a stale mapping. (ADR-0007
   later added a global broadcast shootdown to remove the identity map; a ranged

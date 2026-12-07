@@ -112,11 +112,18 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         "  work            : bsp {} (2 threads), ap {} (1 thread)",
         bsp_work, ap_work
     );
-    println!(
-        "  cpus            : 0/apic {}, 1/apic {}",
-        crate::cpu::by_id(0).apic_id.load(Ordering::Relaxed),
-        crate::cpu::by_id(1).apic_id.load(Ordering::Relaxed),
-    );
+    print!("  cpus            :");
+    for id in 0..crate::cpu::MAX_CPUS {
+        let cpu = crate::cpu::by_id(id);
+        if cpu.online.load(Ordering::Relaxed) {
+            print!(
+                " {}/apic {}",
+                id,
+                cpu.apic_id.load(Ordering::Relaxed)
+            );
+        }
+    }
+    println!();
 
     if crate::cpu::online_count() >= 2 {
         println!("    smp    : ok ({} CPUs online)", crate::cpu::online_count());

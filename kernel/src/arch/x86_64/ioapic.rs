@@ -5,6 +5,9 @@
 //! local APIC. The page is mapped uncached at a fixed kernel virtual address,
 //! next to the local APIC page.
 //!
+//! The base address and first GSI come from the MADT (`crate::acpi`); the
+//! legacy `0xFEC00000` is only a fallback for a machine with no ACPI.
+//!
 //! `init` only probes the controller. A route writes the destination high word
 //! first, then installs the vector in the low word with the mask clear; masking
 //! the entry before the destination is written keeps a half-programmed entry
@@ -14,9 +17,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::memory::{map_page, KERNEL_BASE, WRITABLE};
 
-/// QEMU q35 and most PC chipsets place the I/O APIC here. A full ACPI MADT
-/// parse replaces this constant when device discovery lands.
-const IOAPIC_PHYS: usize = 0xFEC0_0000;
+/// Legacy address of the first I/O APIC when the firmware describes none.
+const IOAPIC_PHYS_FALLBACK: usize = 0xFEC0_0000;
 /// One page after the local APIC mapping (`KERNEL_BASE + 0x4000_0000`).
 const IOAPIC_VIRT: usize = KERNEL_BASE + 0x4000_1000;
 const PAGE_CACHE_DISABLE: u64 = 1 << 4;
@@ -28,6 +30,9 @@ const IOREDTBL: u32 = 0x10;
 
 /// Highest usable GSI, or `u32::MAX` when no controller responded.
 static MAX_GSI: AtomicU32 = AtomicU32::new(u32::MAX);
+/// First GSI handled by the controller (normally zero).
+static GSI_BASE: AtomicU32 = AtomicU32::new(0);
+
 
 fn read(reg: u32) -> u32 {
     // SAFETY: the page is mapped uncached and the two registers are the
@@ -48,7 +53,8 @@ fn write(reg: u32, value: u32) {
 
 /// Map the controller and record how many GSIs it has.
 pub fn init() -> bool {
-    map_page(IOAPIC_VIRT, IOAPIC_PHYS, WRITABLE | PAGE_CACHE_DISABLE);
+    let phys = crate::acpi::ioapic_address().unwrap_or(IOAPIC_PHYS_FALLBACK);
+    map_page(IOAPIC_VIRT, phys, WRITABLE | PAGE_CACHE_DISABLE);
 
     let version = read(REG_VERSION);
     if version == 0 || version == u32::MAX {
@@ -58,8 +64,20 @@ pub fn init() -> bool {
     if entries == 0 {
         return false;
     }
+    GSI_BASE.store(crate::acpi::ioapic_gsi_base(), Ordering::Release);
     MAX_GSI.store(entries - 1, Ordering::Release);
     true
+}
+
+/// Redirection-entry index for `gsi`, or `None` when it is not on this
+/// controller.
+fn entry_for(gsi: u32) -> Option<u32> {
+    let max = MAX_GSI.load(Ordering::Acquire);
+    let base = GSI_BASE.load(Ordering::Acquire);
+    if max == u32::MAX || gsi < base || gsi - base > max {
+        return None;
+    }
+    Some(IOREDTBL + (gsi - base) * 2)
 }
 
 /// Whether `init` found a controller.
@@ -75,12 +93,10 @@ pub fn max_gsi() -> u32 {
 
 /// Program one redirection entry. Returns whether the read-back matched.
 pub fn route(gsi: u32, vector: u8, apic_id: u32) -> bool {
-    let max = MAX_GSI.load(Ordering::Acquire);
-    if max == u32::MAX || gsi > max {
+    let Some(entry) = entry_for(gsi) else {
         return false;
-    }
+    };
 
-    let entry = IOREDTBL + gsi * 2;
     // Fixed delivery, physical destination, active-high, edge-triggered.
     write(entry, vector as u32 | (1 << 16));
     write(entry + 1, apic_id << 24);
@@ -92,11 +108,9 @@ pub fn route(gsi: u32, vector: u8, apic_id: u32) -> bool {
 
 /// Mask a line so a probe or a torn-down driver cannot receive it.
 pub fn mask(gsi: u32) {
-    let max = MAX_GSI.load(Ordering::Acquire);
-    if max == u32::MAX || gsi > max {
+    let Some(entry) = entry_for(gsi) else {
         return;
-    }
-    let entry = IOREDTBL + gsi * 2;
+    };
     let low = read(entry);
     write(entry, low | (1 << 16));
 }

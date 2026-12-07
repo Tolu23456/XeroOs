@@ -86,10 +86,11 @@ that took a `fail` path still exited with status zero, so the monitor reported
   timer interrupt still scans the blocked list; a wheel is a scalability
   improvement, not a correctness requirement.
 - Deferred, and recorded here so they are not mistaken for fixed:
-  - SMP bring-up still hardcodes LAPIC IDs and starts one AP. MADT parsing and
-    a full APIC-ID map are needed before more CPUs can be started.
   - The blocked list is still a global scan on each tick. It is bounded by the
     number of blocked threads, but a deadline wheel would remove the scan.
   - TLB shootdown on unmap is still absent. The current kernel only adds
     mappings for APs before they start; per-page invalidation on a shared
     address space will need an IPI path.
+  - SMP bring-up now discovers APIC IDs and starts every enabled CPU through
+    the MADT (ADR-0024); load balancing and per-CPU run-queue migration remain
+    future work.

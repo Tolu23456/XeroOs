@@ -33,9 +33,9 @@ blocked driver thread.
 - **The self-test uses a self-IPI.** One thread waits on the line; another sends
   the same vector to its own local APIC. This exercises the dispatcher, EOI,
   counter, and wake path without requiring a device or a PCI scan.
-- **QEMU's `0xFEC00000` is a placeholder.** The MADT parser will replace it when
-  ACPI table discovery lands; the rest of the line/capability model does not
-  depend on the address.
+- **The I/O APIC address comes from the MADT.** `acpi` parses the RSDP,
+  RSDT/XSDT, and MADT, and exposes the first I/O APIC's address and GSI base.
+  `0xFEC00000` remains only as a fallback for a machine with no ACPI.
 
 ## Consequences
 

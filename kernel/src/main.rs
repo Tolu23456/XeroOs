@@ -10,6 +10,7 @@ use alloc::sync::Arc;
 #[macro_use]
 mod macros;
 
+mod acpi;
 mod arch;
 mod bench;
 mod cap;
@@ -63,6 +64,18 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     arch::x86_64::gdt::load(0);
 
     memory::init(mbi);
+    if acpi::init(mbi) {
+        print!("  acpi            : ok ({} cpus", acpi::cpu_count());
+        for index in 0..acpi::cpu_count() {
+            print!(", apic {}", acpi::cpu_apic_id(index).unwrap_or(0));
+        }
+        match acpi::ioapic_address() {
+            Some(address) => println!(", ioapic {address:#x})"),
+            None => println!(", no ioapic)"),
+        }
+    } else {
+        println!("  acpi            : not present");
+    }
     domain::init();
     domain::self_test();
     cap::self_test();
