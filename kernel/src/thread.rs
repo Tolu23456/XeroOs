@@ -655,13 +655,18 @@ pub fn schedule() {
         // Install the next thread's address space before the switch. Every full
         // root maps the kernel higher half, so `prev`'s stack stays valid until
         // `switch_context` has moved to `next`'s stack.
+        //
+        // Two domains never share a full root (each owns its own), so an
+        // unchanged root means an unchanged user root too. Skipping the stores
+        // in the common same-domain switch keeps a hot context switch from
+        // writing per-CPU state that is already correct.
         let next_root = (*next).domain.root();
         if next_root != (*prev).domain.root() {
             crate::arch::x86_64::write_cr3(next_root as u64);
+            cpu.kcr3.store(next_root as u64, Ordering::Relaxed);
+            cpu.ucr3
+                .store((*next).domain.user_root() as u64, Ordering::Relaxed);
         }
-        cpu.kcr3.store(next_root as u64, Ordering::Relaxed);
-        cpu.ucr3
-            .store((*next).domain.user_root() as u64, Ordering::Relaxed);
         // A ring-3 entry lands on this thread's own kernel stack.
         if (*next).stack_top != 0 {
             crate::arch::x86_64::gdt::set_rsp0(

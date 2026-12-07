@@ -98,6 +98,12 @@ per-frame ownership state makes a double free a no-op.
   a fixed constant for this stage; a per-domain or per-job thread quota is the
   natural next refinement when the supervisor gains job control.
 - The syscall benchmark is unchanged within noise; the validation lock saving
-  is small compared with the CR3 switches on entry and exit.
+  is small compared with the CR3 switches on entry and exit. The scheduler now
+  skips the per-CPU CR3 field stores when the next thread shares the current
+  full root (two domains never share one, so the user root is unchanged too).
+  Repeated runs varied from about 150 to over 2000 cycles per switch on the
+  same host, so the micro-change is a redundant-work removal, not a measured
+  win; PCID-aware KPTI is the optimization that would actually move the
+  syscall numbers and needs INVPCID-correct flushing.
 - Kernel W^X remains an open hardening item, tracked here so it is not mistaken
   for done.
