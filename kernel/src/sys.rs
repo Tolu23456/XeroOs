@@ -61,6 +61,12 @@ pub const SYS_WAIT: u64 = 15;
 /// Wait for an interrupt: `rdi` IRQ handle, `rsi` timeout in milliseconds
 /// (0 waits forever). Returns the line's interrupt count.
 pub const SYS_IRQ_WAIT: u64 = 16;
+/// Narrow a capability: `rdi` handle, `rsi` requested rights mask. Returns a
+/// fresh handle that shares the original grant's revocation state.
+pub const SYS_ATTENUATE: u64 = 17;
+/// Revoke a capability lineage: `rdi` handle carrying CONTROL. Every handle
+/// derived from the grant, including this one, stops working.
+pub const SYS_REVOKE: u64 = 18;
 
 /// Largest memory object, in pages (4 MiB), so one request cannot exhaust the
 /// allocator.
@@ -80,6 +86,8 @@ static INIT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/init.bin"))
 static IPC_SERVER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ipc_server.bin"));
 static IPC_CLIENT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ipc_client.bin"));
 static SYSBENCH_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sysbench.bin"));
+/// Ring-3 capability attenuation and revocation probe.
+static CAPS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/caps.bin"));
 
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
@@ -87,12 +95,14 @@ static INIT_DONE: AtomicBool = AtomicBool::new(false);
 static IPC_SERVER_DONE: AtomicBool = AtomicBool::new(false);
 static IPC_CLIENT_DONE: AtomicBool = AtomicBool::new(false);
 static SYSBENCH_DONE: AtomicBool = AtomicBool::new(false);
+static CAPS_DONE: AtomicBool = AtomicBool::new(false);
 // A program that takes a `fail` path still exits, so "done" alone is not
 // success. The exit status (rdi) decides whether the monitor may report `ok`.
 static INIT_FAILED: AtomicBool = AtomicBool::new(false);
 static IPC_SERVER_FAILED: AtomicBool = AtomicBool::new(false);
 static IPC_CLIENT_FAILED: AtomicBool = AtomicBool::new(false);
 static SYSBENCH_FAILED: AtomicBool = AtomicBool::new(false);
+static CAPS_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the ring-3 init program exited successfully.
 pub fn init_done() -> bool {
@@ -102,6 +112,11 @@ pub fn init_done() -> bool {
 /// Whether the syscall benchmark completed and reported success.
 pub fn sysbench_done() -> bool {
     SYSBENCH_DONE.load(Ordering::Acquire) && !SYSBENCH_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the ring-3 capability probe exited successfully.
+pub fn caps_done() -> bool {
+    CAPS_DONE.load(Ordering::Acquire) && !CAPS_FAILED.load(Ordering::Acquire)
 }
 
 /// Whether both IPC test programs exited successfully.
@@ -414,7 +429,8 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                                             Err((code, cap)) => {
                                                 // Give the capability back rather
                                                 // than losing it on a bad bind.
-                                                let _ = domain.install_cap(cap.object, cap.rights);
+                                                // Keep its revocation lineage.
+                                                let _ = domain.install(cap);
                                                 code
                                             }
                                         },
@@ -442,7 +458,10 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     Ok(_) => match domain.cap(frame.rdi, Rights::LOOKUP) {
                         Ok(namespace_cap) => match namespace_cap.object.namespace() {
                             Some(namespace) => match namespace.lookup(&name[..len]) {
-                                Some(cap) => match domain.install_cap(cap.object, cap.rights) {
+                                // Installed as-is so the resolved handle shares
+                                // the namespace entry's revocation lineage: a
+                                // later rebind revokes every copy.
+                                Some(cap) => match domain.install(cap) {
                                     Some(handle) => handle,
                                     None => ENOMEM,
                                 },
@@ -515,6 +534,32 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 Err(code) => code,
             };
         }
+        SYS_ATTENUATE => {
+            frame.rax = match Rights::from_mask(frame.rsi) {
+                Some(requested) if !requested.is_empty() => {
+                    match current_domain().cap(frame.rdi, Rights::NONE) {
+                        Ok(cap) => match cap.attenuate(requested) {
+                            Some(narrow) => match current_domain().install(narrow) {
+                                Some(handle) => handle,
+                                None => ENOMEM,
+                            },
+                            None => EACCES,
+                        },
+                        Err(code) => code,
+                    }
+                }
+                _ => EINVAL,
+            };
+        }
+        SYS_REVOKE => {
+            frame.rax = match current_domain().cap(frame.rdi, Rights::CONTROL) {
+                Ok(cap) => {
+                    cap.revoke();
+                    0
+                }
+                Err(code) => code,
+            };
+        }
         SYS_RECV => {
             let domain = current_domain();
             // Validate the destination before dequeuing. A bad buffer must not
@@ -541,7 +586,7 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                             Ok(message) => {
                                 let mut cap_handle = 0;
                                 if let Some(cap) = message.cap {
-                                    match domain.install_cap(cap.object, cap.rights) {
+                                    match domain.install(cap) {
                                         Some(handle) => cap_handle = handle,
                                         // The message is already dequeued, so
                                         // report the failure instead of
@@ -603,6 +648,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     SYSBENCH_DONE.store(true, Ordering::Release);
                     if !success {
                         SYSBENCH_FAILED.store(true, Ordering::Release);
+                    }
+                }
+                "caps" => {
+                    CAPS_DONE.store(true, Ordering::Release);
+                    if !success {
+                        CAPS_FAILED.store(true, Ordering::Release);
                     }
                 }
                 _ => {}
@@ -940,6 +991,11 @@ pub extern "C" fn sysbench(_arg: usize) -> ! {
     run_image(SYSBENCH_IMAGE, 0)
 }
 
+/// Run the capability attenuation and revocation probe.
+pub extern "C" fn caps(_arg: usize) -> ! {
+    run_image(CAPS_IMAGE, 0)
+}
+
 #[no_mangle]
 extern "C" fn ring3_done() -> ! {
     // The domain and its user pages are freed when this thread is reaped.
@@ -959,7 +1015,7 @@ extern "C" fn ring3_done() -> ! {
     let supervised = !current.is_null()
         && unsafe { (*current).process.lock().is_some() }; // SAFETY: current is live.
 
-    if name != "init" && name != "sysbench" && !supervised {
+    if name != "init" && name != "sysbench" && name != "caps" && !supervised {
         assert!(
             PINGS.load(Ordering::Relaxed) >= 2,
             "ring3: SYS_PING did not return to user mode"

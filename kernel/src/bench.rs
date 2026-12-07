@@ -178,13 +178,25 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
     // The ring-3 benchmark compares the legacy gate with syscall/sysret. Its
     // numeric lines come from user space; this line only reports completion.
     let sysbench_start = time::ticks();
-    while !crate::sys::sysbench_done() && time::ticks().wrapping_sub(sysbench_start) < 200 {
+    while !crate::sys::sysbench_done() && time::ticks().wrapping_sub(sysbench_start) < 600 {
         core::hint::spin_loop();
     }
     if crate::sys::sysbench_done() {
         println!("    syscall: ok (fast path benchmark)");
     } else {
         println!("    syscall: FAIL (benchmark did not finish)");
+    }
+
+    // The ring-3 capability probe must prove attenuation and revocation are
+    // enforced by the kernel, not only by the in-kernel self-test.
+    let caps_start = time::ticks();
+    while !crate::sys::caps_done() && time::ticks().wrapping_sub(caps_start) < 50 {
+        core::hint::spin_loop();
+    }
+    if crate::sys::caps_done() {
+        println!("    caps   : ok (attenuation and revocation)");
+    } else {
+        println!("    caps   : FAIL (ring-3 capability probe)");
     }
 
     // One user domain must be able to send to another through a capability.

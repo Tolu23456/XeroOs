@@ -22,7 +22,7 @@ fn main() {
     );
 
     // User programs: flat images linked at the domain's code base.
-    for name in ["init", "ipc_server", "ipc_client", "sysbench"] {
+    for name in ["init", "ipc_server", "ipc_client", "sysbench", "caps"] {
         build_user_image(&cc, &manifest, &out, name);
     }
 
@@ -103,6 +103,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/ipc_server.S");
     println!("cargo:rerun-if-changed=../user/ipc_client.S");
     println!("cargo:rerun-if-changed=../user/sysbench.S");
+    println!("cargo:rerun-if-changed=../user/caps.S");
     println!("cargo:rerun-if-changed=kernel.ld");
 }
 

@@ -143,11 +143,15 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     let sysbench = Arc::new(
         domain::Domain::with_address_space(7, "sysbench", 64, 128).expect("sysbench: address space"),
     );
+    let caps = Arc::new(
+        domain::Domain::with_address_space(8, "caps", 64, 128).expect("caps: address space"),
+    );
     thread::spawn_in(ring3, "ring3", sys::ring3_test, 0);
     thread::spawn_in(ring3_fault, "ring3-fault", sys::ring3_fault, 0);
     thread::spawn_in(ring3_nx, "ring3-nx", sys::ring3_nx, 0);
     thread::spawn_in(init, "init", sys::user_init, 0);
     thread::spawn_in(sysbench, "sysbench", sys::sysbench, 0);
+    thread::spawn_in(caps, "caps", sys::caps, 0);
 
     // Two domains share one endpoint through different capabilities: the
     // server gets RECV, the client gets SEND. Neither can do the other's job.

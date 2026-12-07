@@ -84,7 +84,7 @@ user-space service.
 | `Domain` | An isolated component: address space + handles + namespace |
 
 Objects are referenced only through **handles** in a per-domain table. A handle
-is `generation:16 | index:16` over a 64-entry table; the generation changes
+is `generation:47 | index:16` over a 64-entry table; the generation changes
 whenever a slot is reused, so a stale handle fails instead of aliasing the new
 object. Rights are a bitflag set. There is no global name for an object other
 than the namespace entry that a service chooses to publish.
@@ -326,15 +326,31 @@ mapping for the first virtio driver.
 ## Capabilities and IPC (M5)
 
 - **Handles:** a domain owns a fixed 64-entry table. A handle is
-  `generation:16 | index:16` with a 1-based index; each entry pairs an
-  `Arc<Object>` with a `Rights` mask (`SEND`, `RECV`, `GRANT`, `CONTROL`) and
-  the generation it was issued with. Installing or closing a slot bumps its
-  generation, so a stale handle returns `EBADF` instead of naming a reused
-  slot. A live handle without the requested right returns `EACCES`. There is no
-  global object name.
+  `generation:47 | index:16` with a 1-based index; each entry pairs an
+  `Arc<Object>` with a `Rights` mask (`SEND`, `RECV`, `GRANT`, `CONTROL`, and
+  the memory/namespace/process rights) and the generation it was issued with.
+  Installing or closing a slot bumps its 47-bit generation, so a stale handle
+  returns `EBADF` instead of naming a reused slot; a slot would have to be
+  reused 2^47 times before an old handle could alias. A live handle without the
+  requested right returns `EACCES`. There is no global object name.
+- **Attenuation:** `SYS_ATTENUATE` (17) takes a handle and a rights mask. The
+  kernel rejects undefined bits and an empty mask with `EINVAL`, rejects a
+  request that is not a subset of the handle's own rights with `EACCES`, and
+  installs a new handle carrying only the requested subset. A caller can never
+  use this to add authority it did not already hold.
+- **Revocation:** every capability created by `install_cap` opens a revocation
+  lineage, and attenuation shares that lineage rather than forking a new one.
+  `SYS_REVOKE` (18) requires `CONTROL` and marks the whole lineage revoked, so
+  the caller's own handle, every attenuated child, every handle a receiver
+  installed from a transfer, and every handle resolved from a namespace entry
+  all stop working at once. Revocation is checked in `Cap::allows`, which is
+  the single gateway every syscall and lookup uses, so a revoked handle cannot
+  slip through a path that forgot to check it.
 - **Object lifetime:** closing a handle clears its slot. The object is freed
   when the last `Arc` goes away, which happens when every holding domain has
-  closed it or been destroyed.
+  closed it or been destroyed. Revoking does not by itself close handles or
+  unmap pages; it withdraws authority, which is the separate operation the
+  architecture calls for.
 - **Endpoint:** a bounded queue (default eight messages) of four `u64` words.
   If a receiver is blocked, `send` hands the message directly to that thread and
   wakes it; otherwise it appends to the queue. A full queue blocks the sender,
@@ -438,9 +454,9 @@ mapping for the first virtio driver.
 
 - **Namespace object:** a `Namespace` maps a fixed 32-byte name to a capability.
   It owns a strong reference to every entry, so a name outlives the domain that
-  bound it; a lookup clones the stored capability into the caller's table under
-  a fresh handle. Entries are capped at 64 so one binder cannot grow the table
-  without bound.
+  bound it; a lookup installs a clone of the stored capability under a fresh
+  handle, sharing its revocation lineage. Entries are capped at 64 so one
+  binder cannot grow the table without bound.
 - **Rights:** `BIND` adds or replaces a name; `LOOKUP` resolves one. A bind must
   also hold `GRANT` on the capability, because binding *moves* it into the
   namespace; the binder's handle stops working. A failed bind hands the
@@ -455,9 +471,17 @@ mapping for the first virtio driver.
   bound handle now returns `EBADF`, resolves the name, and sends and receives on
   the resolved handle. The monitor reports `xero: namespace ok`. A kernel
   self-test covers bind, lookup, replace, miss, and the failed-bind hand-back.
-- **Not yet:** names are flat, there is no directory or inheritance, lookup is
-  not attenuated per requester, and a resolved handle cannot be revoked. The
-  supervisor tree, service spawn, and crash-and-restart build on this table.
+- **Revocation:** replacing a name revokes the old lineage before installing the
+  new capability. A handle resolved from the old entry stops working, and
+  `lookup` skips revoked entries, so a service re-registration is a real
+  revocation point rather than a silent second copy.
+- **Proof of attenuation:** a ring-3 `caps` probe creates an endpoint,
+  attenuates it to `SEND`, checks that `RECV` is denied, checks that widening,
+  reserved bits, and an empty mask are refused, then revokes the original grant
+  and checks that both the parent and the attenuated child fail. The monitor
+  reports `caps : ok (attenuation and revocation)`.
+- **Not yet:** names are flat, there is no directory or inheritance, and lookup
+  does not attenuate per requester beyond the rights the entry already holds.
 
 ## Threads and SMP (M3)
 

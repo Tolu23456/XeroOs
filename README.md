@@ -72,6 +72,16 @@ to the server; the sender's handle stops working and the server uses the new
 one. Each side then attempts the operation it was not granted and must see
 `EACCES`.
 
+Handle generations are 47 bits, so a reused slot cannot resurrect an old
+handle. A capability can be narrowed with `SYS_ATTENUATE`: the kernel refuses a
+mask with undefined bits, an empty mask, or any right the source does not hold,
+and installs only the requested subset. Attenuated handles share their parent's
+revocation cell, so `SYS_REVOKE` (which requires `CONTROL`) invalidates the
+original and every derived handle at once, including copies transferred to
+another domain or resolved from a namespace. A ring-3 `caps` probe exercises
+attenuation, widening rejection, reserved bits, and revocation of parent and
+child together.
+
 Domains can also create refcounted memory objects. The client creates a page,
 maps it writable, writes a tag, and transfers the handle; the server maps the
 same object read-only at a different address and reads the tag, so the page is

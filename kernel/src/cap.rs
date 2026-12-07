@@ -11,6 +11,7 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::domain::Domain;
 use crate::ipc::Endpoint;
@@ -56,6 +57,12 @@ impl Rights {
     /// May wait for a `Process` to exit and read its status.
     pub const WAIT: Self = Self(1 << 10);
 
+    /// No rights. Useful for a liveness check on an existing handle.
+    pub const NONE: Self = Self(0);
+
+    /// Every right the kernel defines. A mask with any other bit is rejected.
+    pub const ALL: Self = Self((1 << 11) - 1);
+
     /// Everything an endpoint handle can carry.
     pub const ENDPOINT: Self = Self::SEND
         .union(Self::RECV)
@@ -89,6 +96,26 @@ impl Rights {
 
     pub const fn contains(self, required: Self) -> bool {
         self.0 & required.0 == required.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Build a rights set from a user-supplied mask.
+    ///
+    /// Returns `None` for a mask with bits the kernel does not define, so an
+    /// attenuate request can never smuggle in authority by setting a reserved
+    /// bit and hoping a future kernel interprets it.
+    pub fn from_mask(mask: u64) -> Option<Self> {
+        if mask > u32::MAX as u64 {
+            return None;
+        }
+        let rights = Self(mask as u32);
+        if !Self::ALL.contains(rights) {
+            return None;
+        }
+        Some(rights)
     }
 }
 
@@ -196,7 +223,11 @@ impl Namespace {
             .iter_mut()
             .find(|entry| &entry.name[..entry.len] == name)
         {
-            entry.cap = cap;
+            // Replacing a name revokes the old lineage. Handles already
+            // resolved from that entry stop working, which is what makes a
+            // service re-registration a real revocation point.
+            let old = core::mem::replace(&mut entry.cap, cap);
+            old.revoke();
             return Ok(());
         }
         if entries.len() >= NAMESPACE_CAPACITY {
@@ -221,6 +252,7 @@ impl Namespace {
         entries
             .iter()
             .find(|entry| &entry.name[..entry.len] == name)
+            .filter(|entry| entry.cap.allows(Rights::NONE))
             .map(|entry| entry.cap.clone())
     }
 
@@ -238,6 +270,33 @@ impl Default for Namespace {
 
 /// Deterministic namespace checks: bind, lookup, replace, and miss.
 pub fn self_test() {
+    // A narrowed capability shares its parent's revocation cell. Revoking the
+    // parent must invalidate the child, and an attenuation request that adds a
+    // right must be refused.
+    let broad = Cap::new(
+        Arc::new(Object::Endpoint(Endpoint::new(1))),
+        Rights::SEND | Rights::RECV | Rights::CONTROL,
+    );
+    let narrow = broad
+        .attenuate(Rights::SEND)
+        .expect("caps: attenuation failed");
+    assert!(narrow.allows(Rights::SEND), "caps: narrowed SEND");
+    assert!(!narrow.allows(Rights::RECV), "caps: attenuation widened rights");
+    assert!(
+        broad.attenuate(Rights::MAP).is_none(),
+        "caps: attenuation added a right"
+    );
+    narrow.revoke();
+    assert!(
+        !broad.allows(Rights::NONE),
+        "caps: child revocation missed the parent"
+    );
+    assert!(
+        !narrow.allows(Rights::SEND),
+        "caps: revoked handle still allowed a call"
+    );
+    println!("    caps   : ok");
+
     let namespace = Namespace::new();
     let endpoint = Arc::new(Object::Endpoint(Endpoint::new(1)));
 
@@ -271,6 +330,10 @@ pub fn self_test() {
             .expect("names: relookup")
             .allows(Rights::RECV),
         "names: replaced rights"
+    );
+    assert!(
+        !found.allows(Rights::NONE),
+        "names: handle survived entry replacement"
     );
 
     // A failed bind must hand the capability back, not drop it.
@@ -349,20 +412,74 @@ impl Drop for MemoryObject {
     }
 }
 
+/// Shared revocation state for one grant lineage.
+///
+/// Handles derived by attenuation share the revocation cell. Revoking any one
+/// of them invalidates every handle and future operation in the lineage; the
+/// handles remain in their tables until closed, but `Cap::allows` refuses them.
+struct Revocation {
+    revoked: AtomicBool,
+}
+
+impl Revocation {
+    fn new() -> Self {
+        Self {
+            revoked: AtomicBool::new(false),
+        }
+    }
+
+    fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+
+    fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+}
+
 /// One entry in a domain's handle table.
 #[derive(Clone)]
 pub struct Cap {
     pub object: Arc<Object>,
     pub rights: Rights,
+    revocation: Arc<Revocation>,
 }
 
 impl Cap {
+    /// Create a capability with a fresh revocation lineage.
     pub fn new(object: Arc<Object>, rights: Rights) -> Self {
-        Self { object, rights }
+        Self {
+            object,
+            rights,
+            revocation: Arc::new(Revocation::new()),
+        }
     }
 
-    /// Whether this capability carries every right in `required`.
+    /// Whether this capability currently carries every right in `required`.
+    ///
+    /// A revoked capability allows nothing, including `Rights::NONE`, so the
+    /// same check serves as a liveness test.
     pub fn allows(&self, required: Rights) -> bool {
-        self.rights.contains(required)
+        !self.revocation.is_revoked() && self.rights.contains(required)
+    }
+
+    /// A narrower capability that shares this grant's revocation state.
+    ///
+    /// Returns `None` when the request is not a subset of the current rights or
+    /// the capability has already been revoked.
+    pub fn attenuate(&self, requested: Rights) -> Option<Self> {
+        if !self.allows(requested) {
+            return None;
+        }
+        Some(Self {
+            object: self.object.clone(),
+            rights: requested,
+            revocation: self.revocation.clone(),
+        })
+    }
+
+    /// Invalidate every handle derived from this grant.
+    pub fn revoke(&self) {
+        self.revocation.revoke();
     }
 }

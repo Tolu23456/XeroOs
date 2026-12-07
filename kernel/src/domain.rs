@@ -64,18 +64,20 @@ struct Mapping {
 /// Size of a domain's capability table.
 pub const MAX_HANDLES: usize = 64;
 
-/// Handles are `generation:16 | index:16`, with a 1-based index.
+/// Handles are `generation:47 | index:16` with bit 63 clear, so a handle stays
+/// a positive integer for user code that treats it as signed.
 const HANDLE_INDEX_MASK: u64 = 0xFFFF;
 const HANDLE_GENERATION_SHIFT: u32 = 16;
-/// Generations stay below the sign bit so a handle is always a small positive
-/// integer for user code that treats it as signed.
-const HANDLE_GENERATION_MASK: u16 = 0x7FFF;
+/// Generations stay in the low 47 bits after the shift. A slot would have to be
+/// reused 2^47 times before an old handle could alias, which is beyond the
+/// lifetime of any process this kernel can create.
+const HANDLE_GENERATION_MASK: u64 = (1 << 47) - 1;
 
 struct HandleSlot {
     cap: Option<Cap>,
     /// Bumped whenever the slot is installed or cleared, so a stale handle
     /// cannot alias the next object that reuses the slot.
-    generation: u16,
+    generation: u64,
 }
 
 impl HandleSlot {
@@ -86,7 +88,7 @@ impl HandleSlot {
         }
     }
 
-    fn bump(&mut self) -> u16 {
+    fn bump(&mut self) -> u64 {
         let next = self.generation.wrapping_add(1) & HANDLE_GENERATION_MASK;
         self.generation = if next == 0 { 1 } else { next };
         self.generation
@@ -194,32 +196,40 @@ impl Domain {
 
     /// Split a handle into its 1-based index and generation, or `None` if it
     /// cannot name a slot.
-    fn decode_handle(handle: u64) -> Option<(usize, u16)> {
-        if handle >> 32 != 0 {
+    fn decode_handle(handle: u64) -> Option<(usize, u64)> {
+        if handle >> 63 != 0 {
             return None;
         }
         let index = (handle & HANDLE_INDEX_MASK) as usize;
         if index == 0 || index > MAX_HANDLES {
             return None;
         }
-        Some((index - 1, (handle >> HANDLE_GENERATION_SHIFT) as u16))
+        Some((index - 1, handle >> HANDLE_GENERATION_SHIFT))
     }
 
     /// Put `object` in the first free handle slot with `rights`.
     ///
     /// Returns the handle, or `None` when the table is full.
     pub fn install_cap(&self, object: Arc<crate::cap::Object>, rights: Rights) -> Option<u64> {
-        let mut table = self.handles.lock();
-        for (index, slot) in table.iter_mut().enumerate() {
-            if slot.cap.is_none() {
-                let generation = slot.bump();
-                slot.cap = Some(Cap::new(object, rights));
-                let handle =
-                    ((generation as u64) << HANDLE_GENERATION_SHIFT) | (index as u64 + 1);
-                return Some(handle);
-            }
+        self.install(Cap::new(object, rights))
+    }
+
+    /// Put an existing capability in the first free handle slot.
+    ///
+    /// The capability keeps its revocation lineage, so a transferred or
+    /// namespace-resolved handle is invalidated by revoking the original grant.
+    /// A revoked capability is never installed.
+    pub fn install(&self, cap: Cap) -> Option<u64> {
+        if !cap.allows(Rights::NONE) {
+            return None;
         }
-        None
+        let mut table = self.handles.lock();
+        let index = table.iter().position(|slot| slot.cap.is_none())?;
+        let slot = &mut table[index];
+        let generation = slot.bump();
+        slot.cap = Some(cap);
+        let handle = (generation << HANDLE_GENERATION_SHIFT) | (index as u64 + 1);
+        Some(handle)
     }
 
     /// Look up a handle and require `required` rights.
