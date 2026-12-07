@@ -88,6 +88,9 @@ pub fn init(id: usize) -> &'static PerCpu {
         crate::arch::x86_64::wrmsr(IA32_GS_BASE, cpu as *const PerCpu as u64);
         crate::arch::x86_64::wrmsr(IA32_KERNEL_GS_BASE, 0);
     }
+    // `gs:0` is valid from here on, so the frame allocator can use this CPU's
+    // magazine instead of the global bitmap.
+    crate::memory::enable_local_cache();
     cpu
 }
 

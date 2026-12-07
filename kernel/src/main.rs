@@ -63,6 +63,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     memory::init(mbi);
     domain::init();
     domain::self_test();
+    cap::self_test();
     user::self_test();
 
     // Turn on WP, NX, and (where available) SMEP/SMAP before any user mapping
@@ -80,6 +81,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     arch::x86_64::interrupts::init();
     sys::self_test();
     thread::init();
+    memory::cache_self_test();
     thread::self_test();
     ipc::self_test();
     time::init();

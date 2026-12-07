@@ -111,11 +111,22 @@ than the namespace entry that a service chooses to publish.
 
 ## Memory (M1)
 
-- **Frames:** a bitmap over 4 KiB frames covers up to 4 GiB, but only frames
-  below the 1 GiB direct map are handed out. Frames outside the firmware's
-  available ranges, and everything below the physical end of the kernel image
-  (stage 1, multiboot info, heap, bitmap, page tables), are reserved at boot.
-  Every allocated frame is zeroed through the direct map before it is returned.
+- **Frames:** a bitmap over 4 KiB frames covers the 1 GiB direct map, the only
+  range the kernel can address. Frames outside the firmware's available ranges,
+  and everything below the physical end of the kernel image (stage 1, multiboot
+  info, heap, bitmap, page tables), are reserved at boot. Every allocated frame
+  is zeroed through the direct map before it is returned.
+- **Per-CPU magazines:** each CPU keeps a small stack of free frames in front of
+  the bitmap. Allocation pops from the local magazine and touches the global
+  lock only to refill a batch; a full magazine flushes half back. This removes
+  the single global allocator lock from the per-frame hot path, so a fault or a
+  wake on one CPU does not serialize another CPU's allocation. Before `cpu::init`
+  installs `gs:0`, every allocation goes straight to the bitmap.
+- **Global reserve:** `RESERVE_FRAMES` frames are off-limits to user domains.
+  `Domain::alloc_frame` refuses once the bitmap's free count is at or below the
+  reserve, so the kernel and the supervisor can always allocate even when a
+  workload is consuming frames as fast as it can. The per-domain hard cap
+  remains the primary bound.
 - **Paging:** four-level x86_64 tables. The kernel root lives in `.bss`;
   PML4[511] maps the first 1 GiB at `KERNEL_BASE = 0xFFFFFFFF80000000` with
   2 MiB pages. PML4[0] starts with a bootstrap identity map for the AP
@@ -368,6 +379,31 @@ hard-coded PM timer port, and a deadline queue.
   `xero: channel ok (4 records)`. The kernel only moved a handle and carried a
   notification; the records never pass through it. The ring protocol, and any
   backpressure policy, live entirely in user space.
+
+## Namespaces and the family (M7)
+
+- **Namespace object:** a `Namespace` maps a fixed 32-byte name to a capability.
+  It owns a strong reference to every entry, so a name outlives the domain that
+  bound it; a lookup clones the stored capability into the caller's table under
+  a fresh handle. Entries are capped at 64 so one binder cannot grow the table
+  without bound.
+- **Rights:** `BIND` adds or replaces a name; `LOOKUP` resolves one. A bind must
+  also hold `GRANT` on the capability, because binding *moves* it into the
+  namespace; the binder's handle stops working. A failed bind hands the
+  capability back instead of dropping it.
+- **Cycles:** a namespace may not contain a namespace. A strong self-reference
+  would make the object immortal, so the bind path rejects that object type.
+- **Syscalls:** `SYS_NAMESPACE_CREATE` (11) returns a handle carrying
+  `NAMESPACE` rights; `SYS_BIND` (12) takes a namespace handle, name pointer and
+  length, and a capability handle; `SYS_LOOKUP` (13) takes the same name and
+  returns a fresh handle, or `ENOENT`.
+- **Proof:** `init` creates a namespace, binds an endpoint as `echo`, proves the
+  bound handle now returns `EBADF`, resolves the name, and sends and receives on
+  the resolved handle. The monitor reports `xero: namespace ok`. A kernel
+  self-test covers bind, lookup, replace, miss, and the failed-bind hand-back.
+- **Not yet:** names are flat, there is no directory or inheritance, lookup is
+  not attenuated per requester, and a resolved handle cannot be revoked. The
+  supervisor tree, service spawn, and crash-and-restart build on this table.
 
 ## Threads and SMP (M3)
 

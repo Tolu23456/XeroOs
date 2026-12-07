@@ -448,6 +448,13 @@ impl Domain {
             return alloc_frame();
         }
 
+        // Keep a small global reserve for the kernel and the supervisor. A
+        // domain that has drained every other frame fails here instead of
+        // starving the machinery that would reclaim it.
+        if crate::memory::free_frames() <= crate::memory::RESERVE_FRAMES {
+            return None;
+        }
+
         // Reserve the charge first so concurrent allocators cannot overshoot
         // the hard cap between the check and the increment.
         loop {

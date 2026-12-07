@@ -29,7 +29,8 @@ make test    # boot headless, assert on serial output
 
 ## Current state
 
-**M4 domains, M5 capabilities and IPC, and M6 zero-copy.** Multiboot
+**M4 domains, M5 capabilities and IPC, M6 zero-copy, and the first M7
+increment.** Multiboot
 v1 → long mode, higher-half paging with a 1 GiB direct map, bitmap frame
 allocator, 1 MiB kernel heap, 256-entry IDT, local APIC, one-shot timer,
 preemptive kernel threads with per-CPU round-robin run queues, and a second CPU
@@ -66,7 +67,17 @@ through the kernel. Blocking `send`/`recv` now accept a millisecond deadline and
 return `ETIMEDOUT`, so a stuck peer cannot park a domain forever, and a wake on
 another CPU sends a reschedule IPI instead of waiting for the next tick.
 
+The frame allocator keeps a per-CPU magazine in front of the bitmap, so the
+per-frame path takes no global lock and refills a batch at a time. A reserve of
+frames is off-limits to user domains, so the kernel and supervisor can still act
+when a workload is consuming memory as fast as it can.
+
+A namespace object maps a name to a capability. Binding moves the capability into
+the table; looking the name up clones it into a fresh handle. `init` creates a
+namespace, binds an endpoint as `echo`, proves the bound handle now returns
+`EBADF`, resolves the name, and exchanges a message through the resolved handle.
+
 Boot self-tests cover memory, quotas, domain isolation and teardown, user
 pointer validation, endpoint queue accounting, `int3`, timer delivery,
-preemption, SMP progress, ring-3 entry, NX, fault containment, reaping, and a
-context-switch benchmark.
+preemption, SMP progress, ring-3 entry, NX, fault containment, reaping,
+namespace bind/lookup/replace, and a context-switch benchmark.

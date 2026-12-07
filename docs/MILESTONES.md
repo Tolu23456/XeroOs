@@ -19,11 +19,18 @@ promise; it is an artifact.
 | M11 | Linux | Linux syscall personality, run busybox |
 | M12 | Network | virtio-net driver, TCP/IP server, sockets |
 
-**Status:** M0–M6 are complete. Memory objects map zero-copy into several
-domains, capability handles transfer over endpoints, blocked IPC has deadlines,
-and a user-space ring over a shared page carries bulk records with only a small
-notification through the kernel. A kernel `Channel` object and page-fault demand
-mapping are deferred until a service needs them.
+**Status:** M0–M6 are complete, and M7 has begun. Memory objects map zero-copy
+into several domains, capability handles transfer over endpoints, blocked IPC has
+deadlines, and a user-space ring over a shared page carries bulk records with
+only a small notification through the kernel. A kernel `Channel` object and
+page-fault demand mapping are deferred until a service needs them.
+
+M7 so far: the frame allocator is per-CPU rather than one global lock, with a
+reserve the kernel and supervisor keep. A capability namespace object lets a
+domain bind a capability under a name and resolve it back to a fresh handle, and
+`init` proves create/bind/lookup plus the moved-handle `EBADF`. Still open for
+M7: the supervisor tree, spawning a real service into its own domain, and the
+crash-and-restart demo.
 
 After M12: SMP scaling, IOMMU, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.

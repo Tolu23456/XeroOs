@@ -13,7 +13,7 @@ use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::arch::x86_64::interrupts::InterruptFrame;
-use crate::cap::{MemoryObject, Object, Rights, EACCES, EBADF, ENOMEM};
+use crate::cap::{MemoryObject, Namespace, Object, Rights, EACCES, EBADF, ENOENT, ENOMEM, NAME_MAX};
 use crate::domain::Domain;
 use crate::ipc::{self, Endpoint};
 use crate::user::EINVAL;
@@ -44,6 +44,14 @@ pub const SYS_MEMORY_CREATE: u64 = 8;
 pub const SYS_MAP: u64 = 9;
 /// Remove a shared mapping: `rdi` virtual address, `rsi` pages.
 pub const SYS_UNMAP: u64 = 10;
+/// Create a namespace: returns a handle carrying NAMESPACE rights.
+pub const SYS_NAMESPACE_CREATE: u64 = 11;
+/// Bind a capability under a name: `rdi` namespace handle, `rsi` name pointer,
+/// `rdx` name length, `r10` capability handle (moved into the namespace).
+pub const SYS_BIND: u64 = 12;
+/// Resolve a name: `rdi` namespace handle, `rsi` name pointer, `rdx` length.
+/// Returns a fresh handle carrying the stored rights.
+pub const SYS_LOOKUP: u64 = 13;
 
 /// Largest memory object, in pages (4 MiB), so one request cannot exhaust the
 /// allocator.
@@ -220,6 +228,76 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 0
             } else {
                 EINVAL
+            };
+        }
+        SYS_NAMESPACE_CREATE => {
+            let object = Arc::new(Object::Namespace(Namespace::new()));
+            frame.rax = match current_domain().install_cap(object, Rights::NAMESPACE) {
+                Some(handle) => handle,
+                None => ENOMEM,
+            };
+        }
+        SYS_BIND => {
+            let domain = current_domain();
+            let len = frame.rdx as usize;
+            let mut name = [0u8; NAME_MAX];
+            frame.rax = if len == 0 || len > NAME_MAX {
+                EINVAL
+            } else {
+                match crate::user::copy_from_user(frame.rsi as usize, len, &mut name) {
+                    Ok(_) => match domain.cap(frame.rdi, Rights::BIND) {
+                        Ok(namespace_cap) => match namespace_cap.object.namespace() {
+                            Some(namespace) => {
+                                // A namespace may not contain itself: a strong
+                                // reference in its own table would never drop.
+                                match domain.cap(frame.r10, Rights::GRANT) {
+                                    Ok(peek) if peek.object.namespace().is_some() => EACCES,
+                                    Ok(_) => match domain.take_cap(frame.r10, Rights::GRANT) {
+                                        Ok(cap) => match namespace.bind(&name[..len], cap) {
+                                            Ok(()) => 0,
+                                            Err((code, cap)) => {
+                                                // Give the capability back rather
+                                                // than losing it on a bad bind.
+                                                let _ = domain.install_cap(cap.object, cap.rights);
+                                                code
+                                            }
+                                        },
+                                        Err(code) => code,
+                                    },
+                                    Err(code) => code,
+                                }
+                            }
+                            None => EBADF,
+                        },
+                        Err(code) => code,
+                    },
+                    Err(code) => code,
+                }
+            };
+        }
+        SYS_LOOKUP => {
+            let domain = current_domain();
+            let len = frame.rdx as usize;
+            let mut name = [0u8; NAME_MAX];
+            frame.rax = if len == 0 || len > NAME_MAX {
+                EINVAL
+            } else {
+                match crate::user::copy_from_user(frame.rsi as usize, len, &mut name) {
+                    Ok(_) => match domain.cap(frame.rdi, Rights::LOOKUP) {
+                        Ok(namespace_cap) => match namespace_cap.object.namespace() {
+                            Some(namespace) => match namespace.lookup(&name[..len]) {
+                                Some(cap) => match domain.install_cap(cap.object, cap.rights) {
+                                    Some(handle) => handle,
+                                    None => ENOMEM,
+                                },
+                                None => ENOENT,
+                            },
+                            None => EBADF,
+                        },
+                        Err(code) => code,
+                    },
+                    Err(code) => code,
+                }
             };
         }
         SYS_RECV => {

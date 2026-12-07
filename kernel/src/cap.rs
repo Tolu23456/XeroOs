@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use crate::domain::Domain;
 use crate::ipc::Endpoint;
 use crate::memory::free_frame;
+use crate::sync::SpinLock;
 
 /// Invalid handle.
 pub const EBADF: u64 = u64::MAX - 2;
@@ -24,6 +25,14 @@ pub const EACCES: u64 = u64::MAX - 3;
 pub const ENOMEM: u64 = u64::MAX - 4;
 /// A blocking IPC operation hit its deadline.
 pub const ETIMEDOUT: u64 = u64::MAX - 5;
+/// A namespace has no entry with that name.
+pub const ENOENT: u64 = u64::MAX - 6;
+
+/// Longest name a namespace stores, in bytes.
+pub const NAME_MAX: usize = 32;
+/// Most entries one namespace may hold, so a binder cannot grow it without
+/// bound.
+pub const NAMESPACE_CAPACITY: usize = 64;
 
 /// A set of permissions on an object.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,6 +49,10 @@ impl Rights {
     pub const READ: Self = Self(1 << 5);
     pub const WRITE: Self = Self(1 << 6);
     pub const EXEC: Self = Self(1 << 7);
+    /// May add or replace an entry in a `Namespace`.
+    pub const BIND: Self = Self(1 << 8);
+    /// May resolve an entry in a `Namespace`.
+    pub const LOOKUP: Self = Self(1 << 9);
 
     /// Everything an endpoint handle can carry.
     pub const ENDPOINT: Self = Self::SEND
@@ -52,6 +65,12 @@ impl Rights {
         .union(Self::READ)
         .union(Self::WRITE)
         .union(Self::EXEC)
+        .union(Self::GRANT)
+        .union(Self::CONTROL);
+
+    /// Everything a namespace handle can carry.
+    pub const NAMESPACE: Self = Self::BIND
+        .union(Self::LOOKUP)
         .union(Self::GRANT)
         .union(Self::CONTROL);
 
@@ -79,6 +98,7 @@ impl core::ops::BitOr for Rights {
 pub enum Object {
     Endpoint(Endpoint),
     Memory(MemoryObject),
+    Namespace(Namespace),
 }
 
 impl Object {
@@ -86,7 +106,7 @@ impl Object {
     pub fn endpoint(&self) -> Option<&Endpoint> {
         match self {
             Object::Endpoint(endpoint) => Some(endpoint),
-            Object::Memory(_) => None,
+            Object::Memory(_) | Object::Namespace(_) => None,
         }
     }
 
@@ -94,9 +114,139 @@ impl Object {
     pub fn memory(&self) -> Option<&MemoryObject> {
         match self {
             Object::Memory(memory) => Some(memory),
-            Object::Endpoint(_) => None,
+            Object::Endpoint(_) | Object::Namespace(_) => None,
         }
     }
+
+    /// The namespace behind this object, if it is one.
+    pub fn namespace(&self) -> Option<&Namespace> {
+        match self {
+            Object::Namespace(namespace) => Some(namespace),
+            Object::Endpoint(_) | Object::Memory(_) => None,
+        }
+    }
+}
+
+/// A name-to-capability table.
+///
+/// The namespace owns a strong reference to every capability it holds, so a
+/// name outlives the domain that bound it. Looking a name up clones the stored
+/// capability into the caller's table; the namespace keeps its own reference.
+pub struct Namespace {
+    entries: SpinLock<Vec<NamespaceEntry>>,
+}
+
+struct NamespaceEntry {
+    name: [u8; NAME_MAX],
+    len: usize,
+    cap: Cap,
+}
+
+impl Namespace {
+    pub fn new() -> Self {
+        Self {
+            entries: SpinLock::new(Vec::new()),
+        }
+    }
+
+    /// Add or replace `name`.
+    ///
+    /// On failure the capability is handed back so the caller can keep it; a
+    /// failed bind must never silently drop authority the caller still owns.
+    pub fn bind(&self, name: &[u8], cap: Cap) -> Result<(), (u64, Cap)> {
+        if name.is_empty() || name.len() > NAME_MAX {
+            return Err((crate::user::EINVAL, cap));
+        }
+        let mut entries = self.entries.lock();
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| &entry.name[..entry.len] == name)
+        {
+            entry.cap = cap;
+            return Ok(());
+        }
+        if entries.len() >= NAMESPACE_CAPACITY {
+            return Err((ENOMEM, cap));
+        }
+        let mut stored = [0u8; NAME_MAX];
+        stored[..name.len()].copy_from_slice(name);
+        entries.push(NamespaceEntry {
+            name: stored,
+            len: name.len(),
+            cap,
+        });
+        Ok(())
+    }
+
+    /// Clone the capability stored under `name`.
+    pub fn lookup(&self, name: &[u8]) -> Option<Cap> {
+        if name.is_empty() || name.len() > NAME_MAX {
+            return None;
+        }
+        let entries = self.entries.lock();
+        entries
+            .iter()
+            .find(|entry| &entry.name[..entry.len] == name)
+            .map(|entry| entry.cap.clone())
+    }
+
+    /// Number of names currently bound.
+    pub fn len(&self) -> usize {
+        self.entries.lock().len()
+    }
+}
+
+impl Default for Namespace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Deterministic namespace checks: bind, lookup, replace, and miss.
+pub fn self_test() {
+    let namespace = Namespace::new();
+    let endpoint = Arc::new(Object::Endpoint(Endpoint::new(1)));
+
+    assert!(
+        namespace
+            .bind(b"service", Cap::new(endpoint.clone(), Rights::SEND))
+            .is_ok(),
+        "names: bind"
+    );
+    assert_eq!(namespace.len(), 1, "names: length after bind");
+
+    let found = namespace.lookup(b"service").expect("names: lookup");
+    assert!(found.allows(Rights::SEND), "names: stored rights");
+
+    assert!(
+        namespace.lookup(b"missing").is_none(),
+        "names: missing name resolved"
+    );
+
+    // Replacing a name swaps the capability instead of adding a second entry.
+    assert!(
+        namespace
+            .bind(b"service", Cap::new(endpoint, Rights::RECV))
+            .is_ok(),
+        "names: replace"
+    );
+    assert_eq!(namespace.len(), 1, "names: length after replace");
+    assert!(
+        namespace
+            .lookup(b"service")
+            .expect("names: relookup")
+            .allows(Rights::RECV),
+        "names: replaced rights"
+    );
+
+    // A failed bind must hand the capability back, not drop it.
+    let oversized = [b'x'; NAME_MAX + 1];
+    match namespace.bind(&oversized, Cap::new(Arc::new(Object::Endpoint(Endpoint::new(1))), Rights::SEND)) {
+        Err((_, cap)) => assert!(cap.allows(Rights::SEND), "names: lost cap on failed bind"),
+        Ok(()) => panic!("names: oversized name accepted"),
+    }
+
+    println!("    names  : ok");
 }
 
 /// Refcounted physical pages that can be mapped zero-copy into many domains.

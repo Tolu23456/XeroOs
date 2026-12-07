@@ -6,7 +6,10 @@ mod frame;
 mod heap;
 mod paging;
 
-pub use frame::{alloc_frame, free_frame, kernel_end, reserve, stats};
+pub use frame::{
+    alloc_frame, cache_self_test, enable_local_cache, free_frame, free_frames, kernel_end, reserve,
+    stats, RESERVE_FRAMES,
+};
 pub use paging::{
     copy_entry, create_root, drop_identity, map_kernel_trampoline, map_page, map_page_in,
     map_pages, pml4_phys, translate, translate_flags_in, translate_in, unmap_page, unmap_page_in,
