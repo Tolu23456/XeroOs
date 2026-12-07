@@ -53,6 +53,8 @@ impl Rights {
     pub const BIND: Self = Self(1 << 8);
     /// May resolve an entry in a `Namespace`.
     pub const LOOKUP: Self = Self(1 << 9);
+    /// May wait for a `Process` to exit and read its status.
+    pub const WAIT: Self = Self(1 << 10);
 
     /// Everything an endpoint handle can carry.
     pub const ENDPOINT: Self = Self::SEND
@@ -73,6 +75,9 @@ impl Rights {
         .union(Self::LOOKUP)
         .union(Self::GRANT)
         .union(Self::CONTROL);
+
+    /// Everything a process handle can carry.
+    pub const PROCESS: Self = Self::WAIT.union(Self::GRANT).union(Self::CONTROL);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -102,6 +107,8 @@ pub enum Object {
     /// when the last handle closed, leaving user PTEs pointing at freed frames.
     Memory(Arc<MemoryObject>),
     Namespace(Namespace),
+    /// A running or finished child process. The parent uses `SYS_WAIT` on it.
+    Process(Arc<crate::process::Process>),
 }
 
 impl Object {
@@ -109,7 +116,7 @@ impl Object {
     pub fn endpoint(&self) -> Option<&Endpoint> {
         match self {
             Object::Endpoint(endpoint) => Some(endpoint),
-            Object::Memory(_) | Object::Namespace(_) => None,
+            _ => None,
         }
     }
 
@@ -117,7 +124,7 @@ impl Object {
     pub fn memory(&self) -> Option<&Arc<MemoryObject>> {
         match self {
             Object::Memory(memory) => Some(memory),
-            Object::Endpoint(_) | Object::Namespace(_) => None,
+            _ => None,
         }
     }
 
@@ -125,7 +132,15 @@ impl Object {
     pub fn namespace(&self) -> Option<&Namespace> {
         match self {
             Object::Namespace(namespace) => Some(namespace),
-            Object::Endpoint(_) | Object::Memory(_) => None,
+            _ => None,
+        }
+    }
+
+    /// The process behind this object, if it is one.
+    pub fn process(&self) -> Option<&Arc<crate::process::Process>> {
+        match self {
+            Object::Process(process) => Some(process),
+            _ => None,
         }
     }
 }

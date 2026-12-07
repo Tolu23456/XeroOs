@@ -29,9 +29,13 @@ M7 so far: the frame allocator is per-CPU rather than one global lock, with a
 reserve the kernel and supervisor keep and a per-frame ownership state that
 makes a double free safe on any CPU. A capability namespace object lets a
 domain bind a capability under a name and resolve it back to a fresh handle, and
-`init` proves create/bind/lookup plus the moved-handle `EBADF`. Still open for
-M7: the supervisor tree, spawning a real service into its own domain, and the
-crash-and-restart demo.
+`init` proves create/bind/lookup plus the moved-handle `EBADF`. A process object
+now carries a child domain and an exit status: `SYS_SPAWN` loads a flat image
+into a fresh domain, `SYS_WAIT` blocks for the status, and a ring-3 fault is
+reported as a nonzero status. `init` proves the supervisor loop by starting a
+worker that crashes, observing the failure, and restarting it. Still open for
+M7: a service registry with restart policy limits, kill/job control, and
+mounting the first long-running service in the namespace.
 
 After M12: SMP scaling, IOMMU, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.

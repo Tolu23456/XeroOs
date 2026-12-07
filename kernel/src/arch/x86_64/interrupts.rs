@@ -204,6 +204,9 @@ fn fatal_exception(frame: &InterruptFrame, vector: u64) -> ! {
             "xero: user fault: {name} (vector {vector}) at rip={:#x} cr2={:#x}, killing thread\n",
             frame.rip, cr2,
         ));
+        // A supervised child reports the fault as a nonzero status so its
+        // parent can distinguish a crash from a clean exit and restart it.
+        crate::process::exit_current(crate::process::FAULT_STATUS_BASE + vector);
         crate::thread::exit();
     }
 

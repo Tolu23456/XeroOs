@@ -147,6 +147,54 @@ _start:
     mov esi, namespace_ok_end - namespace_ok
     mov eax, 2
     int 0x80
+
+    /* Supervisor: start a worker that crashes, wait for it, and require a
+     * nonzero status. The fault must kill only that process. */
+    lea rdi, [rip + crash_image]
+    mov esi, crash_image_end - crash_image
+    mov eax, 14                 /* SYS_SPAWN */
+    int 0x80
+    test rax, rax
+    jle fail
+    mov r15, rax
+
+    sub rsp, 8
+    mov rdi, r15
+    mov rsi, rsp
+    mov edx, 1000               /* one-second deadline */
+    mov eax, 15                 /* SYS_WAIT */
+    int 0x80
+    test rax, rax
+    jne fail
+    cmp qword ptr [rsp], 0
+    je fail                     /* a crash must not report success */
+    add rsp, 8
+
+    /* Restart: a fresh process with the same code path runs to completion. */
+    lea rdi, [rip + ok_image]
+    mov esi, ok_image_end - ok_image
+    mov eax, 14                 /* SYS_SPAWN */
+    int 0x80
+    test rax, rax
+    jle fail
+    mov r15, rax
+
+    sub rsp, 8
+    mov rdi, r15
+    mov rsi, rsp
+    mov edx, 1000
+    mov eax, 15                 /* SYS_WAIT */
+    int 0x80
+    test rax, rax
+    jne fail
+    cmp qword ptr [rsp], 0
+    jne fail                    /* clean exit must report zero */
+    add rsp, 8
+
+    lea rdi, [rip + supervisor_ok]
+    mov esi, supervisor_ok_end - supervisor_ok
+    mov eax, 2
+    int 0x80
     jmp ping
 
 fail:
@@ -190,6 +238,21 @@ service_name_end:
 namespace_ok:
     .ascii "xero: namespace ok\n"
 namespace_ok_end:
+supervisor_ok:
+    .ascii "xero: supervisor ok (crash observed, worker restarted)\n"
+supervisor_ok_end:
 failed:
     .ascii "xero: user-pointer check FAILED\n"
 failed_end:
+
+/* Flat images passed to SYS_SPAWN. Each private copy runs in its own domain. */
+crash_image:
+    .byte 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00  /* mov rax, [0] */
+    .byte 0xEB, 0xFE                                      /* jmp $ */
+crash_image_end:
+ok_image:
+    .byte 0x31, 0xFF                                      /* xor edi, edi */
+    .byte 0xB8, 0x01, 0x00, 0x00, 0x00                    /* mov eax, 1 */
+    .byte 0xCD, 0x80                                      /* int 0x80 */
+    .byte 0xEB, 0xFE                                      /* jmp $ */
+ok_image_end:

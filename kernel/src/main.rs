@@ -18,6 +18,7 @@ mod cpu;
 mod domain;
 mod ipc;
 mod memory;
+mod process;
 mod smp;
 mod sync;
 mod sys;
@@ -64,6 +65,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     domain::init();
     domain::self_test();
     cap::self_test();
+    process::self_test();
     user::self_test();
 
     // Turn on WP, NX, and (where available) SMEP/SMAP before any user mapping

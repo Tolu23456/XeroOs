@@ -56,6 +56,9 @@ pub struct Thread {
     deadline: AtomicU64,
     /// Set when a deadline expired and woke this thread.
     timed_out: AtomicBool,
+    /// The supervised process this thread belongs to, if any. `SYS_EXIT` and
+    /// the fault path record the status through it.
+    pub process: SpinLock<Option<Arc<crate::process::Process>>>,
 }
 
 // SAFETY: a `Thread` is owned by exactly one CPU at a time. The scheduler
@@ -80,6 +83,7 @@ fn create(
     name: &'static str,
     entry: extern "C" fn(usize) -> !,
     arg: usize,
+    process: Option<Arc<crate::process::Process>>,
 ) -> *mut Thread {
     let layout = Layout::from_size_align(STACK_SIZE, 16).expect("invalid stack layout");
     // SAFETY: the layout has a non-zero size.
@@ -103,6 +107,7 @@ fn create(
         ipc: SpinLock::new(None),
         deadline: AtomicU64::new(0),
         timed_out: AtomicBool::new(false),
+        process: SpinLock::new(process),
     });
 
     LIVE.fetch_add(1, Ordering::Relaxed);
@@ -154,7 +159,7 @@ fn reap_pending() {
 /// Deterministic check of the free path, run once before the scheduler starts.
 pub fn self_test() {
     let before = live_count();
-    let thread = create(0, domain::kernel(), "reap-test", idle_entry, 0);
+    let thread = create(0, domain::kernel(), "reap-test", idle_entry, 0, None);
     assert_eq!(live_count(), before + 1, "teardown: create did not count");
     // SAFETY: the thread was never scheduled, so nothing runs on its stack.
     unsafe { reap(thread) };
@@ -184,11 +189,12 @@ pub fn init() {
         ipc: SpinLock::new(None),
         deadline: AtomicU64::new(0),
         timed_out: AtomicBool::new(false),
+        process: SpinLock::new(None),
     });
     LIVE.fetch_add(1, Ordering::Relaxed);
     cpu.current.store(Box::into_raw(boot), Ordering::Relaxed);
 
-    let idle = create(0, domain::kernel(), "idle", idle_entry, 0);
+    let idle = create(0, domain::kernel(), "idle", idle_entry, 0, None);
     cpu.idle.store(idle, Ordering::Relaxed);
 }
 
@@ -196,7 +202,7 @@ pub fn init() {
 /// installed this CPU's GS base.
 pub fn init_cpu(cpu_id: usize) {
     let cpu = cpu::by_id(cpu_id);
-    let idle = create(cpu_id, domain::kernel(), "idle", idle_entry, 0);
+    let idle = create(cpu_id, domain::kernel(), "idle", idle_entry, 0, None);
     cpu.idle.store(idle, Ordering::Relaxed);
 }
 
@@ -234,7 +240,37 @@ pub fn spawn_on(
     entry: extern "C" fn(usize) -> !,
     arg: usize,
 ) -> *mut Thread {
-    let thread = create(cpu_id, domain, name, entry, arg);
+    spawn_on_process(cpu_id, domain, name, entry, arg, None)
+}
+
+/// Spawn a thread that records its exit status in `process`.
+pub fn spawn_in_process(
+    domain: Arc<Domain>,
+    name: &'static str,
+    entry: extern "C" fn(usize) -> !,
+    arg: usize,
+    process: Arc<crate::process::Process>,
+) -> *mut Thread {
+    let cpu = cpu::current();
+    spawn_on_process(
+        cpu.id.load(Ordering::Relaxed) as usize,
+        domain,
+        name,
+        entry,
+        arg,
+        Some(process),
+    )
+}
+
+fn spawn_on_process(
+    cpu_id: usize,
+    domain: Arc<Domain>,
+    name: &'static str,
+    entry: extern "C" fn(usize) -> !,
+    arg: usize,
+    process: Option<Arc<crate::process::Process>>,
+) -> *mut Thread {
+    let thread = create(cpu_id, domain, name, entry, arg, process);
     cpu::by_id(cpu_id)
         .run_queue
         .lock()

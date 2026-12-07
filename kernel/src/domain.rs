@@ -20,6 +20,15 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::cap::{Cap, MemoryObject, Rights, EACCES, EBADF};
+
+/// Domain IDs handed to processes created after boot. The early test domains
+/// use small IDs, so starting at 100 keeps a spawned service unambiguous.
+static NEXT_DOMAIN_ID: AtomicU64 = AtomicU64::new(100);
+
+/// Allocate a domain ID for a new process.
+pub fn next_id() -> u64 {
+    NEXT_DOMAIN_ID.fetch_add(1, Ordering::Relaxed)
+}
 use crate::memory::{
     alloc_frame, copy_entry, create_root, free_frame, map_kernel_trampoline, map_page_in,
     pml4_phys, translate_in, unmap_page_in, unmap_page_in_domain, USER, WRITABLE, NX,

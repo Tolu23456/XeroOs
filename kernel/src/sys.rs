@@ -52,10 +52,21 @@ pub const SYS_BIND: u64 = 12;
 /// Resolve a name: `rdi` namespace handle, `rsi` name pointer, `rdx` length.
 /// Returns a fresh handle carrying the stored rights.
 pub const SYS_LOOKUP: u64 = 13;
+/// Create a process from a flat image: `rdi` image pointer, `rsi` byte length.
+/// Returns a process handle carrying WAIT|GRANT|CONTROL.
+pub const SYS_SPAWN: u64 = 14;
+/// Wait for a process: `rdi` process handle, `rsi` user pointer to a `u64`
+/// status, `rdx` timeout in milliseconds (0 waits forever).
+pub const SYS_WAIT: u64 = 15;
 
 /// Largest memory object, in pages (4 MiB), so one request cannot exhaust the
 /// allocator.
 const MAX_MEMORY_PAGES: usize = 1024;
+/// Largest process image accepted by `SYS_SPAWN` (64 KiB).
+const MAX_IMAGE_BYTES: usize = 64 * 1024;
+/// Frames a spawned service may hold before it must free something.
+const CHILD_SOFT_FRAMES: usize = 64;
+const CHILD_HARD_FRAMES: usize = 256;
 
 const CODE_VIRT: usize = 0x40_0000;
 const STACK_VIRT: usize = 0x80_0000;
@@ -317,6 +328,49 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 }
             };
         }
+        SYS_SPAWN => {
+            let len = frame.rsi as usize;
+            frame.rax = if len == 0 || len > MAX_IMAGE_BYTES {
+                EINVAL
+            } else {
+                let mut image = alloc::vec![0u8; len];
+                match crate::user::copy_from_user(frame.rdi as usize, len, &mut image) {
+                    Ok(_) => match spawn_image(&image) {
+                        Ok(handle) => handle,
+                        Err(code) => code,
+                    },
+                    Err(code) => code,
+                }
+            };
+        }
+        SYS_WAIT => {
+            let domain = current_domain();
+            let status_ptr = frame.rsi as usize;
+            frame.rax = match crate::user::validate_in(domain, status_ptr, 8, true) {
+                Err(code) => code,
+                Ok(()) => match domain.cap(frame.rdi, Rights::WAIT) {
+                    Ok(cap) => match cap.object.process() {
+                        Some(process) => {
+                            let deadline = crate::thread::deadline_after_ms(frame.rdx);
+                            match process.wait(deadline) {
+                                Ok(status) => {
+                                    match crate::user::copy_to_user(
+                                        status_ptr,
+                                        &status.to_le_bytes(),
+                                    ) {
+                                        Ok(()) => 0,
+                                        Err(code) => code,
+                                    }
+                                }
+                                Err(code) => code,
+                            }
+                        }
+                        None => EBADF,
+                    },
+                    Err(code) => code,
+                },
+            };
+        }
         SYS_RECV => {
             let domain = current_domain();
             // Validate the destination before dequeuing. A bad buffer must not
@@ -377,9 +431,10 @@ pub fn dispatch(frame: &mut InterruptFrame) {
         }
         SYS_EXIT => {
             RING3_OK.store(true, Ordering::Release);
-            // rdi is the exit status: zero is success. The named test programs
-            // use it so a failed assertion cannot be reported as a pass.
+            // rdi is the exit status: zero is success. A supervised child
+            // records it on its process so a waiting parent sees it.
             let success = frame.rdi == 0;
+            crate::process::exit_current(frame.rdi);
             // SAFETY: the current thread owns its domain for its lifetime.
             match unsafe { (*crate::thread::current_domain_ptr()).name } {
                 "init" => {
@@ -624,6 +679,75 @@ fn run_image(image: &[u8], arg: usize) -> ! {
     enter_user(CODE_VIRT, STACK_VIRT + 2 * 4096 - 16, arg)
 }
 
+/// Copy a flat image into fresh code frames and give the child a stack.
+fn prepare_child(domain: &Domain, image: &[u8]) -> bool {
+    let pages = image.len().div_ceil(4096);
+    let Some(frames) = domain.map_region(CODE_VIRT, pages, 0, true) else {
+        return false;
+    };
+    for (i, &frame) in frames.iter().enumerate() {
+        let start = i * 4096;
+        let end = (start + 4096).min(image.len());
+        if start >= end {
+            break;
+        }
+        // SAFETY: the frame belongs to the child and is reachable through the
+        // direct map while this kernel thread runs on the full root.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                image.as_ptr().add(start),
+                crate::memory::phys_to_virt(frame) as *mut u8,
+                end - start,
+            );
+        }
+    }
+    domain
+        .map_region(
+            STACK_VIRT,
+            2,
+            crate::memory::WRITABLE | crate::memory::NX,
+            true,
+        )
+        .is_some()
+}
+
+/// Create a child domain, install its process handle in the caller, then start
+/// the child at `CODE_VIRT` in ring 3.
+fn spawn_image(image: &[u8]) -> Result<u64, u64> {
+    if image.is_empty() || image.len() > MAX_IMAGE_BYTES {
+        return Err(EINVAL);
+    }
+
+    let parent = current_domain();
+    let id = crate::domain::next_id();
+    let child = Arc::new(
+        Domain::with_address_space(id, "service", CHILD_SOFT_FRAMES, CHILD_HARD_FRAMES)
+            .ok_or(ENOMEM)?,
+    );
+    let process = crate::process::Process::new(&child);
+
+    // Reserve the handle before the child can run. A full table must fail the
+    // spawn, not leave a live process that no one can wait for.
+    let object = Arc::new(Object::Process(process.clone()));
+    let handle = parent
+        .install_cap(object, Rights::PROCESS)
+        .ok_or(ENOMEM)?;
+
+    if !prepare_child(&child, image) {
+        parent.close_cap(handle);
+        return Err(ENOMEM);
+    }
+
+    crate::thread::spawn_in_process(child, "service", child_entry, 0, process);
+    Ok(handle)
+}
+
+/// Entry point for a spawned process. The image was copied to `CODE_VIRT` and
+/// the stack mapped before this thread was enqueued.
+extern "C" fn child_entry(_arg: usize) -> ! {
+    enter_user(CODE_VIRT, STACK_VIRT + 2 * 4096 - 16, 0)
+}
+
 /// Load the embedded init image and run it in ring 3.
 pub extern "C" fn user_init(_arg: usize) -> ! {
     run_image(INIT_IMAGE, 0)
@@ -650,7 +774,15 @@ extern "C" fn ring3_done() -> ! {
     let domain = crate::thread::current_domain_ptr();
     // SAFETY: the current thread owns this domain for its whole lifetime.
     let name = unsafe { (*domain).name };
-    if name != "init" {
+
+    // A spawned service is not one of the embedded ring-3 probes. Its parent
+    // observes the exit through SYS_WAIT, so it must not assert the probe's
+    // ping count or print a `ring3 : ok` line.
+    let current = crate::thread::current();
+    let supervised = !current.is_null()
+        && unsafe { (*current).process.lock().is_some() }; // SAFETY: current is live.
+
+    if name != "init" && !supervised {
         assert!(
             PINGS.load(Ordering::Relaxed) >= 2,
             "ring3: SYS_PING did not return to user mode"

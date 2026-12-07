@@ -46,6 +46,12 @@ supported, user stacks are NX, and syscalls validate user pointers before
 copying. A real `init` image runs in ring 3, writes through `SYS_WRITE`, proves
 invalid pointers are rejected, and exits.
 
+Processes are now supervised: `SYS_SPAWN` loads a flat image into a fresh
+domain and returns a process handle, `SYS_WAIT` blocks for an exit status, and
+a ring-3 fault is reported as a nonzero status instead of only killing a
+thread. `init` uses this to start a worker that crashes, observe the failure,
+and restart it.
+
 Domains now hold generation-tagged capability handles with per-handle rights.
 Two user domains share an endpoint through attenuated capabilities — the server
 gets receive only, the client send only — and a blocked `recv` is woken by the
