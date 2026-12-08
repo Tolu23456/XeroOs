@@ -63,6 +63,72 @@ impl Bar {
     }
 }
 
+/// One vendor-specific capability of a virtio function.
+///
+/// Modern virtio-pci locates its register blocks through the PCI capability
+/// list instead of fixed offsets: `bar` and `offset` place the block inside a
+/// BAR the driver already maps, and the notify block adds a per-queue
+/// multiplier. Parsing this keeps the driver portable across functions that
+/// pack the blocks differently.
+#[derive(Clone, Copy)]
+pub struct VirtioCap {
+    pub config_type: u8,
+    pub bar: u8,
+    pub offset: u32,
+    pub length: u32,
+    /// Doorbell stride, meaningful only for the notify capability.
+    pub multiplier: u32,
+}
+
+impl VirtioCap {
+    pub const EMPTY: Self = Self {
+        config_type: 0,
+        bar: 0,
+        offset: 0,
+        length: 0,
+        multiplier: 0,
+    };
+}
+
+/// Configuration types defined by the virtio PCI specification.
+pub const VIRTIO_CAP_COMMON: u8 = 1;
+pub const VIRTIO_CAP_NOTIFY: u8 = 2;
+pub const VIRTIO_CAP_ISR: u8 = 3;
+pub const VIRTIO_CAP_DEVICE: u8 = 4;
+
+pub const MAX_VIRTIO_CAPS: usize = 8;
+
+/// The virtio capabilities found on one function, in list order.
+#[derive(Clone, Copy)]
+pub struct VirtioCaps {
+    caps: [VirtioCap; MAX_VIRTIO_CAPS],
+    count: u8,
+}
+
+impl VirtioCaps {
+    pub const EMPTY: Self = Self {
+        caps: [VirtioCap::EMPTY; MAX_VIRTIO_CAPS],
+        count: 0,
+    };
+
+    pub fn iter(&self) -> impl Iterator<Item = &VirtioCap> {
+        self.caps[..self.count as usize].iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// First capability of `config_type`, if present.
+    pub fn find(&self, config_type: u8) -> Option<VirtioCap> {
+        self.iter().copied().find(|cap| cap.config_type == config_type)
+    }
+}
+
 /// One function's configuration header.
 #[derive(Clone, Copy)]
 pub struct Device {
@@ -318,6 +384,64 @@ pub fn find(vendor: u16, device: u16) -> Option<Device> {
         .find(|entry| entry.vendor == vendor && entry.id == device)
 }
 
+/// Walk the PCI capability list of `address` and collect virtio vendor
+/// capabilities.
+///
+/// The list is bounded and each entry is bounds-checked before its fields are
+/// read, so a malformed device cannot make discovery read outside the
+/// configuration page or loop forever.
+pub fn virtio_caps(address: u16) -> Option<VirtioCaps> {
+    let (ecam, _, start, end) = crate::acpi::pcie_ecam()?;
+    with_config_mut(ecam, start, end, address, read_virtio_caps)
+}
+
+fn read_virtio_caps(cfg: &mut [u8]) -> VirtioCaps {
+    let mut caps = VirtioCaps::EMPTY;
+    // Status bit 4 says the capability list is valid. A function without it
+    // simply yields no capabilities.
+    if cfg[0x06] & 0x10 == 0 {
+        return caps;
+    }
+    let mut pointer = (cfg[0x34] & 0xFC) as usize;
+    let mut visited = 0;
+    while pointer >= 0x40 && pointer + 4 <= cfg.len() && visited < 48 {
+        visited += 1;
+        let id = cfg[pointer];
+        let next = (cfg[pointer + 1] & 0xFC) as usize;
+        let length = cfg[pointer + 2] as usize;
+
+        // Vendor-specific capability: the virtio header is 16 bytes, and the
+        // notify type adds a 4-byte multiplier.
+        if id == 0x09 && length >= 16 && pointer + 16 <= cfg.len() {
+            let config_type = cfg[pointer + 3];
+            let bar = cfg[pointer + 4];
+            let offset = u32_at(cfg, pointer + 8);
+            let cap_length = u32_at(cfg, pointer + 12);
+            let multiplier = if config_type == VIRTIO_CAP_NOTIFY && length >= 20 {
+                u32_at(cfg, pointer + 16)
+            } else {
+                0
+            };
+            if (caps.count as usize) < MAX_VIRTIO_CAPS {
+                caps.caps[caps.count as usize] = VirtioCap {
+                    config_type,
+                    bar,
+                    offset,
+                    length: cap_length,
+                    multiplier,
+                };
+                caps.count += 1;
+            }
+        }
+
+        if next == 0 || next == pointer {
+            break;
+        }
+        pointer = next;
+    }
+    caps
+}
+
 /// Physical ECAM base and the bus range it covers.
 pub fn ecam() -> Option<(usize, u8, u8)> {
     crate::acpi::pcie_ecam().map(|(base, _, start, end)| (base, start, end))
@@ -382,9 +506,21 @@ pub fn self_test() -> bool {
     // receive, and print the BAR it may map. This is the bridge between the
     // scan and `SYS_MMIO_MAP`; the ring-3 probe exercises the mapping itself
     // with a synthetic page so the test machine needs no virtio device.
-    if let Some(virtio) = find_virtio() {
-        let grant = crate::device::DeviceGrant::from_pci(&virtio);
-        if let Some(bar) = (0..6).find_map(|i| grant.bar(i)) {
+    let virtio = find_virtio();
+    let caps = virtio.and_then(|device| virtio_caps(device.address));
+
+    if let Some(device) = virtio {
+        let grant = crate::device::DeviceGrant::from_pci(&device);
+        // A modern function can also expose a legacy or MSI-X BAR, so the BAR
+        // to print is the one the common capability names, not merely the
+        // first memory BAR in the header.
+        let bar = caps
+            .and_then(|caps| caps.find(VIRTIO_CAP_COMMON))
+            .map(|cap| cap.bar as usize)
+            .filter(|&index| index < 6)
+            .and_then(|index| grant.bar(index))
+            .or_else(|| (0..6).find_map(|i| grant.bar(i)));
+        if let Some(bar) = bar {
             println!(
                 "  pci mmio        : ok (virtio {:02x}:{:02x}.{} {:04x}:{:04x} class {:06x} bar {:#x}+{:#x}{}{} irq {}/{})",
                 (grant.address >> 8) as u8,
@@ -402,6 +538,68 @@ pub fn self_test() -> bool {
             );
         }
     }
+
+    // Modern virtio-pci puts its register blocks wherever the capability list
+    // says. Require the four blocks a driver needs, and require each to fit in
+    // the BAR it names, before a driver is ever handed the function.
+    if let Some(device) = virtio {
+        let Some(caps) = caps else {
+            println!("  pci virtio      : FAIL (no capability list)");
+            return false;
+        };
+        let common = caps.find(VIRTIO_CAP_COMMON);
+        let notify = caps.find(VIRTIO_CAP_NOTIFY);
+        let isr = caps.find(VIRTIO_CAP_ISR);
+        let device_cfg = caps.find(VIRTIO_CAP_DEVICE);
+        let mut ok = common.is_some() && notify.is_some() && isr.is_some() && device_cfg.is_some();
+        for cap in caps.iter() {
+            // Only the four region capabilities name a BAR. The PCI-config
+            // capability (type 5) has no region, and unknown types are ignored
+            // so a newer function does not fail discovery.
+            if !(VIRTIO_CAP_COMMON..=VIRTIO_CAP_DEVICE).contains(&cap.config_type) {
+                continue;
+            }
+            if cap.bar as usize >= 6 {
+                ok = false;
+                continue;
+            }
+            let bar = device.mmio[cap.bar as usize];
+            if !bar.is_mmio() {
+                ok = false;
+            }
+            let fits = (cap.offset as u64)
+                .checked_add(cap.length as u64)
+                .is_some_and(|end| end <= bar.size);
+            if !fits {
+                ok = false;
+            }
+        }
+        if notify.is_some_and(|cap| cap.multiplier == 0) {
+            ok = false;
+        }
+        if !ok {
+            println!("  pci virtio      : FAIL (bad capabilities)");
+            return false;
+        }
+        let (common, notify, isr, device_cfg) = (
+            common.unwrap(),
+            notify.unwrap(),
+            isr.unwrap(),
+            device_cfg.unwrap(),
+        );
+        println!(
+            "  pci virtio      : ok ({} caps, common bar{}+{:#x}, notify x{}, isr bar{}+{:#x}, device bar{}+{:#x})",
+            caps.len(),
+            common.bar,
+            common.offset,
+            notify.multiplier,
+            isr.bar,
+            isr.offset,
+            device_cfg.bar,
+            device_cfg.offset
+        );
+    }
+
     true
 }
 
