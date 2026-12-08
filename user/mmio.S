@@ -56,7 +56,7 @@ irq_retry:
     syscall
     test rax, rax
     jg irq_ok
-    cmp rax, -5                 /* ETIMEDOUT: the firer may still be running */
+    cmp rax, -6                 /* ETIMEDOUT: the firer may still be running */
     jne fail
     dec ebx
     jnz irq_retry

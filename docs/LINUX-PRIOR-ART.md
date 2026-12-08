@@ -104,8 +104,9 @@ needed (DMA, huge pages), port the *algorithm* of `find_next_zero_bit` and
 
 These are GPL-2.0 and are prior art only. xero implements the algorithm from the
 public VT-d architecture: an empty root table enables translation fail-closed,
-one context entry per covered function with translation type `10b`, three-level
-second-level tables for 39-bit AGAW, and a synchronous queued invalidation batch
+one context entry per covered function with translation type `00b` (second-level
+walk, never pass-through), three-level second-level tables for 39-bit AGAW, and
+a synchronous queued invalidation batch
 (context invalidation, domain IOTLB invalidation with optional drain, wait).
 Linux's per-domain structure and DID bitmap are the same shape as xero's
 `DmaDomain`; Linux's extra machinery (PASID, ATS, interrupt remapping, sysfs,

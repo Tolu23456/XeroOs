@@ -244,6 +244,22 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         println!("    dma    : not present");
     }
 
+    // A real function with its own VT-d context must not reach a physical
+    // frame the driver was never given, even though the driver owns its BAR.
+    if crate::sys::edu_prepared() {
+        let edu_start = time::ticks();
+        while !crate::sys::edu_finished() && time::ticks().wrapping_sub(edu_start) < 400 {
+            core::hint::spin_loop();
+        }
+        if crate::sys::edu_ok() {
+            println!("    edu    : ok (bus-master isolation)");
+        } else {
+            println!("    edu    : FAIL (bus-master isolation)");
+        }
+    } else {
+        println!("    edu    : not present");
+    }
+
     // One user domain must be able to send to another through a capability.
     let ipc_start = time::ticks();
     while !crate::sys::ipc_done() && time::ticks().wrapping_sub(ipc_start) < 50 {

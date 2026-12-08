@@ -300,8 +300,9 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   falls back to 48-bit, then enables translation with an empty root table. A
   function with no context entry cannot DMA at all, so the default is closed.
   Each `DeviceGrant` covers its function with one DID and one second-level page
-  table; the context entry is present, fault-enabling, and points at an empty
-  table until the owner maps a buffer.
+  table; the context entry is present, fault-enabling, uses translation type
+  `00b` (second-level walk, never pass-through), and points at an empty table
+  until the owner maps a buffer.
 - **DMA authority:** the same device handle carries DMA. `SYS_DMA_MAP` takes a
   device handle, a `MemoryObject` handle, first page, page count, and a
   write flag. It requires `MAP|READ` on the device (plus `WRITE` when the
@@ -326,6 +327,20 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   out-of-range run, an empty run, writable DMA through a read-only memory
   handle, and writable DMA through a device handle without `WRITE` are refused;
   revoking the device makes new maps and the old unmap fail with `EACCES`.
+- **Real bus-master proof:** the synthetic probes validate the kernel's own
+  tables, so the test rig also grants QEMU's `edu` function, a real PCI device
+  with a 64-bit DMA mask. A ring-3 probe maps the grant's BAR and a four-page
+  object, installs three live mappings, and has the device copy source ->
+  internal buffer -> destination; the monitor requires that copy to arrive. The
+  probe then points the device at the physical address of a kernel frame the
+  driver was never handed, for both a read and a write. VT-d faults both, so a
+  second destination never receives the secret and the kernel frame is
+  unchanged. This turns the bound from "the bookkeeping says so" into a real
+  device being refused by hardware translation.
+- **Bus mastering follows translation:** a grant enables memory decoding in the
+  function's command register, but sets the bus-master bit only after a DMA
+  domain exists. A covered function therefore masters through its second-level
+  table; an uncovered one cannot initiate DMA at all.
 - **MMIO proof:** a kernel self-test maps a fresh frame through a synthetic
   grant and checks the user mapping, while a ring-3 `mmio` probe maps the page,
   reads the kernel's seed, writes a tag, and has the monitor verify the tag

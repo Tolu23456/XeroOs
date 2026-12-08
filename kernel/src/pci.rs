@@ -287,6 +287,37 @@ pub fn find_virtio() -> Option<Device> {
         .find(Device::is_virtio)
 }
 
+/// Enable memory decoding and, when the function has a DMA domain, bus
+/// mastering for a recorded function.
+///
+/// A PCI function ignores its BAR while memory space is disabled, and its DMA
+/// never leaves the device while bus mastering is disabled. Translation is
+/// already programmed before this is called, so enabling the master bit only
+/// lets the function reach its second-level table, not host memory.
+pub fn set_enabled(address: u16, master: bool) -> bool {
+    let Some((ecam, _, start, end)) = crate::acpi::pcie_ecam() else {
+        return false;
+    };
+    with_config_mut(ecam, start, end, address, |cfg| {
+        let mut command = u16_at(cfg, 0x04);
+        command |= 1 << 1; // memory space
+        if master {
+            command |= 1 << 2; // bus master
+        }
+        write_u16(cfg, 0x04, command);
+    })
+    .is_some()
+}
+
+/// The first recorded function with this vendor and device id.
+pub fn find(vendor: u16, device: u16) -> Option<Device> {
+    let table = TABLE.lock();
+    table.devices[..table.count]
+        .iter()
+        .copied()
+        .find(|entry| entry.vendor == vendor && entry.id == device)
+}
+
 /// Physical ECAM base and the bus range it covers.
 pub fn ecam() -> Option<(usize, u8, u8)> {
     crate::acpi::pcie_ecam().map(|(base, _, start, end)| (base, start, end))

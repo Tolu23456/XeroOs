@@ -60,6 +60,12 @@ impl DeviceGrant {
         // the DMAR does not cover keeps no DMA domain, and translation stays
         // closed for anything it did not map.
         let dma = crate::iommu::DmaDomain::attach(device.bus(), (device.address & 0xFF) as u8);
+        // Enable decoding only after the context exists. Bus mastering is
+        // granted only to a function that has a DMA domain; without one the
+        // master bit stays clear.
+        if device.vendor != 0 && device.address != 0 {
+            crate::pci::set_enabled(device.address, dma.is_some());
+        }
         Arc::new(Self {
             address: device.address,
             vendor: device.vendor,

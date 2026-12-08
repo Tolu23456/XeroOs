@@ -107,6 +107,8 @@ static CAPS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/caps.bin"))
 static MMIO_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mmio.bin"));
 /// Ring-3 DMA capability probe.
 static DMA_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dma.bin"));
+/// Ring-3 bus-mastering probe against QEMU's edu function.
+static EDU_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/edu.bin"));
 
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
@@ -117,6 +119,7 @@ static SYSBENCH_DONE: AtomicBool = AtomicBool::new(false);
 static CAPS_DONE: AtomicBool = AtomicBool::new(false);
 static MMIO_DONE: AtomicBool = AtomicBool::new(false);
 static DMA_DONE: AtomicBool = AtomicBool::new(false);
+static EDU_DONE: AtomicBool = AtomicBool::new(false);
 // A program that takes a `fail` path still exits, so "done" alone is not
 // success. The exit status (rdi) decides whether the monitor may report `ok`.
 static INIT_FAILED: AtomicBool = AtomicBool::new(false);
@@ -126,6 +129,7 @@ static SYSBENCH_FAILED: AtomicBool = AtomicBool::new(false);
 static CAPS_FAILED: AtomicBool = AtomicBool::new(false);
 static MMIO_FAILED: AtomicBool = AtomicBool::new(false);
 static DMA_FAILED: AtomicBool = AtomicBool::new(false);
+static EDU_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// The memory object and grant the ring-3 DMA probe shares with the monitor.
 ///
@@ -139,6 +143,23 @@ static DMA_GRANT: SpinLock<Option<Arc<DeviceGrant>>> = SpinLock::new(None);
 static DMA_VERIFIED: AtomicBool = AtomicBool::new(false);
 static DMA_DEVICE_HANDLE: AtomicU64 = AtomicU64::new(0);
 static DMA_MEMORY_HANDLE: AtomicU64 = AtomicU64::new(0);
+
+/// State of the real bus-mastering probe.
+///
+/// Page 0 of the object carries a known pattern, pages 1 and 2 are destinations
+/// the device may write, and page 3 holds the physical address of a kernel
+/// frame the probe is told to reach. The monitor checks the frames after the
+/// probe exits: the legitimate copy must arrive, the secret must not appear in
+/// the destination, and the secret frame must be unchanged.
+static EDU_MEMORY: SpinLock<Option<Arc<MemoryObject>>> = SpinLock::new(None);
+static EDU_SECRET_FRAME: AtomicU64 = AtomicU64::new(0);
+static EDU_DEVICE_HANDLE: AtomicU64 = AtomicU64::new(0);
+static EDU_MEMORY_HANDLE: AtomicU64 = AtomicU64::new(0);
+
+/// First word the kernel writes into the edu source page.
+pub const EDU_SOURCE: u64 = 0x5845_524f_4544_5530; // "XEROEDU0"
+/// First word of the kernel frame the probe is told to reach by DMA.
+pub const EDU_SECRET: u64 = 0xa5a5_5a5a_dead_c0de;
 
 /// Physical page behind the synthetic device grant, or zero.
 static MMIO_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -284,6 +305,105 @@ pub fn dma_ok() -> bool {
         .as_ref()
         .is_some_and(|grant| !grant.dma_ready());
     final_stage && torn_down
+}
+
+/// Write eight distinct words derived from `seed` into a fresh frame.
+///
+/// `seed` plus the index keeps the pattern from looking like a repeated word,
+/// so a copy that is short or offset is still detectable.
+fn seed_words(phys: usize, seed: u64) {
+    // SAFETY: the caller owns this frame and reaches it through the direct map.
+    unsafe {
+        let base = crate::memory::phys_to_virt(phys) as *mut u64;
+        for i in 0..8 {
+            base.add(i).write_volatile(seed.wrapping_add(i as u64));
+        }
+    }
+}
+
+/// Zero eight words of a fresh frame.
+fn zero_words(phys: usize) {
+    // SAFETY: as `seed_words`.
+    unsafe {
+        let base = crate::memory::phys_to_virt(phys) as *mut u64;
+        for i in 0..8 {
+            base.add(i).write_volatile(0);
+        }
+    }
+}
+
+/// Whether a frame still holds exactly the eight words `seed_words` wrote.
+fn has_words(phys: usize, seed: u64) -> bool {
+    // SAFETY: as `seed_words`.
+    unsafe {
+        let base = crate::memory::phys_to_virt(phys) as *const u64;
+        (0..8).all(|i| base.add(i).read_volatile() == seed.wrapping_add(i as u64))
+    }
+}
+
+/// Record the object, secret frame, and handles the bus-mastering probe uses.
+pub fn edu_prepare(
+    memory: Arc<MemoryObject>,
+    secret: usize,
+    device_handle: u64,
+    memory_handle: u64,
+) {
+    if let (Some(source), Some(first), Some(second), Some(shared)) = (
+        memory.frame(0),
+        memory.frame(1),
+        memory.frame(2),
+        memory.frame(3),
+    ) {
+        seed_words(source, EDU_SOURCE);
+        zero_words(first);
+        zero_words(second);
+        // SAFETY: the object owns this frame and the probe has not run yet.
+        unsafe {
+            (crate::memory::phys_to_virt(shared) as *mut u64).write_volatile(secret as u64);
+            (crate::memory::phys_to_virt(shared) as *mut u64)
+                .add(1)
+                .write_volatile(0);
+        }
+    }
+    seed_words(secret, EDU_SECRET);
+    EDU_SECRET_FRAME.store(secret as u64, Ordering::Release);
+    *EDU_MEMORY.lock() = Some(memory);
+    EDU_DEVICE_HANDLE.store(device_handle, Ordering::Release);
+    EDU_MEMORY_HANDLE.store(memory_handle, Ordering::Release);
+}
+
+/// Whether a real function was handed to the bus-mastering probe.
+pub fn edu_prepared() -> bool {
+    EDU_MEMORY.lock().is_some()
+}
+
+/// Whether the bus-mastering probe finished, successfully or not.
+pub fn edu_finished() -> bool {
+    EDU_DONE.load(Ordering::Acquire) || EDU_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the device copied the source pattern but could neither read nor
+/// overwrite the kernel frame it was pointed at.
+pub fn edu_ok() -> bool {
+    if !EDU_DONE.load(Ordering::Acquire) || EDU_FAILED.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(memory) = EDU_MEMORY.lock().clone() else {
+        return false;
+    };
+    let secret = EDU_SECRET_FRAME.load(Ordering::Acquire) as usize;
+    let (Some(source), Some(first), Some(second)) =
+        (memory.frame(0), memory.frame(1), memory.frame(2))
+    else {
+        return false;
+    };
+    secret != 0
+        && has_words(source, EDU_SOURCE)
+        && has_words(first, EDU_SOURCE)
+        // A successful attack read would have left the secret pattern here.
+        && !has_words(second, EDU_SECRET)
+        // A successful attack write would have replaced the secret.
+        && has_words(secret, EDU_SECRET)
 }
 
 /// Whether both IPC test programs exited successfully.
@@ -945,6 +1065,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         DMA_FAILED.store(true, Ordering::Release);
                     }
                 }
+                "edu" => {
+                    EDU_DONE.store(true, Ordering::Release);
+                    if !success {
+                        EDU_FAILED.store(true, Ordering::Release);
+                    }
+                }
                 _ => {}
             }
             // Return to ring 0 instead of back to user. CS=0x08 makes the ISR
@@ -1315,6 +1441,14 @@ pub extern "C" fn dma(_arg: usize) -> ! {
     run_image2(DMA_IMAGE, device, memory)
 }
 
+/// Run the real bus-mastering probe with the device handle in `rdi` and the
+/// memory object in `rsi`.
+pub extern "C" fn edu(_arg: usize) -> ! {
+    let device = EDU_DEVICE_HANDLE.load(Ordering::Acquire) as usize;
+    let memory = EDU_MEMORY_HANDLE.load(Ordering::Acquire) as usize;
+    run_image2(EDU_IMAGE, device, memory)
+}
+
 #[no_mangle]
 extern "C" fn ring3_done() -> ! {
     // The domain and its user pages are freed when this thread is reaped.
@@ -1339,6 +1473,7 @@ extern "C" fn ring3_done() -> ! {
         && name != "caps"
         && name != "mmio"
         && name != "dma"
+        && name != "edu"
         && !supervised
     {
         assert!(

@@ -190,13 +190,15 @@ impl Unit {
         }
         let table = alloc_frame()?;
         let root = phys_to_virt(self.root) as *mut u64;
-        let entry = self.root as usize + bus as usize * 8;
+        let index = bus as usize * 2;
         // SAFETY: the root table is a page owned by this unit and `bus` is in
-        // range. The entry is present and points at a fresh zeroed page.
+        // range. Each root entry is 16 bytes: the context-table pointer and
+        // present bit in the low word, the reserved high word left zero.
         unsafe {
-            core::ptr::write_volatile(root.add(bus as usize), table as u64 | 1);
+            core::ptr::write_volatile(root.add(index), table as u64 | 1);
+            core::ptr::write_volatile(root.add(index + 1), 0);
         }
-        clflush(phys_to_virt(entry));
+        clflush_range(phys_to_virt(self.root + index * 8), 16);
         clflush_range(phys_to_virt(table), 4096);
         self.context[bus as usize] = table;
         Some(table)
@@ -476,7 +478,9 @@ impl DmaDomain {
         };
 
         let context = phys_to_virt(context_table) + devfn as usize * 16;
-        let low = root as u64 | 0x1 | 0x2 | (2 << 2);
+        // Present, fault processing enabled (FPD clear), translation type 00b
+        // (second-level walk). Pass-through (10b) would ignore the table.
+        let low = root as u64 | 0x1;
         let high = ((did as u64) << 8) | (unit.levels as u64 - 2);
         // SAFETY: `context` is this function's 16-byte entry in a page the
         // unit owns. Present is written last by the flush and invalidation.

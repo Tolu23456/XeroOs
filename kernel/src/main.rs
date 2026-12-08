@@ -228,6 +228,44 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         }
     }
 
+    // Real bus-mastering probe: QEMU's edu function is a genuine PCI function
+    // with its own VT-d context. The kernel seeds a frame the driver is never
+    // given and tells the probe its physical address; the probe points the
+    // device at it. Translation must refuse both the read and the write, while
+    // the legitimate copy through mapped buffers still arrives.
+    if let Some(found) = pci::find(0x1234, 0x11e8) {
+        let grant = device::DeviceGrant::from_pci(&found);
+        if grant.dma_ready() && grant.bar(0).is_some() {
+            if let Some(secret) = memory::alloc_frame() {
+                let edu = Arc::new(
+                    domain::Domain::with_address_space(11, "edu", 64, 128)
+                        .expect("edu: address space"),
+                );
+                if let Some(object) = cap::MemoryObject::new(4, &edu) {
+                    let object = Arc::new(object);
+                    let device_handle = edu.install_cap(
+                        Arc::new(cap::Object::Device(grant.clone())),
+                        cap::Rights::DEVICE,
+                    );
+                    let memory_handle = edu.install_cap(
+                        Arc::new(cap::Object::Memory(object.clone())),
+                        cap::Rights::MEMORY,
+                    );
+                    if let (Some(device_handle), Some(memory_handle)) =
+                        (device_handle, memory_handle)
+                    {
+                        sys::edu_prepare(object, secret, device_handle, memory_handle);
+                        thread::spawn_in(edu, "edu", sys::edu, 0);
+                    } else {
+                        memory::free_frame(secret);
+                    }
+                } else {
+                    memory::free_frame(secret);
+                }
+            }
+        }
+    }
+
     // Two domains share one endpoint through different capabilities: the
     // server gets RECV, the client gets SEND. Neither can do the other's job.
     let endpoint = Arc::new(cap::Object::Endpoint(ipc::Endpoint::new(

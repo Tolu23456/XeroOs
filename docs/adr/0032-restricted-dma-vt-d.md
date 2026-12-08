@@ -32,8 +32,11 @@ project uses Intel VT-d on the x86_64 target.
   DMAR does not cover gets no DMA domain and `SYS_DMA_MAP` returns `EBADF`.
   There is no pass-through default.
 - **One domain per grant.** Each `DeviceGrant` covers one PCI function. It owns
-  a second-level page table, a DID, and a present, fault-enabling context entry
-  of translation type `10b`. Context tables are allocated per bus on first use.
+  a second-level page table, a DID, and a present context entry with fault
+  processing enabled and translation type `00b` (second-level walk). A
+  pass-through entry (`10b`) would ignore the page table and defeat the bound,
+  so it is never programmed. Context tables are allocated per bus on first use,
+  and each root entry is the architectural 16 bytes wide.
 - **Device addresses are not physical addresses.** Mappings start at
   `0x1_0000_0000` and grow monotonically, so a driver learns only the ranges the
   kernel installed. The mapping covers exactly the pages of the `MemoryObject`
@@ -65,6 +68,22 @@ project uses Intel VT-d on the x86_64 target.
   writable DMA through a read-only memory handle, and writable DMA through a
   device handle without `WRITE` are all refused; it revokes the grant and
   confirms new maps and the old unmap fail with `EACCES`.
+- **Prove the bound against real hardware.** The synthetic probes only exercise
+  the kernel's own tables, so a real bus-mastering function closes the gap. The
+  test rig adds QEMU's `edu` function with a 64-bit DMA mask. The kernel gives it
+  a grant and domain, seeds a frame the driver is never handed, and publishes
+  that frame's physical address in the probe's shared page. The ring-3 `edu`
+  probe maps the memory object and BAR, installs three live mappings, and has the
+  device copy source -> buffer -> destination; that copy must arrive. It then
+  points the device at the secret frame's physical address for a read and a
+  write. VT-d must fault both, so a second destination never receives the secret
+  and the secret frame stays intact. Passing this probe means a ring-3 driver
+  wielding a real device handle cannot reach memory outside its mapping, not
+  merely that the kernel's bookkeeping agrees with itself.
+- **Bus mastering follows the domain.** A grant enables memory decoding in the
+  function's command register, but sets the bus-master bit only when the DMAR
+  gave it a DMA domain. A function without translation stays unable to initiate
+  DMA rather than falling back to host physical addresses.
 
 ## Consequences
 
@@ -83,9 +102,10 @@ project uses Intel VT-d on the x86_64 target.
 - Interrupt remapping and ATS/PASID are not enabled. A device can still
   interrupt the CPU through its line; MSI/MSI-X and interrupt remapping are M8
   follow-ups.
-- The QEMU test rig always includes `-device intel-iommu`, so `make test` covers
-  the translation path deterministically. On a machine without a DMAR the
-  `iommu` probes report `not present` and the `dma` probe is skipped.
+- The QEMU test rig always includes `-device intel-iommu` and `-device edu`, so
+  `make test` covers both the translation path and a real bus master
+  deterministically. On a machine without a DMAR the `iommu` probes report
+  `not present`, the `dma` probe is skipped, and the `edu` probe is absent.
 
 ## Still open
 
