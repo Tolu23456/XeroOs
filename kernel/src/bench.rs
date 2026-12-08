@@ -79,6 +79,24 @@ extern "C" fn yielder(_arg: usize) -> ! {
 }
 
 pub extern "C" fn monitor(_arg: usize) -> ! {
+    // The DMA probe publishes its live mappings and waits. Check the
+    // second-level table before the long scheduler and syscall waits so the
+    // probe is released quickly.
+    let mut dma_verdict = None;
+    if crate::sys::dma_prepared() {
+        // The probe starts on the same CPU and may not reach its publish point
+        // until the early scheduler tests have rotated. Give it a few seconds
+        // before the probe's own bounded wait expires.
+        let verify_start = time::ticks();
+        while time::ticks().wrapping_sub(verify_start) < 500 {
+            if let Some(ok) = crate::sys::dma_verify() {
+                dma_verdict = Some(ok);
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
     // Phase 1: sample preemption for 50 ticks (500 ms at the 10 ms tick).
     let start_ticks = time::ticks();
     let start_pm = apic::pm_ticks();
@@ -209,6 +227,21 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         println!("    mmio   : ok (uncached device mapping and irq)");
     } else {
         println!("    mmio   : FAIL (device mapping)");
+    }
+
+    // The DMA probe must have finished its refusal and revocation checks.
+    if crate::sys::dma_prepared() {
+        let dma_start = time::ticks();
+        while !crate::sys::dma_finished() && time::ticks().wrapping_sub(dma_start) < 100 {
+            core::hint::spin_loop();
+        }
+        if dma_verdict == Some(true) && crate::sys::dma_ok() {
+            println!("    dma    : ok (slpt, refusal, revoke)");
+        } else {
+            println!("    dma    : FAIL (device dma)");
+        }
+    } else {
+        println!("    dma    : not present");
     }
 
     // One user domain must be able to send to another through a capability.

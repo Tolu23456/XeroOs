@@ -12,8 +12,11 @@
 
 use alloc::sync::Arc;
 
+use crate::cap::{MemoryObject, EBADF};
+use crate::user::EINVAL;
 use crate::irq::IrqLine;
 use crate::pci::{Bar, Device};
+use crate::sync::SpinLock;
 
 /// One PCI function a driver may own.
 pub struct DeviceGrant {
@@ -28,6 +31,10 @@ pub struct DeviceGrant {
     /// one. The handle that carries authority for the BARs also carries the
     /// authority to wait on the device's interrupt.
     irq: Option<Arc<IrqLine>>,
+    /// The DMA domain this function was attached to, if the IOMMU covers it.
+    /// While present, the device can reach only buffers the owner mapped with
+    /// `SYS_DMA_MAP`; revocation takes the domain out and faults the context.
+    dma: SpinLock<Option<crate::iommu::DmaDomain>>,
     /// True only for a kernel-built grant over a frame it already owns. A real
     /// grant must never name firmware-described RAM.
     synthetic: bool,
@@ -49,6 +56,10 @@ impl DeviceGrant {
         } else {
             None
         };
+        // The IOMMU gives this function its own second-level domain. A device
+        // the DMAR does not cover keeps no DMA domain, and translation stays
+        // closed for anything it did not map.
+        let dma = crate::iommu::DmaDomain::attach(device.bus(), (device.address & 0xFF) as u8);
         Arc::new(Self {
             address: device.address,
             vendor: device.vendor,
@@ -58,6 +69,7 @@ impl DeviceGrant {
             irq_line: device.irq_line,
             irq_pin: device.irq_pin,
             irq,
+            dma: SpinLock::new(dma),
             synthetic: false,
         })
     }
@@ -80,16 +92,27 @@ impl DeviceGrant {
     /// is RAM by construction, so the grant is marked trusted and bypasses the
     /// BAR/RAM provenance filter.
     pub fn synthetic(base: usize, size: usize) -> Arc<Self> {
-        Self::synthetic_inner(base, size, None)
+        Self::synthetic_inner(base, size, None, None)
     }
 
     /// A synthetic grant that also owns `irq`. Used by the ring-3 probe so the
     /// same handle proves both the BAR mapping and the interrupt wait.
     pub fn synthetic_with_irq(base: usize, size: usize, irq: Arc<IrqLine>) -> Arc<Self> {
-        Self::synthetic_inner(base, size, Some(irq))
+        Self::synthetic_inner(base, size, Some(irq), None)
     }
 
-    fn synthetic_inner(base: usize, size: usize, irq: Option<Arc<IrqLine>>) -> Arc<Self> {
+    /// A synthetic grant with a DMA domain attached to DMAR scope `index`.
+    /// Used by the ring-3 DMA probe; no real driver owns that context.
+    pub fn synthetic_with_dma(base: usize, size: usize, index: usize) -> Arc<Self> {
+        Self::synthetic_inner(base, size, None, Some(index))
+    }
+
+    fn synthetic_inner(
+        base: usize,
+        size: usize,
+        irq: Option<Arc<IrqLine>>,
+        dma_scope: Option<usize>,
+    ) -> Arc<Self> {
         let mut bars = [Bar::EMPTY; 6];
         bars[0] = Bar {
             base: base as u64,
@@ -98,6 +121,11 @@ impl DeviceGrant {
             is_64: false,
             prefetchable: false,
         };
+        // A grant that asks for DMA borrows a function the DMAR names. Grants
+        // that only test MMIO or interrupts leave the unit untouched.
+        let dma = dma_scope
+            .and_then(crate::iommu::test_scope)
+            .and_then(|(bus, devfn)| crate::iommu::DmaDomain::attach(bus, devfn));
         Arc::new(Self {
             address: 0,
             vendor: 0,
@@ -107,6 +135,7 @@ impl DeviceGrant {
             irq_line: 0,
             irq_pin: 0,
             irq,
+            dma: SpinLock::new(dma),
             synthetic: true,
         })
     }
@@ -114,6 +143,67 @@ impl DeviceGrant {
     /// The interrupt line this grant owns, if discovery routed one.
     pub fn irq(&self) -> Option<&Arc<IrqLine>> {
         self.irq.as_ref()
+    }
+
+    /// Map `pages` pages of `object` into this device's DMA domain.
+    ///
+    /// Returns a device address, not a physical address. A grant without a
+    /// DMA domain cannot authorize DMA at all.
+    pub fn dma_map(
+        &self,
+        object: &Arc<MemoryObject>,
+        offset: usize,
+        pages: usize,
+        writable: bool,
+    ) -> Result<usize, u64> {
+        match self.dma.lock().as_mut() {
+            Some(domain) => domain.map(object, offset, pages, writable),
+            None => Err(EBADF),
+        }
+    }
+
+    /// Remove a mapping previously returned by `dma_map`.
+    pub fn dma_unmap(&self, iova: usize, pages: usize) -> Result<(), u64> {
+        match self.dma.lock().as_mut() {
+            Some(domain) => {
+                if domain.unmap(iova, pages) {
+                    Ok(())
+                } else {
+                    Err(EINVAL)
+                }
+            }
+            None => Err(EBADF),
+        }
+    }
+
+    /// Whether this grant has a DMA domain attached.
+    pub fn dma_ready(&self) -> bool {
+        self.dma.lock().is_some()
+    }
+
+    /// Whether `iova` currently translates for this device, and writable if
+    /// requested. The boot monitor checks a mapping the ring-3 probe installed.
+    pub fn dma_translates(&self, iova: usize, writable: bool) -> bool {
+        self.dma
+            .lock()
+            .as_ref()
+            .is_some_and(|domain| domain.translates(iova, writable))
+    }
+
+    /// Physical frame behind a device address, if the domain maps it.
+    pub fn dma_phys(&self, iova: usize) -> Option<usize> {
+        self.dma
+            .lock()
+            .as_ref()
+            .and_then(|domain| domain.translate_phys(iova))
+    }
+
+    /// Drop the DMA domain, clearing its context entry and freeing its tables.
+    /// Called by revocation so a revoked driver cannot keep bus-mastering into
+    /// buffers it mapped before the revoke.
+    pub fn revoke_dma(&self) {
+        let removed = { self.dma.lock().take() };
+        drop(removed);
     }
 }
 

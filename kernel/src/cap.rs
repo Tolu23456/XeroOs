@@ -514,6 +514,10 @@ impl Cap {
             if let Some(line) = grant.irq() {
                 crate::irq::disarm(line);
             }
+            // Drop the DMA domain as well: clearing the context entry stops
+            // new translations, and the domain invalidation drains what the
+            // unit already accepted.
+            grant.revoke_dma();
         }
     }
 

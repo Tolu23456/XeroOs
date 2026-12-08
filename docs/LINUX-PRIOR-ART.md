@@ -93,6 +93,24 @@ That is the hot case. When contiguous or alignment-constrained allocation is
 needed (DMA, huge pages), port the *algorithm* of `find_next_zero_bit` and
 `bitmap_find_next_zero_area` rather than growing the current scan.
 
+### VT-d and IOMMU
+
+- `drivers/iommu/intel/iommu.c` — domain allocation, context entries,
+  second-level page tables, and invalidation.
+- `drivers/iommu/intel/dmar.c` — DMAR parsing, DRHD/scope walking, and the
+  ACPI table layout.
+- `include/linux/intel-iommu.h` — register offsets, `CAP`/`ECAP` bits, context
+  entry encoding, and queued-invalidation descriptor formats.
+
+These are GPL-2.0 and are prior art only. xero implements the algorithm from the
+public VT-d architecture: an empty root table enables translation fail-closed,
+one context entry per covered function with translation type `10b`, three-level
+second-level tables for 39-bit AGAW, and a synchronous queued invalidation batch
+(context invalidation, domain IOTLB invalidation with optional drain, wait).
+Linux's per-domain structure and DID bitmap are the same shape as xero's
+`DmaDomain`; Linux's extra machinery (PASID, ATS, interrupt remapping, sysfs,
+and per-device domains) is deliberately out of scope until a driver needs it.
+
 ### SLUB and XArray, for later
 
 - `mm/slub.c` — per-CPU sheaves, size classes, lockless freelists. The next

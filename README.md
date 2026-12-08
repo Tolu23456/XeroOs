@@ -69,8 +69,21 @@ device handle carries both pieces of authority: discovery routes it masked, the
 first `SYS_IRQ_WAIT` unmasks it, and revocation masks it again. A ring-3 probe
 maps a synthetic grant, reads a kernel seed, writes a tag the monitor checks
 through the direct map, waits on the grant's interrupt, and is refused for a bad
-BAR, a kernel address, and a clashing mapping. Restricted DMA and the first
-virtio driver are next.
+BAR, a kernel address, and a clashing mapping.
+
+Restricted DMA now rides on the same device handle. The kernel parses the ACPI
+DMAR, enables Intel VT-d with an empty root table, and gives each `DeviceGrant`
+its own second-level domain and context entry. `SYS_DMA_MAP` installs only the
+pages of a memory object the caller names, at a device address that is not the
+physical address; a writable mapping needs `WRITE` on both the device and the
+memory handle. Revoking the device clears its context, invalidates the domain
+with read/write drain, and frees the tables, so a revoked driver cannot keep
+bus-mastering into an old buffer. A ring-3 probe installs live mappings, has the
+monitor walk the second-level table and match every leaf to the object's frames,
+proves unmapped and out-of-range requests are refused, then revokes and confirms
+new DMA and the old unmap both fail. See
+[`docs/adr/0032-restricted-dma-vt-d.md`](docs/adr/0032-restricted-dma-vt-d.md).
+The first virtio driver is next.
 
 A security pass hardened the boundaries before the next device step.
 `SYS_REVOKE` now tears down mappings the revoked lineage had already installed

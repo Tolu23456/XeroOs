@@ -32,13 +32,8 @@ SECTIONS
         *(.data .data.*)
     } :boot
 
-    /* The 64-bit payload stays contiguous with stage 1; the stub copies it to
-     * 1 MiB at runtime. QEMU's multiboot loader does not tolerate holes. */
-    .payload : ALIGN(16)
-    {
-        KEEP(*(.payload))
-    } :boot
-
+    /* Stage-1 stack and page tables. They sit in low conventional memory and
+     * must stay clear of the VGA window at 0xA0000. */
     .bss : ALIGN(4K)
     {
         __bss_start = .;

@@ -14,8 +14,10 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::arch::x86_64::interrupts::InterruptFrame;
 use crate::cap::{MemoryObject, Namespace, Object, Rights, EACCES, EBADF, ENOENT, ENOMEM, NAME_MAX};
+use crate::device::DeviceGrant;
 use crate::domain::Domain;
 use crate::ipc::{self, Endpoint};
+use crate::sync::SpinLock;
 use crate::user::EINVAL;
 
 /// No-op syscall used to prove the entry path.
@@ -72,6 +74,14 @@ pub const SYS_REVOKE: u64 = 18;
 /// `rdx` user virtual address, `r10` flags (bit 0 = writable). The mapping is
 /// uncached and non-executable.
 pub const SYS_MMIO_MAP: u64 = 19;
+/// Give a device DMA access to a memory object: `rdi` device handle, `rsi`
+/// memory handle, `rdx` first page in the object, `r10` page count, `r8` flags
+/// (bit 0 = device may write). Returns the device address of the first page;
+/// it is an IOVA, not a physical address.
+pub const SYS_DMA_MAP: u64 = 20;
+/// Remove a DMA mapping: `rdi` device handle, `rsi` device address, `rdx`
+/// page count. The range must exactly match one installed by `SYS_DMA_MAP`.
+pub const SYS_DMA_UNMAP: u64 = 21;
 
 /// Largest memory object, in pages (4 MiB), so one request cannot exhaust the
 /// allocator.
@@ -95,6 +105,8 @@ static SYSBENCH_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sysbenc
 static CAPS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/caps.bin"));
 /// Ring-3 MMIO capability probe.
 static MMIO_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mmio.bin"));
+/// Ring-3 DMA capability probe.
+static DMA_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dma.bin"));
 
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
@@ -104,6 +116,7 @@ static IPC_CLIENT_DONE: AtomicBool = AtomicBool::new(false);
 static SYSBENCH_DONE: AtomicBool = AtomicBool::new(false);
 static CAPS_DONE: AtomicBool = AtomicBool::new(false);
 static MMIO_DONE: AtomicBool = AtomicBool::new(false);
+static DMA_DONE: AtomicBool = AtomicBool::new(false);
 // A program that takes a `fail` path still exits, so "done" alone is not
 // success. The exit status (rdi) decides whether the monitor may report `ok`.
 static INIT_FAILED: AtomicBool = AtomicBool::new(false);
@@ -112,6 +125,20 @@ static IPC_CLIENT_FAILED: AtomicBool = AtomicBool::new(false);
 static SYSBENCH_FAILED: AtomicBool = AtomicBool::new(false);
 static CAPS_FAILED: AtomicBool = AtomicBool::new(false);
 static MMIO_FAILED: AtomicBool = AtomicBool::new(false);
+static DMA_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// The memory object and grant the ring-3 DMA probe shares with the monitor.
+///
+/// The probe writes the device addresses it installed into the object's first
+/// page and then waits. The monitor walks the second-level table while those
+/// mappings are live, records the verdict in the same page, and releases the
+/// probe. Holding the objects here also keeps their frames alive across that
+/// handshake.
+static DMA_MEMORY: SpinLock<Option<Arc<MemoryObject>>> = SpinLock::new(None);
+static DMA_GRANT: SpinLock<Option<Arc<DeviceGrant>>> = SpinLock::new(None);
+static DMA_VERIFIED: AtomicBool = AtomicBool::new(false);
+static DMA_DEVICE_HANDLE: AtomicU64 = AtomicU64::new(0);
+static DMA_MEMORY_HANDLE: AtomicU64 = AtomicU64::new(0);
 
 /// Physical page behind the synthetic device grant, or zero.
 static MMIO_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -159,6 +186,104 @@ pub fn mmio_ok() -> bool {
     }
     // SAFETY: the kernel owns this frame and the probe has finished.
     unsafe { (crate::memory::phys_to_virt(phys) as *const u64).read_volatile() == MMIO_USER_TAG }
+}
+
+/// Record the memory object and device grant the ring-3 DMA probe and the
+/// monitor share. The object's first page carries the handshake.
+pub fn dma_prepare(
+    memory: Arc<MemoryObject>,
+    grant: Arc<DeviceGrant>,
+    device_handle: u64,
+    memory_handle: u64,
+) {
+    *DMA_MEMORY.lock() = Some(memory);
+    *DMA_GRANT.lock() = Some(grant);
+    DMA_DEVICE_HANDLE.store(device_handle, Ordering::Release);
+    DMA_MEMORY_HANDLE.store(memory_handle, Ordering::Release);
+}
+
+/// Whether a DMA probe was set up. False on a machine without VT-d.
+pub fn dma_prepared() -> bool {
+    DMA_GRANT.lock().is_some()
+}
+
+/// The shared page, through the direct map.
+fn dma_shared() -> Option<usize> {
+    DMA_MEMORY
+        .lock()
+        .as_ref()
+        .and_then(|memory| memory.frame(0))
+        .map(crate::memory::phys_to_virt)
+}
+
+/// Inspect the live second-level table while the probe waits.
+///
+/// `None` means the probe has not installed its mappings yet. `Some(ok)` is
+/// the verdict: every leaf must point at the memory object's frame, the
+/// read-only mapping must reject writes, and the probe is released by writing
+/// the verdict and advancing the stage word.
+pub fn dma_verify() -> Option<bool> {
+    let frame = dma_shared()?;
+    // SAFETY: the frame belongs to the object held in `DMA_MEMORY`.
+    let stage = unsafe { core::ptr::read_volatile(frame as *const u64) };
+    if stage == 0 {
+        return None;
+    }
+    if stage >= 2 {
+        return Some(DMA_VERIFIED.load(Ordering::Acquire));
+    }
+
+    let memory = DMA_MEMORY.lock().clone()?;
+    let grant = DMA_GRANT.lock().clone()?;
+    // SAFETY: the probe published both device addresses before stage 1.
+    let (iova_a, iova_b) = unsafe {
+        (
+            core::ptr::read_volatile((frame + 8) as *const u64) as usize,
+            core::ptr::read_volatile((frame + 16) as *const u64) as usize,
+        )
+    };
+    let ok = iova_a != 0
+        && iova_b != 0
+        && grant.dma_phys(iova_a) == memory.frame(0)
+        && grant.dma_phys(iova_a.wrapping_add(4096)) == memory.frame(1)
+        && grant.dma_translates(iova_a, true)
+        && grant.dma_phys(iova_b) == memory.frame(2)
+        && grant.dma_translates(iova_b, false)
+        && !grant.dma_translates(iova_b, true);
+
+    // SAFETY: the probe spins on the stage word; the verdict is published
+    // before the release store that lets it continue.
+    unsafe {
+        core::ptr::write_volatile((frame + 24) as *mut u64, ok as u64);
+        core::ptr::write_volatile(frame as *mut u64, 2);
+    }
+    DMA_VERIFIED.store(ok, Ordering::Release);
+    Some(ok)
+}
+
+/// Whether the ring-3 DMA probe finished, successfully or not.
+pub fn dma_finished() -> bool {
+    DMA_DONE.load(Ordering::Acquire) || DMA_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the probe installed mappings that the monitor checked against the
+/// object's frames, and whether revocation then took the DMA domain out.
+pub fn dma_ok() -> bool {
+    if !DMA_DONE.load(Ordering::Acquire)
+        || DMA_FAILED.load(Ordering::Acquire)
+        || !DMA_VERIFIED.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    let final_stage = dma_shared().is_some_and(|frame| {
+        // SAFETY: the object's frame is alive in `DMA_MEMORY`.
+        unsafe { core::ptr::read_volatile(frame as *const u64) == 3 }
+    });
+    let torn_down = DMA_GRANT
+        .lock()
+        .as_ref()
+        .is_some_and(|grant| !grant.dma_ready());
+    final_stage && torn_down
 }
 
 /// Whether both IPC test programs exited successfully.
@@ -653,6 +778,65 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 Err(code) => code,
             };
         }
+        SYS_DMA_MAP => {
+            let domain = current_domain();
+            // A DMA mapping lets the device read host memory, and write it when
+            // the writable bit is set. Both require the corresponding right on
+            // the device handle as well as on the memory handle.
+            frame.rax = match domain.cap(frame.rdi, Rights::MAP | Rights::READ) {
+                Ok(cap) => match cap.object.device() {
+                    Some(grant) => {
+                        let writable = frame.r8 & 1 != 0;
+                        if writable && !cap.allows(Rights::WRITE) {
+                            // A read-only device capability cannot grant bus
+                            // writes, even when the memory handle allows them.
+                            frame.rax = EACCES;
+                            return;
+                        }
+                        let mut required = Rights::MAP | Rights::READ;
+                        if writable {
+                            required = required | Rights::WRITE;
+                        }
+                        match domain.cap(frame.rsi, required) {
+                            Ok(memory_cap) => match memory_cap.object.memory() {
+                                Some(memory) => {
+                                    let offset = frame.rdx as usize;
+                                    let pages = frame.r10 as usize;
+                                    match grant.dma_map(memory, offset, pages, writable) {
+                                        Ok(iova) => iova as u64,
+                                        Err(code) => code,
+                                    }
+                                }
+                                None => EBADF,
+                            },
+                            Err(code) => code,
+                        }
+                    }
+                    None => EBADF,
+                },
+                Err(code) => code,
+            };
+        }
+        SYS_DMA_UNMAP => {
+            let domain = current_domain();
+            frame.rax = match domain.cap(frame.rdi, Rights::MAP) {
+                Ok(cap) => match cap.object.device() {
+                    Some(grant) => {
+                        let pages = frame.rdx as usize;
+                        if pages == 0 {
+                            EINVAL
+                        } else {
+                            match grant.dma_unmap(frame.rsi as usize, pages) {
+                                Ok(()) => 0,
+                                Err(code) => code,
+                            }
+                        }
+                    }
+                    None => EBADF,
+                },
+                Err(code) => code,
+            };
+        }
         SYS_RECV => {
             let domain = current_domain();
             // Validate the destination before dequeuing. A bad buffer must not
@@ -755,6 +939,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         MMIO_FAILED.store(true, Ordering::Release);
                     }
                 }
+                "dma" => {
+                    DMA_DONE.store(true, Ordering::Release);
+                    if !success {
+                        DMA_FAILED.store(true, Ordering::Release);
+                    }
+                }
                 _ => {}
             }
             // Return to ring 0 instead of back to user. CS=0x08 makes the ISR
@@ -831,6 +1021,13 @@ pub fn self_test() {
 /// mapped supervisor-only in the KPTI root, so the switch is safe until
 /// `iretq`.
 fn enter_user(rip: usize, rsp: usize, arg: usize) -> ! {
+    enter_user_regs(rip, rsp, arg, 0)
+}
+
+/// Enter ring 3 with two argument registers. A syscall probe that needs more
+/// than one handle gets the second in `rsi`; the kernel never packs handles
+/// because a handle carries generation bits above 32.
+fn enter_user_regs(rip: usize, rsp: usize, rdi_arg: usize, rsi_arg: usize) -> ! {
     let cpu = crate::cpu::current().id.load(Ordering::Relaxed) as usize;
     let top = crate::thread::current_stack_top();
     assert!(top != 0, "ring3: no kernel stack");
@@ -864,10 +1061,12 @@ fn enter_user(rip: usize, rsp: usize, arg: usize) -> ! {
         asm!(
             "swapgs",
             "mov rsp, {frame}",
-            "mov rdi, {arg}",
+            "mov rdi, {rdi_arg}",
+            "mov rsi, {rsi_arg}",
             "iretq",
             frame = in(reg) frame,
-            arg = in(reg) arg,
+            rdi_arg = in(reg) rdi_arg,
+            rsi_arg = in(reg) rsi_arg,
             options(noreturn)
         );
     }
@@ -963,6 +1162,11 @@ pub extern "C" fn ring3_nx(_arg: usize) -> ! {
 /// Map `image` at `CODE_VIRT`, give the thread a two-page NX stack, and enter
 /// ring 3 with `arg` in `rdi`.
 fn run_image(image: &[u8], arg: usize) -> ! {
+    run_image2(image, arg, 0)
+}
+
+/// As `run_image`, with a second handle in `rsi`.
+fn run_image2(image: &[u8], arg: usize, arg2: usize) -> ! {
     let domain = crate::thread::current_domain_ptr();
     // SAFETY: the current thread owns this domain for its whole lifetime.
     let domain = unsafe { &*domain };
@@ -998,7 +1202,7 @@ fn run_image(image: &[u8], arg: usize) -> ! {
         )
         .expect("init: stack");
 
-    enter_user(CODE_VIRT, STACK_VIRT + 2 * 4096 - 16, arg)
+    enter_user_regs(CODE_VIRT, STACK_VIRT + 2 * 4096 - 16, arg, arg2)
 }
 
 /// Copy a flat image into fresh code frames and give the child a stack.
@@ -1103,6 +1307,14 @@ pub extern "C" fn mmio(handle: usize) -> ! {
     run_image(MMIO_IMAGE, handle)
 }
 
+/// Run the DMA capability probe with the device handle in `rdi` and the shared
+/// memory handle in `rsi`.
+pub extern "C" fn dma(_arg: usize) -> ! {
+    let device = DMA_DEVICE_HANDLE.load(Ordering::Acquire) as usize;
+    let memory = DMA_MEMORY_HANDLE.load(Ordering::Acquire) as usize;
+    run_image2(DMA_IMAGE, device, memory)
+}
+
 #[no_mangle]
 extern "C" fn ring3_done() -> ! {
     // The domain and its user pages are freed when this thread is reaped.
@@ -1122,7 +1334,13 @@ extern "C" fn ring3_done() -> ! {
     let supervised = !current.is_null()
         && unsafe { (*current).process.lock().is_some() }; // SAFETY: current is live.
 
-    if name != "init" && name != "sysbench" && name != "caps" && name != "mmio" && !supervised {
+    if name != "init"
+        && name != "sysbench"
+        && name != "caps"
+        && name != "mmio"
+        && name != "dma"
+        && !supervised
+    {
         assert!(
             PINGS.load(Ordering::Relaxed) >= 2,
             "ring3: SYS_PING did not return to user mode"

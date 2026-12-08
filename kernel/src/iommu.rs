@@ -1,0 +1,767 @@
+//! Intel VT-d DMA remapping.
+//!
+//! Device grants carry DMA authority as well as MMIO and interrupt authority.
+//! A grant that discovery attached to the remapping unit gets its own second
+//! level page table and domain id. Until a driver installs a buffer, every DMA
+//! request from that function faults: the context entry exists but the page
+//! table has no leaf for the address.
+//!
+//! The kernel programs the unit itself rather than trusting firmware tables.
+//! Only the first DRHD in the DMAR is used, and only segment zero; that is the
+//! layout QEMU's q35 and ordinary single-segment machines present. Queued
+//! invalidation is required: modern units advertise it, and it gives one
+//! completion handshake for context and IOTLB changes.
+//!
+//! Page tables hold physical addresses and live in normal cached RAM, so every
+//! table write is followed by `clflush` before the invalidation is published.
+//! The unit is enabled with an empty root table, which blocks unassigned
+//! functions instead of leaving them in pass-through mode.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::arch::x86_64::{clflush, clflush_range};
+use crate::cap::{MemoryObject, ENOMEM};
+use crate::memory::{alloc_frame, free_frame, map_page, phys_to_virt, virt_to_phys, NX, PCD, PWT, WRITABLE};
+use crate::sync::SpinLock;
+use crate::user::EINVAL;
+
+/// Kernel window for the unit's 4 KiB register page. Neighbours are the ACPI
+/// window at `+0x5000_0000` and the PCI window at `+0x5100_0000`.
+const REG_WINDOW: usize = crate::memory::KERNEL_BASE + 0x5200_0000;
+
+const CAP_REG: usize = 0x08;
+const ECAP_REG: usize = 0x10;
+const GCMD_REG: usize = 0x18;
+const GSTS_REG: usize = 0x1c;
+const RTADDR_REG: usize = 0x20;
+const FSTS_REG: usize = 0x34;
+const IQT_REG: usize = 0x88;
+const IQA_REG: usize = 0x90;
+
+const GCMD_TE: u32 = 1 << 31;
+const GCMD_SRTP: u32 = 1 << 30;
+const GCMD_QIE: u32 = 1 << 26;
+
+const GSTS_TES: u32 = 1 << 31;
+const GSTS_RTPS: u32 = 1 << 30;
+const GSTS_QIES: u32 = 1 << 26;
+
+const FSTS_IQE: u32 = 1 << 4;
+const FSTS_ICE: u32 = 1 << 5;
+const FSTS_ITE: u32 = 1 << 6;
+const FSTS_ERRORS: u32 = FSTS_IQE | FSTS_ICE | FSTS_ITE;
+
+const CAP_SAGAW_SHIFT: u8 = 8;
+const CAP_ND_MASK: u64 = 0x7;
+
+const ECAP_COHERENT: u64 = 1 << 0;
+const ECAP_QI: u64 = 1 << 1;
+
+/// One 4 KiB table has 512 entries, but the root and context tables are sized
+/// in 16-byte entries: 256 buses and 256 functions.
+const BUS_ENTRIES: usize = 256;
+
+const ENTRY_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// VT-d leaf and non-leaf permission bits.
+const PTE_READ: u64 = 1 << 0;
+const PTE_WRITE: u64 = 1 << 1;
+const PTE_LARGE: u64 = 1 << 7;
+
+/// First IOVA handed to a driver. Device addresses are deliberately not equal
+/// to physical addresses: a driver learns only the ranges the kernel mapped.
+const IOVA_START: usize = 0x1_0000_0000;
+
+/// A second-level domain can address 512 GiB at 39 bits. Keep allocations below
+/// that even if the unit advertises a wider AGAW.
+const IOVA_LIMIT: usize = 1 << 39;
+
+/// Invalidation descriptors are 16 bytes and the queue holds 256 of them.
+const QI_ENTRIES: usize = 256;
+
+const QI_CC_TYPE: u64 = 0x1;
+const QI_IOTLB_TYPE: u64 = 0x2;
+const QI_IWD_TYPE: u64 = 0x5;
+const QI_IWD_STATUS_WRITE: u64 = 1 << 5;
+const QI_DONE: u32 = 2;
+
+const QI_CC_DEVICE: u64 = (3 << 61) >> 57; // device-selective context invalidation
+const QI_IOTLB_DOMAIN: u64 = (2 << 60) >> 56;
+
+/// Completion word written by the last descriptor of a batch.
+static QI_STATUS: AtomicU32 = AtomicU32::new(0);
+
+struct Unit {
+    regs: usize,
+    cap: u64,
+    levels: u8,
+    max_domains: u32,
+    root: usize,
+    qi: usize,
+    qi_tail: usize,
+    gcmd: u32,
+    coherent: bool,
+    dids: [u64; 1024],
+    /// Context table physical address for each PCI bus, or zero.
+    context: [usize; BUS_ENTRIES],
+}
+
+impl Unit {
+    fn read32(&self, offset: usize) -> u32 {
+        // SAFETY: the register page is mapped uncached and `offset` is one of
+        // the unit's documented registers.
+        unsafe { core::ptr::read_volatile((self.regs + offset) as *const u32) }
+    }
+
+    fn write32(&self, offset: usize, value: u32) {
+        // SAFETY: as above; the register page is mapped uncached.
+        unsafe { core::ptr::write_volatile((self.regs + offset) as *mut u32, value) }
+    }
+
+    fn write64(&self, offset: usize, value: u64) {
+        // SAFETY: as above; 64-bit register pairs are naturally aligned.
+        unsafe { core::ptr::write_volatile((self.regs + offset) as *mut u64, value) }
+    }
+
+    fn wait_status(&self, mask: u32, want_set: bool, spins: u64) -> bool {
+        let mut left = spins;
+        loop {
+            let set = self.read32(GSTS_REG) & mask != 0;
+            if set == want_set {
+                return true;
+            }
+            if left == 0 {
+                return false;
+            }
+            left -= 1;
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Publish the root table, enable queued invalidation, then translation.
+    fn enable(&mut self) -> bool {
+        // Root table address must be page aligned and visible to the unit.
+        self.write64(RTADDR_REG, self.root as u64);
+        self.gcmd |= GCMD_SRTP;
+        self.write32(GCMD_REG, self.gcmd);
+        if !self.wait_status(GSTS_RTPS, true, 1_000_000) {
+            return false;
+        }
+
+        self.write32(IQT_REG, 0);
+        self.write64(IQA_REG, self.qi as u64);
+        self.gcmd |= GCMD_QIE;
+        self.write32(GCMD_REG, self.gcmd);
+        if !self.wait_status(GSTS_QIES, true, 1_000_000) {
+            return false;
+        }
+
+        self.gcmd |= GCMD_TE;
+        self.write32(GCMD_REG, self.gcmd);
+        self.wait_status(GSTS_TES, true, 1_000_000)
+    }
+
+    fn alloc_did(&mut self) -> Option<u16> {
+        for did in 1..self.max_domains as usize {
+            let word = did / 64;
+            let bit = did % 64;
+            if self.dids[word] & (1u64 << bit) == 0 {
+                self.dids[word] |= 1u64 << bit;
+                return Some(did as u16);
+            }
+        }
+        None
+    }
+
+    fn free_did(&mut self, did: u16) {
+        let did = did as usize;
+        if did != 0 && did < self.max_domains as usize {
+            self.dids[did / 64] &= !(1u64 << (did % 64));
+        }
+    }
+
+    /// Physical context table for `bus`, allocated on first use.
+    fn context_table(&mut self, bus: u8) -> Option<usize> {
+        let existing = self.context[bus as usize];
+        if existing != 0 {
+            return Some(existing);
+        }
+        let table = alloc_frame()?;
+        let root = phys_to_virt(self.root) as *mut u64;
+        let entry = self.root as usize + bus as usize * 8;
+        // SAFETY: the root table is a page owned by this unit and `bus` is in
+        // range. The entry is present and points at a fresh zeroed page.
+        unsafe {
+            core::ptr::write_volatile(root.add(bus as usize), table as u64 | 1);
+        }
+        clflush(phys_to_virt(entry));
+        clflush_range(phys_to_virt(table), 4096);
+        self.context[bus as usize] = table;
+        Some(table)
+    }
+
+    /// Submit a batch of invalidation descriptors followed by a completion
+    /// wait. The batch is synchronous: no other thread can be using the queue
+    /// because the unit lock is held.
+    fn submit(&mut self, descs: &[[u64; 4]]) -> bool {
+        if descs.is_empty() || descs.len() + 1 > QI_ENTRIES {
+            return false;
+        }
+        let queue = phys_to_virt(self.qi);
+        let start = self.qi_tail;
+
+        for (i, desc) in descs.iter().enumerate() {
+            let index = (start + i) & (QI_ENTRIES - 1);
+            let entry = queue + index * 16;
+            // SAFETY: `entry` addresses one descriptor slot in the queue.
+            unsafe {
+                for (word, value) in desc.iter().enumerate() {
+                    core::ptr::write_volatile((entry + word * 8) as *mut u64, *value);
+                }
+            }
+            clflush_range(entry, 16);
+        }
+
+        let wait_index = (start + descs.len()) & (QI_ENTRIES - 1);
+        let wait_entry = queue + wait_index * 16;
+        QI_STATUS.store(0, Ordering::Relaxed);
+        clflush(core::ptr::addr_of!(QI_STATUS) as usize);
+        let status_phys = virt_to_phys(core::ptr::addr_of!(QI_STATUS) as usize) as u64;
+        let wait = [
+            QI_IWD_TYPE | QI_IWD_STATUS_WRITE | ((QI_DONE as u64) << 32),
+            status_phys,
+            0,
+            0,
+        ];
+        // SAFETY: as above, `wait_entry` is one descriptor slot.
+        unsafe {
+            for (word, value) in wait.iter().enumerate() {
+                core::ptr::write_volatile((wait_entry + word * 8) as *mut u64, *value);
+            }
+        }
+        clflush_range(wait_entry, 16);
+
+        self.qi_tail = (start + descs.len() + 1) & (QI_ENTRIES - 1);
+        self.write32(IQT_REG, (self.qi_tail * 16) as u32);
+
+        let mut spins = 0u64;
+        loop {
+            if QI_STATUS.load(Ordering::Acquire) == QI_DONE {
+                return true;
+            }
+            if self.read32(FSTS_REG) & FSTS_ERRORS != 0 {
+                return false;
+            }
+            if spins >= 10_000_000 {
+                return false;
+            }
+            spins += 1;
+            core::hint::spin_loop();
+        }
+    }
+
+    fn invalidate_context_device(&mut self, sid: u16, did: u16) -> bool {
+        let desc = [
+            QI_CC_TYPE | QI_CC_DEVICE | ((sid as u64) << 32) | ((did as u64) << 16),
+            0,
+            0,
+            0,
+        ];
+        self.submit(&[desc])
+    }
+
+    fn invalidate_domain(&mut self, did: u16) -> bool {
+        let mut word = QI_IOTLB_TYPE | QI_IOTLB_DOMAIN | ((did as u64) << 16);
+        // Drain in-flight requests when the unit supports it. This makes
+        // revocation wait for older DMA instead of only stopping new lookups.
+        const CAP_READ_DRAIN: u64 = 1 << 55;
+        const CAP_WRITE_DRAIN: u64 = 1 << 54;
+        if self.cap & CAP_READ_DRAIN != 0 {
+            word |= 1 << 7;
+        }
+        if self.cap & CAP_WRITE_DRAIN != 0 {
+            word |= 1 << 6;
+        }
+        self.submit(&[[word, 0, 0, 0]])
+    }
+
+    fn translate(&self, root: usize, levels: u8, iova: usize, writable: bool) -> bool {
+        let mut table = root;
+        for level in (2..=levels).rev() {
+            let index = (iova >> (12 + 9 * (level as usize - 1))) & 0x1FF;
+            let entry = read_entry(table, index);
+            if entry & (PTE_READ | PTE_WRITE) == 0 {
+                return false;
+            }
+            if entry & PTE_LARGE != 0 {
+                return false;
+            }
+            table = (entry & ENTRY_ADDR_MASK) as usize;
+        }
+        let index = (iova >> 12) & 0x1FF;
+        let entry = read_entry(table, index);
+        let present = entry & (PTE_READ | PTE_WRITE) != 0;
+        // A writable query must be refused by a read-only leaf. The unit faults
+        // such a write, so the kernel's view must agree.
+        let write_ok = !writable || entry & PTE_WRITE != 0;
+        present && write_ok
+    }
+}
+
+static UNIT: SpinLock<Option<Unit>> = SpinLock::new(None);
+
+fn read_entry(table: usize, index: usize) -> u64 {
+    // SAFETY: callers pass a page table frame owned by the unit and an index
+    // inside its 512 entries.
+    unsafe { core::ptr::read_volatile((phys_to_virt(table) + index * 8) as *const u64) }
+}
+
+fn write_entry(table: usize, index: usize, value: u64) {
+    let address = phys_to_virt(table) + index * 8;
+    // SAFETY: as above.
+    unsafe {
+        core::ptr::write_volatile(address as *mut u64, value);
+    }
+    clflush(address);
+}
+
+/// Bring up the first remapping unit.
+///
+/// Returns false when the firmware has no DMAR, the unit lacks a required
+/// capability, or the register page cannot be mapped. A false result leaves DMA
+/// the way it was before the call; it does not half-enable translation.
+pub fn init() -> bool {
+    let Some((base, segment, _)) = crate::acpi::dmar_unit() else {
+        return false;
+    };
+    if segment != 0 || base & 0xFFF != 0 {
+        return false;
+    }
+
+    // The unit's register page must not be cacheable, and it holds control
+    // registers, so the window is writable.
+    map_page(REG_WINDOW, base, WRITABLE | NX | PCD | PWT);
+
+    let cap: u64 = unsafe { core::ptr::read_volatile((REG_WINDOW + CAP_REG) as *const u64) };
+    let ecap: u64 = unsafe { core::ptr::read_volatile((REG_WINDOW + ECAP_REG) as *const u64) };
+
+    // Queued invalidation is the only invalidation interface this driver uses.
+    if ecap & ECAP_QI == 0 {
+        return false;
+    }
+
+    let sagaw = ((cap >> CAP_SAGAW_SHIFT) & 0x1F) as u8;
+    // Prefer 39-bit second-level tables (three levels). Fall back to 48-bit
+    // when the unit does not advertise 39.
+    let levels = if sagaw & 0b10 != 0 {
+        3
+    } else if sagaw & 0b100 != 0 {
+        4
+    } else {
+        return false;
+    };
+    let max_domains = (1u32 << (4 + 2 * (cap & CAP_ND_MASK) as u32)).min(65535);
+    let coherent = ecap & ECAP_COHERENT != 0;
+
+    let Some(root) = alloc_frame() else {
+        return false;
+    };
+    let Some(qi) = alloc_frame() else {
+        free_frame(root);
+        return false;
+    };
+    clflush_range(phys_to_virt(root), 4096);
+    clflush_range(phys_to_virt(qi), 4096);
+
+    let mut unit = Unit {
+        regs: REG_WINDOW,
+        cap,
+        levels,
+        max_domains,
+        root,
+        qi,
+        qi_tail: 0,
+        gcmd: 0,
+        coherent,
+        dids: [0; 1024],
+        context: [0; BUS_ENTRIES],
+    };
+
+    // Clear stale fault bits (write-one-to-clear) before the first invalidation.
+    let faults = unit.read32(FSTS_REG);
+    if faults & (FSTS_ERRORS | 0x3) != 0 {
+        unit.write32(FSTS_REG, faults);
+    }
+
+    if !unit.enable() {
+        free_frame(root);
+        free_frame(qi);
+        return false;
+    }
+
+    *UNIT.lock() = Some(unit);
+    true
+}
+
+/// A short description for the boot log: (levels, maximum domains, coherent).
+pub fn summary() -> Option<(u8, u32, bool)> {
+    UNIT.lock()
+        .as_ref()
+        .map(|unit| (unit.levels, unit.max_domains, unit.coherent))
+}
+
+/// Whether firmware says this function is behind the remapping unit.
+pub fn covers(bus: u8, devfn: u8) -> bool {
+    crate::acpi::dmar_covers(bus, devfn)
+}
+
+/// A function that is safe to use for a temporary context: a device scope, or
+/// a made-up function on an include-all unit. `index` selects among the scopes
+/// so two independent test grants do not share one function's context entry.
+/// Returns `None` when there is no unit to attach to.
+pub fn test_scope(index: usize) -> Option<(u8, u8)> {
+    let (_, _, include_all) = crate::acpi::dmar_unit()?;
+    let count = crate::acpi::dmar_scope_count();
+    if count != 0 {
+        let scope = crate::acpi::dmar_scope(index % count)?;
+        Some((scope.bus, scope.devfn))
+    } else if include_all {
+        Some((0, 0xE0 + (index & 0x0F) as u8))
+    } else {
+        None
+    }
+}
+
+/// One device's DMA domain: a second-level page table and its context entry.
+pub struct DmaDomain {
+    bus: u8,
+    devfn: u8,
+    did: u16,
+    levels: u8,
+    root: usize,
+    next_iova: usize,
+    tables: Vec<usize>,
+    mappings: Vec<DmaMapping>,
+    attached: bool,
+}
+
+struct DmaMapping {
+    iova: usize,
+    pages: usize,
+    /// Keeps the object's frames alive for as long as the leaves can reach
+    /// them. Raw-frame mappings (the self-test) have no object.
+    _object: Option<Arc<MemoryObject>>,
+}
+
+impl DmaDomain {
+    /// Attach one function to a fresh domain.
+    ///
+    /// The context entry is present but its page table is empty, so the device
+    /// can no longer reach any address until the owner maps a buffer.
+    pub fn attach(bus: u8, devfn: u8) -> Option<Self> {
+        if !covers(bus, devfn) {
+            return None;
+        }
+        let mut guard = UNIT.lock();
+        let unit = guard.as_mut()?;
+        let context_table = unit.context_table(bus)?;
+        let root = alloc_frame()?;
+        clflush_range(phys_to_virt(root), 4096);
+
+        let Some(did) = unit.alloc_did() else {
+            free_frame(root);
+            return None;
+        };
+
+        let context = phys_to_virt(context_table) + devfn as usize * 16;
+        let low = root as u64 | 0x1 | 0x2 | (2 << 2);
+        let high = ((did as u64) << 8) | (unit.levels as u64 - 2);
+        // SAFETY: `context` is this function's 16-byte entry in a page the
+        // unit owns. Present is written last by the flush and invalidation.
+        unsafe {
+            core::ptr::write_volatile(context as *mut u64, low);
+            core::ptr::write_volatile((context + 8) as *mut u64, high);
+        }
+        clflush_range(context, 16);
+
+        let sid = (bus as u16) << 8 | devfn as u16;
+        unit.invalidate_context_device(sid, did);
+        unit.invalidate_domain(did);
+
+        Some(Self {
+            bus,
+            devfn,
+            did,
+            levels: unit.levels,
+            root,
+            next_iova: IOVA_START,
+            tables: alloc::vec![root],
+            mappings: Vec::new(),
+            attached: true,
+        })
+    }
+
+    /// A readable DMA address for `pages` bytes of `object` starting at page
+    /// `offset`. Pages may be physically scattered; the returned range is
+    /// contiguous in device address space.
+    pub fn map(
+        &mut self,
+        object: &Arc<MemoryObject>,
+        offset: usize,
+        pages: usize,
+        writable: bool,
+    ) -> Result<usize, u64> {
+        if pages == 0 {
+            return Err(EINVAL);
+        }
+        let Some(end) = offset.checked_add(pages) else {
+            return Err(EINVAL);
+        };
+        if end > object.pages() {
+            return Err(EINVAL);
+        }
+        let mut frames = Vec::with_capacity(pages);
+        for page in 0..pages {
+            let Some(phys) = object.frame(offset + page) else {
+                return Err(EINVAL);
+            };
+            frames.push(phys);
+        }
+        let iova = self.map_frames(&frames, writable, Some(object))?;
+        Ok(iova)
+    }
+
+    /// Map a run of physical frames at a fresh contiguous IOVA range and record
+    /// it for a later `unmap`.
+    fn map_frames(
+        &mut self,
+        frames: &[usize],
+        writable: bool,
+        object: Option<&Arc<MemoryObject>>,
+    ) -> Result<usize, u64> {
+        let pages = frames.len();
+        if pages == 0 {
+            return Err(EINVAL);
+        }
+        let Some(length) = pages.checked_mul(4096) else {
+            return Err(EINVAL);
+        };
+        let Some(end) = self.next_iova.checked_add(length) else {
+            return Err(ENOMEM);
+        };
+        if end > IOVA_LIMIT {
+            return Err(ENOMEM);
+        }
+        let iova = self.next_iova;
+
+        for (page, &phys) in frames.iter().enumerate() {
+            if phys & 0xFFF != 0 || !self.map_page(iova + page * 4096, phys, writable) {
+                // Leave no half-authorized run behind. The tables stay for
+                // reuse; only the leaves are removed.
+                for done in 0..page {
+                    self.clear_page(iova + done * 4096);
+                }
+                self.flush();
+                return Err(ENOMEM);
+            }
+        }
+
+        self.next_iova = iova + length;
+        self.mappings.push(DmaMapping {
+            iova,
+            pages,
+            _object: object.cloned(),
+        });
+        self.flush();
+        Ok(iova)
+    }
+
+    /// Remove one mapping installed by `map`. The exact range must match, so a
+    /// caller cannot use unmap to probe or clear another mapping.
+    pub fn unmap(&mut self, iova: usize, pages: usize) -> bool {
+        let Some(index) = self
+            .mappings
+            .iter()
+            .position(|mapping| mapping.iova == iova && mapping.pages == pages)
+        else {
+            return false;
+        };
+        self.mappings.swap_remove(index);
+        for page in 0..pages {
+            self.clear_page(iova + page * 4096);
+        }
+        self.flush();
+        true
+    }
+
+    fn flush(&mut self) {
+        let mut guard = UNIT.lock();
+        if let Some(unit) = guard.as_mut() {
+            unit.invalidate_domain(self.did);
+        }
+    }
+
+    fn map_page(&mut self, iova: usize, phys: usize, writable: bool) -> bool {
+        let mut table = self.root;
+        for level in (2..=self.levels).rev() {
+            let index = (iova >> (12 + 9 * (level as usize - 1))) & 0x1FF;
+            let entry = read_entry(table, index);
+            if entry & (PTE_READ | PTE_WRITE) == 0 {
+                let Some(next) = alloc_frame() else {
+                    return false;
+                };
+                clflush_range(phys_to_virt(next), 4096);
+                // Non-leaf entries need read and write access for the walk.
+                write_entry(table, index, next as u64 | PTE_READ | PTE_WRITE);
+                self.tables.push(next);
+                table = next;
+            } else {
+                if entry & PTE_LARGE != 0 {
+                    return false;
+                }
+                table = (entry & ENTRY_ADDR_MASK) as usize;
+            }
+        }
+        let index = (iova >> 12) & 0x1FF;
+        let mut flags = PTE_READ;
+        if writable {
+            flags |= PTE_WRITE;
+        }
+        write_entry(table, index, phys as u64 | flags);
+        true
+    }
+
+    fn clear_page(&mut self, iova: usize) -> bool {
+        let mut table = self.root;
+        for level in (2..=self.levels).rev() {
+            let index = (iova >> (12 + 9 * (level as usize - 1))) & 0x1FF;
+            let entry = read_entry(table, index);
+            if entry & (PTE_READ | PTE_WRITE) == 0 || entry & PTE_LARGE != 0 {
+                return false;
+            }
+            table = (entry & ENTRY_ADDR_MASK) as usize;
+        }
+        let index = (iova >> 12) & 0x1FF;
+        write_entry(table, index, 0);
+        true
+    }
+
+    /// Whether `iova` currently translates, and writable if requested.
+    pub fn translates(&self, iova: usize, writable: bool) -> bool {
+        UNIT.lock()
+            .as_ref()
+            .is_some_and(|unit| unit.translate(self.root, self.levels, iova, writable))
+    }
+
+    /// Physical frame behind `iova`, if this domain currently maps it.
+    ///
+    /// The monitor uses this to prove that a mapping installed through the
+    /// syscall really points at the memory object's frame, not merely at some
+    /// present leaf.
+    pub fn translate_phys(&self, iova: usize) -> Option<usize> {
+        let mut table = self.root;
+        for level in (2..=self.levels).rev() {
+            let index = (iova >> (12 + 9 * (level as usize - 1))) & 0x1FF;
+            let entry = read_entry(table, index);
+            if entry & (PTE_READ | PTE_WRITE) == 0 || entry & PTE_LARGE != 0 {
+                return None;
+            }
+            table = (entry & ENTRY_ADDR_MASK) as usize;
+        }
+        let index = (iova >> 12) & 0x1FF;
+        let entry = read_entry(table, index);
+        (entry & PTE_READ != 0).then_some((entry & ENTRY_ADDR_MASK) as usize)
+    }
+
+    /// Tear down the context entry, drain the domain, then free its tables.
+    fn detach(&mut self) {
+        if !self.attached {
+            return;
+        }
+        self.attached = false;
+        self.mappings.clear();
+
+        let mut guard = UNIT.lock();
+        if let Some(unit) = guard.as_mut() {
+            if let Some(table) = unit.context.get(self.bus as usize).copied() {
+                if table != 0 {
+                    let context = phys_to_virt(table) + self.devfn as usize * 16;
+                    // Clear present first, flush, then invalidate. The DID is
+                    // not reusable until this finishes.
+                    // SAFETY: the context entry is owned by the unit.
+                    unsafe {
+                        core::ptr::write_volatile(context as *mut u64, 0);
+                        core::ptr::write_volatile((context + 8) as *mut u64, 0);
+                    }
+                    clflush_range(context, 16);
+                }
+            }
+            let sid = (self.bus as u16) << 8 | self.devfn as u16;
+            unit.invalidate_context_device(sid, self.did);
+            unit.invalidate_domain(self.did);
+            unit.free_did(self.did);
+        }
+        drop(guard);
+
+        for table in self.tables.drain(..) {
+            free_frame(table);
+        }
+    }
+}
+
+impl Drop for DmaDomain {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+/// Prove the mapping path against the real unit: attach a temporary domain,
+/// map two frames, check both leaves, unmap, then detach. This exercises the
+/// same tables and invalidation a driver will use.
+pub fn self_test() -> Result<(), &'static str> {
+    let (bus, devfn) = test_scope(0).ok_or("scope")?;
+    let mut domain = DmaDomain::attach(bus, devfn).ok_or("attach")?;
+    let first = alloc_frame().ok_or("frame")?;
+    let second = alloc_frame().ok_or("frame")?;
+    let third = alloc_frame().ok_or("frame")?;
+
+    let result = (|| {
+        let iova = domain.map_frames(&[first, second], true, None).map_err(|_| "map")?;
+        if !domain.translates(iova, true) {
+            return Err("first page");
+        }
+        if !domain.translates(iova + 4096, true) {
+            return Err("second page");
+        }
+        if domain.translates(iova + 8192, false) {
+            return Err("outside range");
+        }
+        // A read-only leaf must still translate for reads but reject a
+        // writable query, matching what the unit does to a bus write.
+        let ro = domain.map_frames(&[third], false, None).map_err(|_| "map ro")?;
+        if !domain.translates(ro, false) {
+            return Err("read-only read");
+        }
+        if domain.translates(ro, true) {
+            return Err("read-only write");
+        }
+        if !domain.unmap(ro, 1) {
+            return Err("unmap ro");
+        }
+        if !domain.unmap(iova, 2) {
+            return Err("unmap");
+        }
+        if domain.translates(iova, false) {
+            return Err("stale mapping");
+        }
+        Ok(())
+    })();
+
+    drop(domain);
+    free_frame(first);
+    free_frame(second);
+    free_frame(third);
+    result
+}

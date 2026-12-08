@@ -3,7 +3,9 @@
  *
  * QEMU (and multiboot v1 in general) will only hand a 32-bit machine to a
  * 32-bit ELF. This stub builds the initial page tables, enters long mode, and
- * jumps to the 64-bit kernel payload embedded at 1 MiB.
+ * jumps to the 64-bit kernel payload. QEMU places the payload at 1 MiB with a
+ * loader device, so the stub itself stays below the VGA window at 0xA0000 no
+ * matter how much the kernel grows.
  */
 
 .intel_syntax noprefix
@@ -35,12 +37,9 @@ _start:
     /* preserve the multiboot handoff: eax = magic, ebx = info */
     mov ebp, eax
 
-    /* copy the embedded 64-bit payload to 1 MiB */
-    mov esi, offset payload_start
-    mov edi, 0x100000
-    mov ecx, offset payload_end
-    sub ecx, offset payload_start
-    rep movsb
+    /* The boot loader already placed the 64-bit payload segment at 1 MiB;
+     * the far jump below enters it directly. Keeping the payload out of the
+     * low-memory stub image avoids the VGA window as the kernel grows. */
 
     /* zero stage-1 .bss (stack + page tables) */
     mov edi, offset __bss_start
@@ -150,7 +149,7 @@ gdt64_ptr:
 .section .bss
 .align 16
 boot_stack:
-    .skip 16384
+    .skip 8192
 boot_stack_top:
 
 .align 4096
@@ -164,14 +163,3 @@ boot_pdpt_hi:
     .skip 4096
 boot_pd_hi:
     .skip 4096
-
-/* ------------------------------------------------------------------ */
-/* 64-bit payload (flat binary, linked at 1 MiB)                       */
-/* ------------------------------------------------------------------ */
-.section .payload, "a"
-.align 16
-.global payload_start
-payload_start:
-.incbin "kernel64.bin"
-.global payload_end
-payload_end:

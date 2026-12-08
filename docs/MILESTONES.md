@@ -40,8 +40,21 @@ the function's routed interrupt line: discovery programs it masked, the first
 `SYS_IRQ_WAIT` arms it, and revoking the device capability masks it again. A
 ring-3 probe maps a synthetic grant, reads a kernel seed, writes a tag the
 monitor verifies through the direct map, waits on the grant's interrupt line, and
-is refused for a bad BAR, a kernel address, and a clash. Still open for M8:
-restricted DMA and the first virtio console and block drivers.
+is refused for a bad BAR, a kernel address, and a clash.
+
+Restricted DMA is in place. ACPI DMAR discovery names the first VT-d unit and
+the PCI functions it covers; the kernel enables translation with an empty root
+table, so an unassigned function faults instead of reaching memory. Each
+`DeviceGrant` owns one second-level domain and context entry. `SYS_DMA_MAP`
+installs only the named memory object's frames, at a device address distinct
+from the physical address, and requires `WRITE` on both handles for a writable
+mapping. Revocation clears the context, invalidates the domain with
+read/write drain, and frees the tables. The ring-3 `dma` probe installs live
+mappings while the monitor walks the second-level table and proves each leaf
+matches the object's frame; it then proves unmapped, out-of-range, empty,
+read-only-memory, and read-only-device requests are refused, revokes the grant,
+and confirms new DMA and the old unmap fail. Still open for M8: the first virtio
+console and block drivers.
 
 A security increment closed the gaps that were reachable from ring 3 before the
 device work continues. Revocation now walks live domains and removes PTEs whose
@@ -80,5 +93,5 @@ worker that crashes, observing the failure, and restarting it. Still open for
 M7: a service registry with restart policy limits, kill/job control, and
 mounting the first long-running service in the namespace.
 
-After M12: SMP scaling, IOMMU, live service upgrade, snapshots, Linux ABI
+After M12: SMP scaling, interrupt remapping, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.

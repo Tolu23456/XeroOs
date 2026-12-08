@@ -31,6 +31,45 @@ static ECAM_SEGMENT: AtomicU32 = AtomicU32::new(0);
 static ECAM_START_BUS: AtomicU32 = AtomicU32::new(0);
 static ECAM_END_BUS: AtomicU32 = AtomicU32::new(0);
 
+/// One function named by a DMAR device scope.
+#[derive(Clone, Copy)]
+pub struct DeviceScope {
+    pub bus: u8,
+    pub devfn: u8,
+}
+
+impl DeviceScope {
+    const EMPTY: Self = Self { bus: 0, devfn: 0 };
+}
+
+/// Functions the DMAR device scopes say are behind the remapping unit.
+pub const MAX_DMAR_SCOPES: usize = 64;
+
+/// The first DMA remapping unit described by the DMAR table.
+#[derive(Clone, Copy)]
+struct DmarUnit {
+    present: bool,
+    base: usize,
+    segment: u16,
+    /// The unit translates every function on its segment, not just the scopes.
+    include_all: bool,
+    scope_count: usize,
+    scopes: [DeviceScope; MAX_DMAR_SCOPES],
+}
+
+impl DmarUnit {
+    const EMPTY: Self = Self {
+        present: false,
+        base: 0,
+        segment: 0,
+        include_all: false,
+        scope_count: 0,
+        scopes: [DeviceScope::EMPTY; MAX_DMAR_SCOPES],
+    };
+}
+
+static DMAR: SpinLock<DmarUnit> = SpinLock::new(DmarUnit::EMPTY);
+
 /// A page-aligned window above the direct map used to read firmware tables.
 const WINDOW: usize = crate::memory::KERNEL_BASE + 0x5000_0000;
 /// Largest mapping the reader accepts (256 KiB, far more than an ACPI table).
@@ -60,6 +99,11 @@ pub fn init(mbi_addr: u32) -> bool {
     // consumed by `pci::init`. A missing MCFG is not fatal.
     if let Some(mcfg) = find_table(root, b"MCFG") {
         parse_mcfg(mcfg);
+    }
+    // The DMAR names the remapping hardware and the functions behind it. It is
+    // optional: a machine without an IOMMU boots with DMA unrestricted.
+    if let Some(dmar) = find_table(root, b"DMAR") {
+        parse_dmar(dmar);
     }
     match find_table(root, b"APIC") {
         Some(madt) => parse_madt(madt),
@@ -107,6 +151,48 @@ pub fn pcie_ecam() -> Option<(usize, u16, u8, u8)> {
         ECAM_START_BUS.load(Ordering::Acquire) as u8,
         ECAM_END_BUS.load(Ordering::Acquire) as u8,
     ))
+}
+
+/// The first DMA remapping unit: register base, PCI segment, and whether it
+/// covers every function on that segment.
+///
+/// Returns `None` when the firmware supplied no DMAR table or no DRHD entry.
+pub fn dmar_unit() -> Option<(usize, u16, bool)> {
+    let unit = *DMAR.lock();
+    if unit.present && unit.base != 0 {
+        Some((unit.base, unit.segment, unit.include_all))
+    } else {
+        None
+    }
+}
+
+/// Number of PCI functions the DMAR device scopes name.
+pub fn dmar_scope_count() -> usize {
+    DMAR.lock().scope_count
+}
+
+/// The `index`th PCI function named by a DMAR device scope.
+pub fn dmar_scope(index: usize) -> Option<DeviceScope> {
+    let unit = *DMAR.lock();
+    if index < unit.scope_count {
+        Some(unit.scopes[index])
+    } else {
+        None
+    }
+}
+
+/// Whether the DMAR unit claims authority over one PCI function.
+pub fn dmar_covers(bus: u8, devfn: u8) -> bool {
+    let unit = *DMAR.lock();
+    if !unit.present {
+        return false;
+    }
+    if unit.include_all {
+        return true;
+    }
+    unit.scopes[..unit.scope_count]
+        .iter()
+        .any(|scope| scope.bus == bus && scope.devfn == devfn)
 }
 
 /// Run `f` over a slice of physical memory, mapping it into the scratch window.
@@ -396,6 +482,90 @@ fn parse_mcfg(phys: usize) -> bool {
             ECAM_SEGMENT.store(segment, Ordering::Release);
             ECAM_START_BUS.store(start as u32, Ordering::Release);
             ECAM_END_BUS.store(end as u32, Ordering::Release);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Parse the DMAR and record the first remapping unit plus its device scopes.
+///
+/// The table is a sequence of variable-length structures after the 48-byte
+/// header. Only a DRHD (type 0) matters to the DMA-remapping driver: it names
+/// the unit's register base, the PCI segment, and the functions it translates.
+/// Scope entries for bridges (type 2) are ignored because firmware also emits
+/// an endpoint scope for every function behind them; the IOAPIC scope (type 3)
+/// belongs to interrupt remapping, which is not enabled yet.
+fn parse_dmar(phys: usize) -> bool {
+    let length = match with_window(phys, 48, |bytes| {
+        if &bytes[..4] != b"DMAR" {
+            return 0;
+        }
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize
+    }) {
+        Some(length) if (48..=WINDOW_MAX_PAGES * 4096).contains(&length) => length,
+        _ => return false,
+    };
+
+    let parsed = with_window(phys, length, |bytes| {
+        if !checksum(&bytes[..length]) {
+            return DmarUnit::EMPTY;
+        }
+
+        let mut unit = DmarUnit::EMPTY;
+        let mut offset = 48;
+        while offset + 4 <= length {
+            let kind = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+            let size = u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]) as usize;
+            if size < 4 || offset + size > length {
+                break;
+            }
+            if kind == 0 && size >= 16 && !unit.present {
+                let flags = bytes[offset + 4];
+                unit.base = u64::from_le_bytes([
+                    bytes[offset + 8],
+                    bytes[offset + 9],
+                    bytes[offset + 10],
+                    bytes[offset + 11],
+                    bytes[offset + 12],
+                    bytes[offset + 13],
+                    bytes[offset + 14],
+                    bytes[offset + 15],
+                ]) as usize;
+                unit.segment = u16::from_le_bytes([bytes[offset + 6], bytes[offset + 7]]);
+                unit.include_all = flags & 1 != 0;
+                unit.present = unit.base != 0;
+
+                // Device scopes follow the fixed 16-byte DRHD body.
+                let mut scope = offset + 16;
+                while scope + 6 <= offset + size {
+                    let kind = bytes[scope];
+                    let len = bytes[scope + 1] as usize;
+                    if len < 6 || scope + len > offset + size {
+                        break;
+                    }
+                    // Type 1 is a PCI endpoint: one path entry, a bus and a
+                    // device/function pair.
+                    if kind == 1
+                        && len >= 8
+                        && unit.scope_count < MAX_DMAR_SCOPES
+                    {
+                        let bus = bytes[scope + 5];
+                        let devfn = (bytes[scope + 6] & 0x1F) << 3 | (bytes[scope + 7] & 7);
+                        unit.scopes[unit.scope_count] = DeviceScope { bus, devfn };
+                        unit.scope_count += 1;
+                    }
+                    scope += len;
+                }
+            }
+            offset += size;
+        }
+        unit
+    });
+
+    match parsed {
+        Some(unit) if unit.present => {
+            *DMAR.lock() = unit;
             true
         }
         _ => false,

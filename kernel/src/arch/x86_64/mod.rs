@@ -121,6 +121,29 @@ pub unsafe fn clac() {
     }
 }
 
+/// Write one cache line back and invalidate it.
+///
+/// VT-d page tables are in normal cacheable RAM. When the remapping unit does
+/// not advertise coherent walks, software must flush a table or context entry
+/// after writing it and before the hardware may read it.
+pub fn clflush(addr: usize) {
+    // SAFETY: `clflush` accepts any linear address; an invalid address would
+    // fault exactly as an ordinary load from it would.
+    unsafe {
+        asm!("clflush [{}]", in(reg) addr, options(nostack, preserves_flags));
+    }
+}
+
+/// Flush a byte range one cache line at a time.
+pub fn clflush_range(start: usize, len: usize) {
+    let mut line = start & !63;
+    let end = start.saturating_add(len);
+    while line < end {
+        clflush(line);
+        line += 64;
+    }
+}
+
 /// CPUID leaf/subleaf. Returns `(EAX, EBX, ECX, EDX)`.
 pub fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     let eax: u32;

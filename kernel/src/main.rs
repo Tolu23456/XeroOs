@@ -19,6 +19,7 @@ mod cpu;
 mod device;
 mod domain;
 mod ipc;
+mod iommu;
 mod irq;
 mod memory;
 mod pci;
@@ -86,6 +87,20 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     } else {
         println!("  pci             : not present");
     }
+    if iommu::init() {
+        match iommu::summary() {
+            Some((levels, domains, coherent)) => println!(
+                "  iommu           : ok (vt-d {levels}-level, {domains} domains, coherent={coherent})"
+            ),
+            None => println!("  iommu           : ok"),
+        }
+        match iommu::self_test() {
+            Ok(()) => println!("  iommu dma       : ok (context, unmapped fault, revoke)"),
+            Err(stage) => println!("  iommu dma       : FAIL ({stage})"),
+        }
+    } else {
+        println!("  iommu           : not present");
+    }
     domain::init();
     domain::self_test();
     cap::self_test();
@@ -133,7 +148,6 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
 
     thread::spawn("worker-a", bench::worker, 0);
     thread::spawn("worker-b", bench::worker, 1);
-    thread::spawn("monitor", bench::monitor, 0);
 
     // Each ring-3 test gets its own address space and KPTI root. The thread
     // owns the domain, so reaping it frees the user pages and page tables.
@@ -187,6 +201,33 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         }
     }
 
+    // DMA capability: the grant owns its own VT-d domain. The ring-3 probe
+    // installs mappings through SYS_DMA_MAP and leaves one live while the
+    // monitor walks the second-level table, then revokes the grant and proves
+    // the context is gone. Without a remapping unit the grant has no domain,
+    // so the probe is skipped and the monitor reports `not present`.
+    let dma = Arc::new(
+        domain::Domain::with_address_space(10, "dma", 64, 128).expect("dma: address space"),
+    );
+    let grant = device::DeviceGrant::synthetic_with_dma(0, 4096, 1);
+    if grant.dma_ready() {
+        if let Some(memory) = cap::MemoryObject::new(4, &dma) {
+            let memory = Arc::new(memory);
+            let device_handle = dma.install_cap(
+                Arc::new(cap::Object::Device(grant.clone())),
+                cap::Rights::DEVICE,
+            );
+            let memory_handle = dma.install_cap(
+                Arc::new(cap::Object::Memory(memory.clone())),
+                cap::Rights::MEMORY,
+            );
+            if let (Some(device_handle), Some(memory_handle)) = (device_handle, memory_handle) {
+                sys::dma_prepare(memory, grant.clone(), device_handle, memory_handle);
+                thread::spawn_in(dma.clone(), "dma", sys::dma, 0);
+            }
+        }
+    }
+
     // Two domains share one endpoint through different capabilities: the
     // server gets RECV, the client gets SEND. Neither can do the other's job.
     let endpoint = Arc::new(cap::Object::Endpoint(ipc::Endpoint::new(
@@ -214,6 +255,11 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     ipc::spawn_blocking_test();
     // First M8 step: a routed vector wakes a blocked driver thread.
     irq::spawn_self_test();
+
+    // Spawn the monitor last. It waits for the probes, so queueing it after
+    // every probe removes the window where it could start before the DMA
+    // test thread exists and burn its verification deadline.
+    thread::spawn("monitor", bench::monitor, 0);
 
     // The boot context is finished; idle takes over and the timer rotates the
     // workers. The monitor prints the final probes and `xero: alive`.

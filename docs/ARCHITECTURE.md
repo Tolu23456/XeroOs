@@ -94,12 +94,15 @@ than the namespace entry that a service chooses to publish.
 ## Boot path
 
 1. QEMU's multiboot loader enters the 32-bit stage-1 image
-   (`boot/boot32.S`) at 0x10000 with paging off.
-2. Stage 1 copies the embedded flat 64-bit payload to 1 MiB and builds two
-   mappings of the first 1 GiB with 2 MiB pages: a bootstrap identity map and
-   the higher-half kernel map at `0xFFFFFFFF80000000`. It enables PAE + long
-   mode + paging, loads a 64-bit GDT, and jumps to the payload's physical
-   entry at `0x100000`.
+   (`boot/boot32.S`) at 0x10000 with paging off. QEMU's multiboot loader
+   flattens the ELF's address range into one low-memory blob, so the stub is a
+   separate small ELF and the flat 64-bit payload is placed at 1 MiB with a
+   `loader` device. The stub therefore stays below the VGA window no matter how
+   large the kernel grows.
+2. Stage 1 builds two mappings of the first 1 GiB with 2 MiB pages: a bootstrap
+   identity map and the higher-half kernel map at `0xFFFFFFFF80000000`. It
+   enables PAE + long mode + paging, loads a 64-bit GDT, and jumps to the
+   payload's physical entry at `0x100000`.
 3. `kernel/entry64.S` immediately jumps to its linked higher-half address,
    loads the flat data segments, switches to its own stack with RIP-relative
    addressing, clears `.bss`, enables SSE, and calls the Rust `kernel_main`.
@@ -291,16 +294,48 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   address as `USER|NX|PCD|PWT`. The PCD/PWT pair selects the uncached memory
   type; `NX` means a BAR can never be executed. Only the owning domain can name
   the range, because the physical address is reachable only through the handle.
-- **Proof:** a kernel self-test maps a fresh frame through a synthetic grant and
-  checks the user mapping, while a ring-3 `mmio` probe maps the page, reads the
-  kernel's seed, writes a tag, and has the monitor verify the tag through the
-  direct map. The same probe waits on the grant's interrupt line, proving the
-  device handle carries both MMIO and IRQ authority. It also proves a bad BAR
-  index, a kernel address, and a clashing mapping are refused.
+- **DMA remapping:** the ACPI DMAR names the first remapping unit and the PCI
+  functions it covers. `iommu::init` maps its register page uncached, requires
+  queued invalidation, prefers 39-bit second-level tables (three levels) and
+  falls back to 48-bit, then enables translation with an empty root table. A
+  function with no context entry cannot DMA at all, so the default is closed.
+  Each `DeviceGrant` covers its function with one DID and one second-level page
+  table; the context entry is present, fault-enabling, and points at an empty
+  table until the owner maps a buffer.
+- **DMA authority:** the same device handle carries DMA. `SYS_DMA_MAP` takes a
+  device handle, a `MemoryObject` handle, first page, page count, and a
+  write flag. It requires `MAP|READ` on the device (plus `WRITE` when the
+  device may write) and `MAP|READ` on the object (plus `WRITE`). Only the object's frames
+  are installed; device addresses start at `0x1_0000_0000` and are deliberately
+  not physical addresses. `SYS_DMA_UNMAP` requires the exact range a previous
+  map returned. A grant without a domain returns `EBADF`.
+- **DMA revocation:** revoking the device lineage clears the function's context
+  entry, submits a device-selective context invalidation and a domain IOTLB
+  invalidation (with read/write drain when the unit advertises it), frees the
+  second-level tables, and returns the DID. A revoked driver cannot keep
+  bus-mastering into buffers it mapped before the revoke.
+- **Coherence:** page tables and context tables are normal cached RAM. The
+  driver writes them and `clflush`es each touched line before publishing the
+  invalidation. QEMU does not advertise `ECAP.Coherent`, so this is required;
+  the code takes the same path on every unit.
+- **Proof:** a kernel self-test maps frames, checks a read-only leaf rejects a
+  writable query, unmaps, and confirms the stale mapping is gone. A ring-3
+  `dma` probe maps two live ranges through `SYS_DMA_MAP` and waits while the
+  monitor walks the second-level table and proves each leaf points at the
+  memory object's frame. The probe then proves an unmapped device address, an
+  out-of-range run, an empty run, writable DMA through a read-only memory
+  handle, and writable DMA through a device handle without `WRITE` are refused;
+  revoking the device makes new maps and the old unmap fail with `EACCES`.
+- **MMIO proof:** a kernel self-test maps a fresh frame through a synthetic
+  grant and checks the user mapping, while a ring-3 `mmio` probe maps the page,
+  reads the kernel's seed, writes a tag, and has the monitor verify the tag
+  through the direct map. The same probe waits on the grant's interrupt line,
+  proving the device handle carries both MMIO and IRQ authority. It also proves
+  a bad BAR index, a kernel address, and a clashing mapping are refused.
 
 Still to come: XMM save/restore in the stubs, FADT parsing to replace the
-hard-coded PM timer port, a deadline queue, restricted DMA, and the first virtio
-driver.
+hard-coded PM timer port, a deadline queue, interrupt remapping and ATS, and the
+first virtio driver.
 
 ## Ring 3 and syscall entry
 
@@ -601,6 +636,8 @@ Each invariant has a negative test in the boot harness:
 4. A domain cannot starve another; the scheduler enforces quotas.
 5. The kernel never dereferences an unvalidated user pointer.
 6. Device MMIO is mapped only into the owning driver domain.
+7. A device can DMA only into frames its grant mapped, and revocation closes the
+   context instead of leaving a translated range behind.
 
 ## Service model
 
