@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::memory::multiboot::MultibootInfo;
-use crate::memory::{map_page, unmap_page};
+use crate::memory::{map_page, unmap_page, NX};
 use crate::sync::SpinLock;
 
 /// Enabled processor entries recorded from the MADT.
@@ -123,7 +123,7 @@ fn with_window<T>(phys: usize, len: usize, f: impl FnOnce(&[u8]) -> T) -> Option
 
     let _guard = WINDOW_LOCK.lock();
     for i in 0..pages {
-        map_page(WINDOW + i * 4096, base + i * 4096, 0);
+        map_page(WINDOW + i * 4096, base + i * 4096, NX);
     }
     // SAFETY: the pages just mapped cover `phys` through `phys + len`.
     let bytes = unsafe { core::slice::from_raw_parts((WINDOW + offset) as *const u8, len) };

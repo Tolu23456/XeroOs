@@ -171,6 +171,38 @@ pub fn features() -> Features {
     Features { nx, smep, smap }
 }
 
+/// Enable the two page-table features the kernel's own mappings depend on.
+///
+/// This runs before `memory::init` so `paging::init` may install a no-execute
+/// direct map and a read-only text section. `CR0.WP` makes supervisor writes
+/// honour read-only PTEs, and `EFER.NXE` gives bit 63 its no-execute meaning;
+/// setting NX bits while `EFER.NXE` is clear would be a reserved-bit fault.
+///
+/// SMEP/SMAP are deliberately left to `enable_hardening`: the boot self-tests
+/// read user pages from ring 0 to prove the CR3 switch.
+pub fn enable_nx() -> Features {
+    let features = features();
+    assert!(features.nx, "kernel requires NX support");
+
+    // SAFETY: CPUID reported NX, and setting WP/NXE does not change existing
+    // mappings until a PTE opts in.
+    unsafe {
+        let efer = rdmsr(IA32_EFER);
+        wrmsr(IA32_EFER, efer | EFER_NXE);
+        let cr0 = read_cr0();
+        write_cr0(cr0 | (1 << 16)); // WP
+
+        assert_eq!(
+            rdmsr(IA32_EFER) & EFER_NXE,
+            EFER_NXE,
+            "EFER.NXE did not stick"
+        );
+        assert_eq!(read_cr0() & (1 << 16), 1 << 16, "CR0.WP did not stick");
+    }
+
+    features
+}
+
 /// Turn on the protection features this CPU supports.
 ///
 /// `CR0.WP` makes supervisor writes respect read-only PTEs, `EFER.NXE` makes

@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::x86_64::port::{inl, outb};
 use crate::arch::x86_64::{rdmsr, wrmsr};
-use crate::memory::{map_page, KERNEL_BASE, WRITABLE};
+use crate::memory::{map_page, KERNEL_BASE, WRITABLE, NX};
 
 const APIC_BASE_MSR: u32 = 0x1B;
 const APIC_ENABLE: u64 = 1 << 11;
@@ -160,7 +160,7 @@ pub fn init() {
         unsafe { wrmsr(APIC_BASE_MSR, base | APIC_ENABLE) };
     }
 
-    map_page(APIC_VIRT, phys, WRITABLE | PAGE_CACHE_DISABLE);
+    map_page(APIC_VIRT, phys, WRITABLE | PAGE_CACHE_DISABLE | NX);
 
     // Enable the LAPIC and give it a spurious vector.
     write(REG_SVR, 0x100 | SPURIOUS_VECTOR);

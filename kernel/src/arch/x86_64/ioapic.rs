@@ -15,7 +15,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::memory::{map_page, KERNEL_BASE, WRITABLE};
+use crate::memory::{map_page, KERNEL_BASE, WRITABLE, NX};
 
 /// Legacy address of the first I/O APIC when the firmware describes none.
 const IOAPIC_PHYS_FALLBACK: usize = 0xFEC0_0000;
@@ -54,7 +54,7 @@ fn write(reg: u32, value: u32) {
 /// Map the controller and record how many GSIs it has.
 pub fn init() -> bool {
     let phys = crate::acpi::ioapic_address().unwrap_or(IOAPIC_PHYS_FALLBACK);
-    map_page(IOAPIC_VIRT, phys, WRITABLE | PAGE_CACHE_DISABLE);
+    map_page(IOAPIC_VIRT, phys, WRITABLE | PAGE_CACHE_DISABLE | NX);
 
     let version = read(REG_VERSION);
     if version == 0 || version == u32::MAX {

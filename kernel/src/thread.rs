@@ -470,14 +470,21 @@ pub fn take_timeout() -> bool {
     unsafe { (*thread).timed_out.swap(false, Ordering::AcqRel) }
 }
 
+/// Longest a blocking syscall may park a thread when the caller asks for no
+/// deadline.
+///
+/// Order I requires that no syscall can block forever. A zero timeout used to
+/// mean "never wake"; it now means this bound. Server loops must treat
+/// `ETIMEDOUT` as "retry", which they already do for explicit deadlines.
+pub const DEFAULT_WAIT_MS: u64 = 60_000;
+
 /// Convert a timeout in milliseconds to an absolute timer tick.
 ///
-/// Zero means no deadline. A nonzero request always gets at least one tick so
-/// it cannot expire before the caller even blocks.
+/// Zero selects `DEFAULT_WAIT_MS` rather than an unbounded wait. A nonzero
+/// request always gets at least one tick so it cannot expire before the caller
+/// even blocks.
 pub fn deadline_after_ms(ms: u64) -> u64 {
-    if ms == 0 {
-        return 0;
-    }
+    let ms = if ms == 0 { DEFAULT_WAIT_MS } else { ms };
     let ticks = ms
         .div_ceil(crate::arch::x86_64::apic::TICK_MS)
         .max(1);

@@ -82,7 +82,7 @@ pub struct Device {
 }
 
 impl Device {
-    const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         address: 0,
         vendor: 0,
         id: 0,
@@ -416,7 +416,9 @@ fn with_config_mut<T>(
     let phys = ecam + ((bus - start_bus as usize) << 20) + (slot << 15) + (function << 12);
 
     let _guard = WINDOW_LOCK.lock();
-    map_page(WINDOW, phys, 0);
+    // BAR sizing writes configuration space, and CR0.WP is on, so the scratch
+    // window must be mapped writable. Configuration space is never executable.
+    map_page(WINDOW, phys, crate::memory::WRITABLE | crate::memory::NX);
     // SAFETY: `WINDOW` now maps this function's complete 4 KiB ECAM page.
     let bytes = unsafe { core::slice::from_raw_parts_mut(WINDOW as *mut u8, 4096) };
     let result = f(bytes);

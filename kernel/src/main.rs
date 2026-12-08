@@ -65,6 +65,9 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     arch::x86_64::gdt::init();
     arch::x86_64::gdt::load(0);
 
+    // The kernel image is mapped with per-section permissions during
+    // `memory::init`, so NX and WP must be enabled before that runs.
+    arch::x86_64::enable_nx();
     memory::init(mbi);
     if acpi::init(mbi) {
         print!("  acpi            : ok ({} cpus", acpi::cpu_count());

@@ -374,7 +374,11 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                                     words: [frame.rdx, frame.r10, frame.r8, frame.r9],
                                     cap: Some(cap),
                                 };
-                                match ipc::send(endpoint, message, 0) {
+                                match ipc::send(
+                                    endpoint,
+                                    message,
+                                    crate::thread::deadline_after_ms(0),
+                                ) {
                                     Ok(()) => 0,
                                     Err(code) => code,
                                 }

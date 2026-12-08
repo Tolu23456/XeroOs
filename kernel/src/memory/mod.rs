@@ -7,8 +7,8 @@ mod heap;
 mod paging;
 
 pub use frame::{
-    alloc_frame, cache_self_test, enable_local_cache, free_frame, free_frames, kernel_end, reserve,
-    stats, RESERVE_FRAMES,
+    alloc_frame, cache_self_test, enable_local_cache, free_frame, free_frames, kernel_end,
+    overlaps_usable_ram, reserve, stats, RESERVE_FRAMES,
 };
 pub use paging::{
     copy_entry, create_root, drop_identity, map_kernel_trampoline, map_page, map_page_in,
@@ -17,6 +17,10 @@ pub use paging::{
 };
 
 use multiboot::MultibootInfo;
+
+/// Placeholder in writable data for the W^X self-test. Its address must resolve
+/// to a writable, no-execute page.
+static WX_PROBE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Base of the kernel's higher-half direct map. Physical address `p` is also
 /// visible at `KERNEL_BASE + p`, and the kernel image is linked at
@@ -84,7 +88,7 @@ fn self_test() {
     let phys = alloc_frame().expect("paging self-test: alloc frame");
     let virt = 0x4000_0000; // exactly 1 GiB
     assert_eq!(translate(virt), None);
-    map_page(virt, phys, WRITABLE);
+    map_page(virt, phys, WRITABLE | NX);
     assert_eq!(translate(virt), Some(phys));
     // SAFETY: `virt` now maps `phys`, which we own.
     unsafe {
@@ -99,7 +103,7 @@ fn self_test() {
     // Splitting a 2 MiB identity-map page must preserve the rest of it.
     let phys = alloc_frame().expect("split self-test: alloc frame");
     let virt = 0x3FF0_0000; // inside the last 2 MiB of the identity map
-    map_page(virt, phys, WRITABLE);
+    map_page(virt, phys, WRITABLE | NX);
     // SAFETY: `virt` now maps `phys`, which we own.
     unsafe {
         core::ptr::write_volatile(virt as *mut u32, 0x1234_5678);
@@ -145,4 +149,26 @@ fn self_test() {
     assert_eq!(values[512], 512);
     drop(values);
     println!("    heap   : ok");
+
+    // Kernel W^X: the image carries per-section permissions, and the direct map
+    // is writable but never executable. These are the bits CR0.WP and EFER.NXE
+    // act on, so checking the leaf entries proves the mapping policy.
+    let root = pml4_phys();
+    let (_, text) = translate_flags_in(root, self_test as *const () as usize)
+        .expect("wx self-test: text is unmapped");
+    assert_eq!(text & WRITABLE, 0, "wx self-test: text is writable");
+    assert_eq!(text & NX, 0, "wx self-test: text is non-executable");
+
+    let (_, data) = translate_flags_in(root, core::ptr::addr_of!(WX_PROBE) as usize)
+        .expect("wx self-test: data is unmapped");
+    assert_ne!(data & WRITABLE, 0, "wx self-test: data is read-only");
+    assert_ne!(data & NX, 0, "wx self-test: data is executable");
+
+    let frame = alloc_frame().expect("wx self-test: alloc frame");
+    let (_, direct) = translate_flags_in(root, phys_to_virt(frame))
+        .expect("wx self-test: direct map is missing");
+    assert_ne!(direct & WRITABLE, 0, "wx self-test: direct map is read-only");
+    assert_ne!(direct & NX, 0, "wx self-test: direct map is executable");
+    free_frame(frame);
+    println!("    wx     : ok (text RX, data and direct map NX)");
 }

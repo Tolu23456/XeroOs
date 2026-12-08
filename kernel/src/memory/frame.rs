@@ -21,6 +21,43 @@ use crate::sync::SpinLock;
 
 pub const FRAME_SIZE: usize = 4096;
 
+/// Usable memory ranges reported by the firmware, used to reject a device BAR
+/// that would alias RAM. A fixed table is enough: firmware maps have a handful
+/// of fragments. An overflow fails closed, so an unusual map can refuse device
+/// grants but can never let one point at memory.
+const MAX_RAM_RANGES: usize = 64;
+
+struct RamRanges {
+    ranges: [(u64, u64); MAX_RAM_RANGES],
+    count: usize,
+    overflow: bool,
+}
+
+static RAM_RANGES: SpinLock<RamRanges> = SpinLock::new(RamRanges {
+    ranges: [(0, 0); MAX_RAM_RANGES],
+    count: 0,
+    overflow: false,
+});
+
+/// Whether `[base, base + len)` overlaps memory the firmware reported as usable.
+///
+/// A PCI BAR must describe device registers, never RAM. Firmware or a malicious
+/// device can misdecode a BAR onto a RAM range; granting and mapping that range
+/// would hand a driver read/write access to kernel or user memory.
+pub fn overlaps_usable_ram(base: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let end = base.saturating_add(len);
+    let ranges = RAM_RANGES.lock();
+    if ranges.overflow {
+        return true;
+    }
+    ranges.ranges[..ranges.count]
+        .iter()
+        .any(|&(start, stop)| base < stop && start < end)
+}
+
 /// The kernel's direct map covers the first 1 GiB of physical memory. Frames
 /// above this limit cannot be addressed until the map grows, so the bitmap only
 /// describes this range.
@@ -445,6 +482,30 @@ fn cached_free(cpu: usize, addr: usize) {
 
 /// Build the free-frame bitmap from the multiboot memory map.
 pub fn init(mbi: &MultibootInfo) {
+    // Record the firmware's usable ranges before the allocator clamps them to
+    // the direct-map limit: BAR provenance must see all RAM, not just the part
+    // this stage can allocate.
+    {
+        let mut ranges = RAM_RANGES.lock();
+        ranges.count = 0;
+        ranges.overflow = false;
+        for entry in mbi.mmap() {
+            if entry.kind != MMAP_AVAILABLE || entry.length == 0 {
+                continue;
+            }
+            if ranges.count == MAX_RAM_RANGES {
+                ranges.overflow = true;
+                break;
+            }
+            let index = ranges.count;
+            ranges.ranges[index] = (
+                entry.base,
+                entry.base.saturating_add(entry.length),
+            );
+            ranges.count += 1;
+        }
+    }
+
     let mut alloc = ALLOCATOR.lock();
     alloc.reset();
 

@@ -65,6 +65,9 @@ per-frame ownership state makes a double free a no-op.
 
 ### Deferred
 
+These were resolved in [ADR-0030](0030-kernel-wx-and-provenance.md); the
+original reasoning is kept here for history.
+
 - **Kernel W^X.** The kernel image and the 1 GiB direct map share one page
   directory of 2 MiB huge pages: `KERNEL_BASE + phys` *is* the direct map. Text
   cannot be mapped read-only without making the whole direct map read-only, and
@@ -105,5 +108,5 @@ per-frame ownership state makes a double free a no-op.
   same host, so the micro-change is a redundant-work removal, not a measured
   win; PCID-aware KPTI is the optimization that would actually move the
   syscall numbers and needs INVPCID-correct flushing.
-- Kernel W^X remains an open hardening item, tracked here so it is not mistaken
-  for done.
+- Kernel W^X was the remaining open hardening item in this increment; it is
+  now closed by ADR-0030.

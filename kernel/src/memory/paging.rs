@@ -2,10 +2,13 @@
 //!
 //! The kernel owns a root table in `.bss`. It maps the first 1 GiB of physical
 //! memory twice with 2 MiB huge pages: once at the higher-half base
-//! (`KERNEL_BASE`) where the kernel image is linked, and once as a bootstrap
-//! identity map for low-memory structures such as the AP trampoline. Both
-//! mappings share one page directory. `map_page` and `unmap_page` split huge
-//! pages on demand and allocate page tables from the frame allocator.
+//! (`KERNEL_BASE`) as the direct map, and once as a bootstrap identity map for
+//! low-memory structures such as the AP trampoline. The two mappings use
+//! separate page directories so the direct map can be non-executable without
+//! breaking the trampoline. The kernel image shares the direct map, so its huge
+//! pages are split to give `.text` execute-only rights and everything else a
+//! no-execute mapping. `map_page` and `unmap_page` split huge pages on demand
+//! and allocate page tables from the frame allocator.
 //!
 //! The same walk also runs against a domain-owned root. A domain root is a
 //! physical PML4 address; callers reach it through the direct map. Page-table
@@ -56,41 +59,123 @@ impl PageTable {
 static mut PML4: PageTable = PageTable::zeroed();
 static mut PDPT_LO: PageTable = PageTable::zeroed();
 static mut PDPT_HI: PageTable = PageTable::zeroed();
-static mut PD: PageTable = PageTable::zeroed();
+static mut PD_LO: PageTable = PageTable::zeroed();
+static mut PD_HI: PageTable = PageTable::zeroed();
+
+const HUGE_SIZE: usize = 0x20_0000;
 
 unsafe fn pml4() -> *mut PageTable {
     // SAFETY: taking the address of a static mut does not read or write it.
     core::ptr::addr_of_mut!(PML4)
 }
 
+extern "C" {
+    static __text_start: u8;
+    static __rodata_start: u8;
+    static __data_start: u8;
+}
+
 /// Install the kernel's own page tables.
 ///
-/// PML4[511] is the higher-half kernel/direct map; PML4[0] keeps a bootstrap
-/// identity map for low memory. Both PDPTs point at the same 1 GiB page
-/// directory, so splitting a huge page updates both aliases consistently.
+/// Two independent mappings cover the first 1 GiB:
+///
+/// - `PML4[0]` is a bootstrap identity map used by the boot stub and the AP
+///   trampoline. It is removed once every AP is online.
+/// - `PML4[511]` is the higher-half direct map at `KERNEL_BASE`. It is
+///   writable but non-executable, so pointers the kernel gets from
+///   `phys_to_virt` can never be used to run code.
+///
+/// The kernel image itself lives inside the higher-half map at
+/// `KERNEL_BASE + 1 MiB`. Its huge pages are split so `.text` is read-only and
+/// executable while `.rodata`, `.data`, and `.bss` are no-execute. There is no
+/// second, writable alias of text, which is what makes the W^X claim real.
 pub fn init() {
     unsafe {
         let pml4 = core::ptr::addr_of_mut!(PML4);
         let pdpt_lo = core::ptr::addr_of_mut!(PDPT_LO);
         let pdpt_hi = core::ptr::addr_of_mut!(PDPT_HI);
-        let pd = core::ptr::addr_of_mut!(PD);
+        let pd_lo = core::ptr::addr_of_mut!(PD_LO);
+        let pd_hi = core::ptr::addr_of_mut!(PD_HI);
 
         let pml4_phys = virt_to_phys(pml4 as usize) as u64;
         let pdpt_lo_phys = virt_to_phys(pdpt_lo as usize) as u64;
         let pdpt_hi_phys = virt_to_phys(pdpt_hi as usize) as u64;
-        let pd_phys = virt_to_phys(pd as usize) as u64;
+        let pd_lo_phys = virt_to_phys(pd_lo as usize) as u64;
+        let pd_hi_phys = virt_to_phys(pd_hi as usize) as u64;
 
         (*pml4).entries[0] = pdpt_lo_phys | PRESENT | WRITABLE;
         (*pml4).entries[511] = pdpt_hi_phys | PRESENT | WRITABLE;
-        (*pdpt_lo).entries[0] = pd_phys | PRESENT | WRITABLE;
-        (*pdpt_hi).entries[510] = pd_phys | PRESENT | WRITABLE;
+        (*pdpt_lo).entries[0] = pd_lo_phys | PRESENT | WRITABLE;
+        (*pdpt_hi).entries[510] = pd_hi_phys | PRESENT | WRITABLE;
 
+        // The identity map stays executable: the AP trampoline runs from
+        // physical 0x7000 until it jumps into the higher half. It is removed
+        // before user threads start.
         for i in 0..512 {
-            (*pd).entries[i] = (i as u64 * 0x20_0000) | PRESENT | WRITABLE | HUGE;
+            (*pd_lo).entries[i] = (i as u64 * HUGE_SIZE as u64) | PRESENT | WRITABLE | HUGE;
         }
+
+        // The direct map is data-only. Anything reached through `phys_to_virt`
+        // is a frame, a page table, or a device structure, never code.
+        for i in 0..512 {
+            (*pd_hi).entries[i] =
+                (i as u64 * HUGE_SIZE as u64) | PRESENT | WRITABLE | HUGE | NX;
+        }
+
+        protect_image(pd_hi);
 
         // Switch to the kernel tables. This also flushes the TLB.
         write_cr3(pml4_phys);
+    }
+}
+
+/// Replace the image's 2 MiB pages with 4 KiB pages carrying section rights.
+///
+/// The linker exposes the boundaries already page-aligned, so each page falls
+/// in exactly one of: low memory (writable, NX), text (read-only, executable),
+/// read-only data (read-only, NX), or writable data/bss (writable, NX).
+fn protect_image(pd: *mut PageTable) {
+    let text_start = crate::memory::virt_to_phys(core::ptr::addr_of!(__text_start) as usize);
+    let rodata_start = crate::memory::virt_to_phys(core::ptr::addr_of!(__rodata_start) as usize);
+    let data_start = crate::memory::virt_to_phys(core::ptr::addr_of!(__data_start) as usize);
+    let image_end = crate::memory::kernel_end();
+
+    debug_assert!(text_start < rodata_start && rodata_start <= data_start);
+    debug_assert!(data_start < image_end);
+
+    let first = text_start / HUGE_SIZE;
+    let last = image_end.div_ceil(HUGE_SIZE);
+
+    for index in first..last {
+        let base = index * HUGE_SIZE;
+        // SAFETY: `pd` is the higher-half page directory under construction and
+        // the paging lock is not needed before the tables are installed.
+        unsafe {
+            if !split_huge(pd, index, crate::memory::phys_to_virt(base), false, None) {
+                panic!("protect_image: out of frames");
+            }
+
+            let entry = (*pd).entries[index];
+            let pt = crate::memory::phys_to_virt((entry & ADDR_MASK) as usize) as *mut PageTable;
+            for i in 0..512 {
+                let phys = base + i * 4096;
+                (*pt).entries[i] = phys as u64 | image_flags(phys, text_start, rodata_start, data_start);
+            }
+        }
+    }
+}
+
+/// Permissions for one kernel image page, by owning section.
+fn image_flags(phys: usize, text_start: usize, rodata_start: usize, data_start: usize) -> u64 {
+    if phys < text_start {
+        PRESENT | WRITABLE | NX
+    } else if phys < rodata_start {
+        // Executable text; `WRITABLE` is clear so CR0.WP rejects writes.
+        PRESENT
+    } else if phys < data_start {
+        PRESENT | NX
+    } else {
+        PRESENT | WRITABLE | NX
     }
 }
 
@@ -161,13 +246,16 @@ unsafe fn split_huge(
         if user {
             flags |= USER;
         }
+        // NX is a leaf property. Preserve it on the new 4 KiB entries but keep
+        // it off the page-directory entry, which points at a table.
+        let leaf_flags = flags | (entry & NX);
         let Some(frame) = alloc_table(domain) else {
             return false;
         };
         let pt = phys_to_virt(frame) as *mut PageTable;
 
         for i in 0..512 {
-            (*pt).entries[i] = (base + (i as u64) * 4096) | flags;
+            (*pt).entries[i] = (base + (i as u64) * 4096) | leaf_flags;
         }
         (*pd).entries[index] = frame as u64 | flags;
 

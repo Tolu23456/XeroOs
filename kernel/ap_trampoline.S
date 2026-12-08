@@ -65,10 +65,13 @@ ap_protected:
     mov eax, dword ptr [ebx + (ap_pml4 - ap_trampoline_start)]
     mov cr3, eax
 
-    /* EFER.LME = 1 */
+    /* EFER.LME = 1 and EFER.NXE = 1. NXE must be on before paging is enabled:
+       the kernel PML4 carries NX bits, so with NXE clear the first fetch or
+       stack write after CR0.PG would be a reserved-bit fault. Loading CR3
+       itself is safe while paging is off. The BSP already proved NX. */
     mov ecx, 0xC0000080
     rdmsr
-    or eax, 0x100
+    or eax, 0x900
     wrmsr
 
     /* enable paging and protection */

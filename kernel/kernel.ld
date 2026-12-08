@@ -11,6 +11,9 @@ SECTIONS
     /* The flat payload starts here; the 32-bit stub jumps to physical 0x100000. */
     .entry : ALIGN(16)
     {
+        /* Start of executable code. Covers .entry, .text, and the alignment
+         * padding between them. */
+        __text_start = .;
         KEEP(*(.entry))
     }
 
@@ -21,11 +24,15 @@ SECTIONS
 
     .rodata : ALIGN(4K)
     {
+        /* Read-only, non-executable data (kernel-wide). */
+        __rodata_start = .;
         *(.rodata .rodata.*)
     }
 
     .data : ALIGN(4K)
     {
+        /* Writable, non-executable data. */
+        __data_start = .;
         *(.data .data.*)
         *(.got .got.*)
     }

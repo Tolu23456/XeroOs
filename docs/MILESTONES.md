@@ -50,8 +50,12 @@ CAS-based admission point and `SYS_SPAWN` reports `ENOMEM` instead of letting a
 fork bomb exhaust the heap and panic the kernel. Heap size arithmetic is
 checked, and user-pointer validation walks a range under one paging lock. The
 ring-3 `caps` probe proves revocation removes a live mapping by remapping a
-fresh object at the revoked object's old address (ADR-0029). Kernel W^X is
-deferred because the image and direct map share one huge-page directory.
+fresh object at the revoked object's old address (ADR-0029). A follow-up
+(ADR-0030) split the identity map from the higher-half direct map, made the
+direct map `NX`, and gave the image per-section rights so `.text` is read-only
+and everything else is no-execute; a boot `wx` self-test checks the leaf
+entries. Zero wait timeouts are now bounded at 60 s, and a device grant drops
+any BAR that overlaps firmware-reported RAM.
 
 The ring-3 entry is now `syscall`/`sysret`, with `int 0x80` kept for
 compatibility and the ring-0 self-test. The `init` and IPC programs use the fast

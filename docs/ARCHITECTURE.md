@@ -197,16 +197,23 @@ above `KERNEL_BASE`, so interrupt delivery no longer depends on low memory.
 
 ### Hardware hardening
 
-After the memory and domain self-tests, the BSP turns on the protection bits the
-CPU supports: `CR0.WP`, `EFER.NXE`, and `CR4.SMEP`/`CR4.SMAP`. Each AP does the
-same in `ap_entry` before it loads the IDT. `enable_hardening` asserts that
-every bit it set actually stuck.
+Before `memory::init`, the BSP turns on `CR0.WP` and `EFER.NXE` (`enable_nx`),
+because the mappings installed during memory bring-up carry read-only and
+no-execute bits. After the memory and domain self-tests, `enable_hardening`
+adds `CR4.SMEP`/`CR4.SMAP`. Each AP sets `EFER.NXE` in the real-mode trampoline
+before it enables paging, then runs `enable_hardening` in `ap_entry`. Both
+entry points assert that every bit they set actually stuck.
 
-`NX` (bit 63) is set on user stacks and data and cleared on user code. The
-kernel direct map remains executable because it is built from 2 MiB huge pages
-that also cover the kernel image. A third ring-3 test jumps to its NX stack; the
-page fault has `P=1` and `I/D=1`, which the handler counts separately from the
-unmapped-page fault (`P=0`).
+The direct map is built from 2 MiB `RW|NX` huge pages, so a pointer obtained
+from `phys_to_virt` can never be executed. The kernel image shares that map, so
+`paging::init` splits the image's huge pages and installs 4 KiB entries:
+`.text` is `PRESENT` (read-only, executable), `.rodata` is `PRESENT | NX`, and
+`.data`/`.bss` are `PRESENT | WRITABLE | NX`. There is no second, writable
+alias of text. A `wx` self-test reads the leaf entries back during boot.
+
+`NX` (bit 63) is also set on user stacks and data and cleared on user code. A
+ring-3 test jumps to its NX stack; the page fault has `P=1` and `I/D=1`, which
+the handler counts separately from the unmapped-page fault (`P=0`).
 
 SMEP and SMAP are optional and only enabled when CPUID reports them. With SMAP
 on, the kernel must not dereference user virtual addresses directly; a future

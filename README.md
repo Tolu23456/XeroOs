@@ -80,9 +80,17 @@ kernel heap and panic. The heap's size arithmetic is checked, and user-pointer
 validation walks a whole range under one paging lock. The ring-3 `caps` probe
 now proves revocation removes a live mapping without faulting: it revokes a
 mapped memory object and maps a fresh page at the same address, which can only
-succeed if the old PTE was removed. Kernel W^X remains open because the image
-and direct map currently share one huge-page directory; see
-[`docs/adr/0029-security-hardening.md`](docs/adr/0029-security-hardening.md).
+succeed if the old PTE was removed.
+
+Kernel W^X is now enforced too. The identity map and the higher-half direct map
+use separate page directories, so the direct map is `NX` while the AP
+trampoline keeps its executable low mapping. The image's huge pages are split
+and given per-section rights: `.text` is read-only and executable, `.rodata` is
+read-only and `NX`, and `.data`/`.bss` are writable and `NX`; there is no
+writable alias of text. A `wx` self-test reads the leaf entries back, and a
+zero wait timeout is now bounded rather than infinite. BARs that overlap
+firmware RAM are refused when a device grant is built. See
+[`docs/adr/0030-kernel-wx-and-provenance.md`](docs/adr/0030-kernel-wx-and-provenance.md).
 
 Domains now hold generation-tagged capability handles with per-handle rights.
 Two user domains share an endpoint through attenuated capabilities — the server

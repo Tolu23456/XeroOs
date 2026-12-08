@@ -23,30 +23,50 @@ pub struct DeviceGrant {
     pub bars: [Bar; 6],
     pub irq_line: u8,
     pub irq_pin: u8,
+    /// True only for a kernel-built grant over a frame it already owns. A real
+    /// grant must never name firmware-described RAM.
+    synthetic: bool,
 }
 
 impl DeviceGrant {
     /// Describe a function recorded by the PCI scan.
-    pub fn from_pci(device: &Device) -> Arc<Self> {        Arc::new(Self {
+    pub fn from_pci(device: &Device) -> Arc<Self> {
+        let mut bars = device.mmio;
+        for bar in &mut bars {
+            if bar.is_mmio() && crate::memory::overlaps_usable_ram(bar.base, bar.size) {
+                // Fail closed: a BAR decoded onto RAM is not a device range.
+                *bar = Bar::EMPTY;
+            }
+        }
+        Arc::new(Self {
             address: device.address,
             vendor: device.vendor,
             id: device.id,
             class: device.class,
-            bars: device.mmio,
+            bars,
             irq_line: device.irq_line,
             irq_pin: device.irq_pin,
+            synthetic: false,
         })
     }
 
     /// The grantable memory BAR at `index`, if there is one.
     pub fn bar(&self, index: usize) -> Option<Bar> {
-        self.bars.get(index).copied().filter(Bar::is_mmio)
+        self.bars
+            .get(index)
+            .copied()
+            .filter(Bar::is_mmio)
+            .filter(|bar| {
+                self.synthetic || !crate::memory::overlaps_usable_ram(bar.base, bar.size)
+            })
     }
 
     /// A one-BAR grant over an arbitrary physical range.
     ///
     /// Used by the boot self-test with a frame the kernel owns, so the mapping
-    /// path is exercised even on a machine with no virtio function.
+    /// path is exercised even on a machine with no virtio function. The frame
+    /// is RAM by construction, so the grant is marked trusted and bypasses the
+    /// BAR/RAM provenance filter.
     pub fn synthetic(base: usize, size: usize) -> Arc<Self> {
         let mut bars = [Bar::EMPTY; 6];
         bars[0] = Bar {
@@ -64,6 +84,7 @@ impl DeviceGrant {
             bars,
             irq_line: 0,
             irq_pin: 0,
+            synthetic: true,
         })
     }
 }
@@ -91,6 +112,20 @@ pub fn self_test() -> bool {
         Arc::new(Object::Device(grant.clone())),
         Rights::DEVICE,
     );
+
+    // A real grant must not expose a BAR decoded onto usable RAM. Build one
+    // whose BAR points at the frame we just allocated.
+    let mut probe = crate::pci::Device::EMPTY;
+    probe.mmio[0] = Bar {
+        base: phys as u64,
+        size: 4096,
+        is_io: false,
+        is_64: false,
+        prefetchable: false,
+    };
+    let real = DeviceGrant::from_pci(&probe);
+    let mut ok = real.bar(0).is_none();
+
     let virt = 0x200_0000;
     let Some(domain) = crate::domain::Domain::with_address_space(14, "mmio-selftest", 32, 64)
         .map(Arc::new)
@@ -100,7 +135,7 @@ pub fn self_test() -> bool {
     };
     crate::domain::register(&domain);
 
-    let mut ok = domain.map_mmio(&grant, 0, virt, true, Some(cap.lineage()));
+    ok &= domain.map_mmio(&grant, 0, virt, true, Some(cap.lineage()));
     match translate_flags_in(domain.root(), virt) {
         Some((mapped, flags)) => {
             let want = PRESENT | USER | WRITABLE | NX | PCD | PWT;
