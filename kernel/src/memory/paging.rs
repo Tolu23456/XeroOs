@@ -305,6 +305,12 @@ fn kernel_image_pages() -> usize {
 /// interrupt, so the first few MiB of physical memory are mapped at
 /// `KERNEL_BASE` with the USER bit clear. That is the kernel image and the
 /// static heap, not the rest of RAM.
+///
+/// The image's page-directory entries are shared with the kernel root rather
+/// than rebuilt as huge pages. The KPTI root therefore carries the same
+/// per-section W^X rights (text RX, data NX) for the entry window, and costs
+/// only the PDPT and PD frames, which `Domain::destroy` frees. The shared leaf
+/// tables are kernel-owned and never modified after boot.
 pub fn map_kernel_trampoline(user_root: usize, domain: &Domain) -> bool {
     let _guard = PAGING.lock();
 
@@ -325,8 +331,9 @@ pub fn map_kernel_trampoline(user_root: usize, domain: &Domain) -> bool {
         (*pdpt).entries[510] = pd as u64 | PRESENT | WRITABLE;
 
         let pd = phys_to_virt(pd) as *mut PageTable;
+        let kernel_pd = core::ptr::addr_of!(PD_HI) as *const PageTable;
         for i in 0..kernel_image_pages() {
-            (*pd).entries[i] = (i as u64 * 0x20_0000) | PRESENT | WRITABLE | HUGE;
+            (*pd).entries[i] = (*kernel_pd).entries[i];
         }
     }
     true

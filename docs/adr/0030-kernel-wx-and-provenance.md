@@ -86,6 +86,10 @@ trusted and bypasses the check.
 - The `make test` output now includes `wx : ok (text RX, data and direct map NX)`
   before `hardening` is reported, so the mapping policy is proven in the same
   boot that later runs the ring-3 probes.
+- The per-domain KPTI root shares the kernel image's page-directory entries,
+  so the entry window has the same text/data rights instead of a writable huge
+  page. A domain self-test checks the KPTI text leaf is read-only and
+  executable.
 - `make test` and `make test ACCEL=tcg` both reach `xero: alive` and `PASS`.
 - A zero-timeout receive can no longer block a service forever, though a
   blocked caller still parks only its own thread.
@@ -95,12 +99,6 @@ trusted and bypasses the check.
 
 ## Still open
 
-- **KPTI root permissions.** The per-domain KPTI root still maps the image with
-  2 MiB `RWX` huge pages. That root is supervisor-only and is used only for the
-  few instructions of the entry stub before `CR3` switches to the full root, so
-  ring 3 cannot use the writable mapping. Mirroring the per-section split there
-  would cost several page-table frames per domain for a window user mode cannot
-  reach.
 - **PCID-aware KPTI.** The real syscall cost is the `CR3` reload on entry and
   exit. PCIDs would avoid TLB flushes but need `INVPCID`-correct invalidation on
   unmap; not part of this pass.

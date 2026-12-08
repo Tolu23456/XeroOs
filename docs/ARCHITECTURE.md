@@ -183,8 +183,10 @@ Each user domain has two page-table roots. The **full root** copies the
 kernel's `PML4[511]`, so ring 0 runs with the kernel image and the 1 GiB direct
 map. The **KPTI root** maps only the kernel image (`0..kernel_end`) at
 `KERNEL_BASE` with supervisor permissions and has no direct map; ring 3 runs on
-it. User pages are mapped into the full root first and their PML4 entries are
-propagated to the KPTI root, so the two roots share the low-half tables.
+it. It shares the kernel image's per-section page tables, so the entry window
+inherits the same text-RX/data-NX rights. User pages are mapped into the full
+root first and their PML4 entries are propagated to the KPTI root, so the two
+roots share the low-half tables.
 `Domain::with_address_space` creates the pair, `map_region` allocates, maps, and
 records a pinned or reclaimable run, and dropping the last reference frees every
 region and page-table frame.

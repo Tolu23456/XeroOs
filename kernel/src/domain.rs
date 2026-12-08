@@ -955,6 +955,18 @@ pub fn self_test() {
         Some(0x10_0000),
         "domain: kernel image missing from KPTI root"
     );
+    // The image's page tables are shared with the kernel root, so the entry
+    // window carries the same W^X rights rather than a writable huge page.
+    match crate::memory::translate_flags_in(
+        a.user_root(),
+        crate::memory::KERNEL_BASE + 0x10_0000,
+    ) {
+        Some((_, flags)) => {
+            assert_eq!(flags & WRITABLE, 0, "domain: KPTI text is writable");
+            assert_eq!(flags & NX, 0, "domain: KPTI text is non-executable");
+        }
+        None => panic!("domain: KPTI text is unmapped"),
+    }
     assert_eq!(
         translate_in(a.user_root(), crate::memory::phys_to_virt(0x2000_0000)),
         None,
