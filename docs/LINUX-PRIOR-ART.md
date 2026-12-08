@@ -112,6 +112,28 @@ Linux's per-domain structure and DID bitmap are the same shape as xero's
 `DmaDomain`; Linux's extra machinery (PASID, ATS, interrupt remapping, sysfs,
 and per-device domains) is deliberately out of scope until a driver needs it.
 
+### Virtio split virtqueues
+
+- `drivers/virtio/virtio_ring.c` — split ring implementation, descriptor and
+  available/used ring handling, barriers, and notification.
+- `drivers/virtio/virtio_pci_modern.c` — capability parsing and common/notify/
+  ISR/device-config register access.
+- `include/uapi/linux/virtio_ring.h` — descriptor flags and ring layouts.
+- `include/uapi/linux/virtio_pci.h` — common-config field offsets and capability
+  types.
+- `include/uapi/linux/virtio_console.h` — console feature bits and config.
+
+xero implements the split-ring layout directly from the public virtio
+specification: a 16-byte descriptor table, a 2-byte-index available ring, and a
+used ring whose entries report the descriptor id and bytes written. The driver
+negotiates `VIRTIO_F_VERSION_1` (and `ACCESS_PLATFORM` when the function offers
+it), installs the rings in its VT-d domain, and rings the doorbell at
+`notify.offset + queue_notify_off * multiplier`. Linux's packed ring, indirect
+descriptors, event suppression, and per-device virtqueue API are deferred until
+a driver needs them. The kernel's capability parser is the same shape as
+`virtio_pci_modern.c` but returns a small fixed table instead of mapping config
+space.
+
 ### SLUB and XArray, for later
 
 - `mm/slub.c` — per-CPU sheaves, size classes, lockless freelists. The next

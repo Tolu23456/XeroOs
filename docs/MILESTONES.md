@@ -66,7 +66,20 @@ frames alive until its invalidation completes. That probe also exposed two
 latent programming errors the synthetic tests could not: the root table had
 been written with 8-byte instead of 16-byte entries, and the context entry had
 been programmed as pass-through (`10b`) instead of a second-level walk (`00b`).
-Still open for M8: the first virtio console and block drivers.
+
+The first real driver now runs in ring 3. Discovery parses the modern virtio
+capability list and validates the common, notify, ISR, and device-config regions
+against the BAR they name. The kernel writes that layout into a shared page and
+gives a console domain one device grant plus a five-page memory object. The
+driver maps the control BAR, negotiates `VIRTIO_F_VERSION_1` (and
+`ACCESS_PLATFORM` when offered), installs its descriptor table, available ring,
+used ring, and payload page in the device's VT-d domain, and transmits a line
+through a split virtqueue. The host writes the line to a chardev file and the
+boot test requires it, so the proof is a device-produced byte stream rather than
+the driver's own bookkeeping. The rig runs the function with
+`iommu_platform=on`, because otherwise QEMU's virtio uses the system address
+space and bypasses the IOMMU. Still open for M8: receive and control queues, the
+block driver, and interrupt-driven completion.
 
 A security increment closed the gaps that were reachable from ring 3 before the
 device work continues. Revocation now walks live domains and removes PTEs whose

@@ -90,7 +90,17 @@ The synthetic probes validate the kernel's tables; the `edu` probe proves a real
 bus master is bounded by them and loses access when a mapping is returned.
 Bus mastering is enabled only after a function has a DMA domain. See
 [`docs/adr/0032-restricted-dma-vt-d.md`](docs/adr/0032-restricted-dma-vt-d.md).
-The first virtio driver is next.
+
+The first real driver is a ring-3 virtio console. Discovery parses the modern
+virtio capability list and validates the common, notify, ISR, and device-config
+regions against the BAR they name. The kernel gives the console domain one
+device grant and a five-page memory object, with the parsed layout in the first
+page. The driver maps the control BAR, negotiates `VIRTIO_F_VERSION_1` and
+`ACCESS_PLATFORM`, installs a split virtqueue in the device's VT-d domain, and
+transmits a line. `make test` sends the console to a file and requires the host
+to have received the line, so the proof is device-emitted output rather than the
+driver's own report. See
+[`docs/adr/0033-ring3-virtio-console.md`](docs/adr/0033-ring3-virtio-console.md).
 
 A security pass hardened the boundaries before the next device step.
 `SYS_REVOKE` now tears down mappings the revoked lineage had already installed

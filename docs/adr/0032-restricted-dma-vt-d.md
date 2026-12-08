@@ -116,4 +116,5 @@ project uses Intel VT-d on the x86_64 target.
 
 - Multiple DRHDs, non-zero segments, and device-scope-to-unit selection.
 - Interrupt remapping, MSI/MSI-X, and ATS.
-- Handing a real virtio function and its DMA domain to a user-space driver.
+- Passing event-index and interrupt-driven completion to a real driver; the
+  virtio console currently polls and leaves its line masked. See ADR-0033.

@@ -31,6 +31,7 @@ fn main() {
         "mmio",
         "dma",
         "edu",
+        "virtio_console",
     ] {
         build_user_image(&cc, &manifest, &out, name);
     }
@@ -116,6 +117,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/mmio.S");
     println!("cargo:rerun-if-changed=../user/dma.S");
     println!("cargo:rerun-if-changed=../user/edu.S");
+    println!("cargo:rerun-if-changed=../user/virtio_console.S");
     println!("cargo:rerun-if-changed=kernel.ld");
 }
 

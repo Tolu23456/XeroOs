@@ -109,6 +109,8 @@ static MMIO_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mmio.bin"))
 static DMA_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dma.bin"));
 /// Ring-3 bus-mastering probe against QEMU's edu function.
 static EDU_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/edu.bin"));
+/// Ring-3 virtio console driver.
+static CONSOLE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/virtio_console.bin"));
 
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
@@ -155,6 +157,26 @@ static EDU_MEMORY: SpinLock<Option<Arc<MemoryObject>>> = SpinLock::new(None);
 static EDU_SECRET_FRAME: AtomicU64 = AtomicU64::new(0);
 static EDU_DEVICE_HANDLE: AtomicU64 = AtomicU64::new(0);
 static EDU_MEMORY_HANDLE: AtomicU64 = AtomicU64::new(0);
+
+/// State of the ring-3 virtio console probe.
+///
+/// The kernel parses the function's virtio capabilities during discovery and
+/// cannot hand the raw PCI config space to ring 3. It writes the register
+/// layout into page 0 of a shared object; the driver maps that object, maps
+/// the BAR the layout names, and builds its virtqueue in the remaining pages.
+static CONSOLE_MEMORY: SpinLock<Option<Arc<MemoryObject>>> = SpinLock::new(None);
+static CONSOLE_DEVICE_HANDLE: AtomicU64 = AtomicU64::new(0);
+static CONSOLE_MEMORY_HANDLE: AtomicU64 = AtomicU64::new(0);
+static CONSOLE_DONE: AtomicBool = AtomicBool::new(false);
+static CONSOLE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// First word of the layout page: written last, so the driver never reads a
+/// partially filled layout.
+pub const CONSOLE_MAGIC: u64 = 0x5649_5254_434f_4e53; // "VIRTCONS"
+/// Stage word the driver writes when the device consumed its buffer.
+pub const CONSOLE_STAGE_OK: u64 = 1;
+/// Words in the layout page the kernel fills.
+pub const CONSOLE_LAYOUT_WORDS: usize = 8;
 
 /// First word the kernel writes into the edu source page.
 pub const EDU_SOURCE: u64 = 0x5845_524f_4544_5530; // "XEROEDU0"
@@ -404,6 +426,93 @@ pub fn edu_ok() -> bool {
         && !has_words(second, EDU_SECRET)
         // A successful attack write would have replaced the secret.
         && has_words(secret, EDU_SECRET)
+}
+
+/// Record the object, device handles, and virtio layout the console driver
+/// needs.
+///
+/// Page 0 carries the layout; pages 1..4 are the descriptor table, available
+/// ring, used ring, and payload. The kernel writes the magic word last so the
+/// driver cannot observe a half-filled page. All four regions must be in one
+/// BAR, which is how QEMU lays out the function and keeps the first driver
+/// from needing a scatter of mappings.
+pub fn console_prepare(
+    memory: Arc<MemoryObject>,
+    caps: crate::pci::VirtioCaps,
+    device_handle: u64,
+    memory_handle: u64,
+) -> bool {
+    let (Some(common), Some(notify), Some(isr), Some(device)) = (
+        caps.find(crate::pci::VIRTIO_CAP_COMMON),
+        caps.find(crate::pci::VIRTIO_CAP_NOTIFY),
+        caps.find(crate::pci::VIRTIO_CAP_ISR),
+        caps.find(crate::pci::VIRTIO_CAP_DEVICE),
+    ) else {
+        return false;
+    };
+    if notify.multiplier == 0
+        || common.bar != notify.bar
+        || common.bar != isr.bar
+        || common.bar != device.bar
+    {
+        return false;
+    }
+    let Some(layout) = memory.frame(0) else {
+        return false;
+    };
+    // SAFETY: the object owns the frame and the driver has not run yet.
+    unsafe {
+        let base = crate::memory::phys_to_virt(layout) as *mut u64;
+        let words = [
+            (common.bar as u64) << 32 | common.offset as u64,
+            (notify.offset as u64) << 32 | notify.multiplier as u64,
+            isr.offset as u64,
+            device.offset as u64,
+            device.length as u64,
+            0,
+            0,
+            CONSOLE_MAGIC,
+        ];
+        for (index, word) in words.iter().enumerate() {
+            base.add(index).write_volatile(*word);
+        }
+    }
+    *CONSOLE_MEMORY.lock() = Some(memory);
+    CONSOLE_DEVICE_HANDLE.store(device_handle, Ordering::Release);
+    CONSOLE_MEMORY_HANDLE.store(memory_handle, Ordering::Release);
+    true
+}
+
+/// Whether a virtio console was handed to the ring-3 driver.
+pub fn console_prepared() -> bool {
+    CONSOLE_MEMORY.lock().is_some()
+}
+
+/// Whether the console driver finished, successfully or not.
+pub fn console_finished() -> bool {
+    CONSOLE_DONE.load(Ordering::Acquire) || CONSOLE_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the driver set the stage word and recorded the transmitted length.
+///
+/// The host-side chardev is the real proof; the monitor only confirms the
+/// driver reports a completed send.
+pub fn console_ok() -> bool {
+    if !CONSOLE_DONE.load(Ordering::Acquire) || CONSOLE_FAILED.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(memory) = CONSOLE_MEMORY.lock().clone() else {
+        return false;
+    };
+    let Some(layout) = memory.frame(0) else {
+        return false;
+    };
+    // SAFETY: the object owns the frame and the driver has exited.
+    unsafe {
+        let base = crate::memory::phys_to_virt(layout) as *const u64;
+        base.add(CONSOLE_LAYOUT_WORDS).read_volatile() == CONSOLE_STAGE_OK
+            && base.add(CONSOLE_LAYOUT_WORDS + 1).read_volatile() > 0
+    }
 }
 
 /// Whether both IPC test programs exited successfully.
@@ -1071,6 +1180,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         EDU_FAILED.store(true, Ordering::Release);
                     }
                 }
+                "virtio-console" => {
+                    CONSOLE_DONE.store(true, Ordering::Release);
+                    if !success {
+                        CONSOLE_FAILED.store(true, Ordering::Release);
+                    }
+                }
                 _ => {}
             }
             // Return to ring 0 instead of back to user. CS=0x08 makes the ISR
@@ -1449,6 +1564,14 @@ pub extern "C" fn edu(_arg: usize) -> ! {
     run_image2(EDU_IMAGE, device, memory)
 }
 
+/// Run the virtio console driver with the device handle in `rdi` and the shared
+/// object in `rsi`.
+pub extern "C" fn console(_arg: usize) -> ! {
+    let device = CONSOLE_DEVICE_HANDLE.load(Ordering::Acquire) as usize;
+    let memory = CONSOLE_MEMORY_HANDLE.load(Ordering::Acquire) as usize;
+    run_image2(CONSOLE_IMAGE, device, memory)
+}
+
 #[no_mangle]
 extern "C" fn ring3_done() -> ! {
     // The domain and its user pages are freed when this thread is reaped.
@@ -1474,6 +1597,7 @@ extern "C" fn ring3_done() -> ! {
         && name != "mmio"
         && name != "dma"
         && name != "edu"
+        && name != "virtio-console"
         && !supervised
     {
         assert!(

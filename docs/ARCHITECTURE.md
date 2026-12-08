@@ -350,9 +350,21 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   proving the device handle carries both MMIO and IRQ authority. It also proves
   a bad BAR index, a kernel address, and a clashing mapping are refused.
 
+- **Ring-3 virtio console:** modern virtio-pci publishes its register regions
+  through the PCI capability list, so discovery parses and validates the
+  common, notify, ISR, and device-config capabilities against the BAR each
+  names. The kernel writes that layout into a shared page and gives the console
+  domain a device grant and a five-page memory object. The driver maps the
+  control BAR, negotiates `VIRTIO_F_VERSION_1` and, when offered,
+  `ACCESS_PLATFORM`, installs a split virtqueue in the device's VT-d domain, and
+  transmits a line. The host chardev file must contain that line, so success is
+  proven by the device rather than by the driver's own verdict. The test rig
+  enables `iommu_platform=on`; without it QEMU's virtio uses the system address
+  space and bypasses the IOMMU.
+
 Still to come: XMM save/restore in the stubs, FADT parsing to replace the
-hard-coded PM timer port, a deadline queue, interrupt remapping and ATS, and the
-first virtio driver.
+hard-coded PM timer port, a deadline queue, interrupt remapping and ATS, the
+console receive and control queues, and a virtio block driver.
 
 ## Ring 3 and syscall entry
 

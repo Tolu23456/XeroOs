@@ -260,6 +260,23 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         println!("    edu    : not present");
     }
 
+    // The first real driver: a ring-3 virtio console builds a DMA virtqueue and
+    // transmits a line the host writes to its chardev. The boot test greps that
+    // file, so this line only reports the driver's own verdict.
+    if crate::sys::console_prepared() {
+        let console_start = time::ticks();
+        while !crate::sys::console_finished() && time::ticks().wrapping_sub(console_start) < 400 {
+            core::hint::spin_loop();
+        }
+        if crate::sys::console_ok() {
+            println!("    virtio : ok (console transmit)");
+        } else {
+            println!("    virtio : FAIL (console transmit)");
+        }
+    } else {
+        println!("    virtio : not present");
+    }
+
     // One user domain must be able to send to another through a capability.
     let ipc_start = time::ticks();
     while !crate::sys::ipc_done() && time::ticks().wrapping_sub(ipc_start) < 50 {

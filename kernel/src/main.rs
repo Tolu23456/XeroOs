@@ -266,6 +266,41 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         }
     }
 
+    // First real driver: a modern virtio console. Discovery parsed the
+    // function's capability list; the kernel writes the register layout into a
+    // shared page and hands ring 3 one grant carrying the BAR, the interrupt
+    // line, and a private DMA domain. The driver builds a split virtqueue in
+    // DMA memory and transmits a line the host writes to its chardev.
+    if let Some(found) = pci::find(0x1AF4, 0x1043) {
+        if let Some(caps) = pci::virtio_caps(found.address) {
+            let grant = device::DeviceGrant::from_pci(&found);
+            if grant.dma_ready() && caps.find(pci::VIRTIO_CAP_COMMON).is_some() {
+                let domain = Arc::new(
+                    domain::Domain::with_address_space(13, "virtio-console", 96, 192)
+                        .expect("virtio-console: address space"),
+                );
+                if let Some(object) = cap::MemoryObject::new(5, &domain) {
+                    let object = Arc::new(object);
+                    let device_handle = domain.install_cap(
+                        Arc::new(cap::Object::Device(grant.clone())),
+                        cap::Rights::DEVICE,
+                    );
+                    let memory_handle = domain.install_cap(
+                        Arc::new(cap::Object::Memory(object.clone())),
+                        cap::Rights::MEMORY,
+                    );
+                    if let (Some(device_handle), Some(memory_handle)) =
+                        (device_handle, memory_handle)
+                    {
+                        if sys::console_prepare(object, caps, device_handle, memory_handle) {
+                            thread::spawn_in(domain, "virtio-console", sys::console, 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Two domains share one endpoint through different capabilities: the
     // server gets RECV, the client gets SEND. Neither can do the other's job.
     let endpoint = Arc::new(cap::Object::Endpoint(ipc::Endpoint::new(

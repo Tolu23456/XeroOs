@@ -119,10 +119,6 @@ impl VirtioCaps {
         self.count as usize
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
     /// First capability of `config_type`, if present.
     pub fn find(&self, config_type: u8) -> Option<VirtioCap> {
         self.iter().copied().find(|cap| cap.config_type == config_type)
