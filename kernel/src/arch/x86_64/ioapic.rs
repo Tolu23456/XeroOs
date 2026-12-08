@@ -106,6 +106,33 @@ pub fn route(gsi: u32, vector: u8, apic_id: u32) -> bool {
     low as u8 == vector && low & (1 << 16) == 0
 }
 
+/// Program one redirection entry but leave it masked.
+///
+/// A device grant owns the line and `irq::wait` unmasks it when a driver first
+/// blocks, so a device cannot deliver into a vector before a waiter exists.
+pub fn route_masked(gsi: u32, vector: u8, apic_id: u32) -> bool {
+    let Some(entry) = entry_for(gsi) else {
+        return false;
+    };
+
+    // Mask first with the new vector, then set the destination, so a
+    // half-programmed entry cannot deliver to a CPU that is not the owner.
+    write(entry, vector as u32 | (1 << 16));
+    write(entry + 1, apic_id << 24);
+
+    let low = read(entry);
+    low as u8 == vector && low & (1 << 16) != 0
+}
+
+/// Unmask a redirection entry so the device can deliver.
+pub fn unmask(gsi: u32) {
+    let Some(entry) = entry_for(gsi) else {
+        return;
+    };
+    let low = read(entry);
+    write(entry, low & !(1 << 16));
+}
+
 /// Mask a line so a probe or a torn-down driver cannot receive it.
 pub fn mask(gsi: u32) {
     let Some(entry) = entry_for(gsi) else {

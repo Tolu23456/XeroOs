@@ -255,12 +255,15 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   scalability improvement, not a correctness requirement.
 
 - **Device interrupts:** vectors `0x50..=0x5F` dispatch to `irq::dispatch`.
-  An `IrqLine` object stores the GSI, vector, an interrupt counter, and a
-  waiter list; a driver holds it as a capability and calls `SYS_IRQ_WAIT`.
-  The I/O APIC address and GSI base come from the ACPI MADT; the controller is
-  mapped uncached one page past the local APIC and programmed with a
-  masked-write-unmask sequence that is read back. The self-test routes a masked
-  GSI and then uses a local self-IPI to prove the wake path.
+  An `IrqLine` stores the GSI, vector, an interrupt counter, and a waiter list.
+  A `DeviceGrant` owns its function's line, so the device handle carries the
+  `WAIT` right and `SYS_IRQ_WAIT` resolves the grant's line. Discovery programs
+  the I/O APIC entry masked; the first wait unmasks it, and revoking the device
+  capability masks it again. The I/O APIC address and GSI base come from the
+  ACPI MADT; the controller is mapped uncached one page past the local APIC and
+  programmed with a masked-write-unmask sequence that is read back. The
+  self-test routes a masked GSI and then uses a local self-IPI to prove the wake
+  path; a ring-3 probe waits on the interrupt of the same grant it maps.
 - **ACPI discovery:** early boot locates the RSDP through the multiboot config
   table or by scanning the EBDA and BIOS ROM, walks the RSDT/XSDT, and parses the
   MADT. The enabled local APIC IDs drive SMP bring-up (each AP is started
@@ -291,12 +294,13 @@ that read user pages from ring 0 run before hardening for exactly this reason.
 - **Proof:** a kernel self-test maps a fresh frame through a synthetic grant and
   checks the user mapping, while a ring-3 `mmio` probe maps the page, reads the
   kernel's seed, writes a tag, and has the monitor verify the tag through the
-  direct map. The probe also proves a bad BAR index, a kernel address, and a
-  clashing mapping are refused.
+  direct map. The same probe waits on the grant's interrupt line, proving the
+  device handle carries both MMIO and IRQ authority. It also proves a bad BAR
+  index, a kernel address, and a clashing mapping are refused.
 
 Still to come: XMM save/restore in the stubs, FADT parsing to replace the
-hard-coded PM timer port, a deadline queue, IRQ grants to the owning domain,
-restricted DMA, and the first virtio driver.
+hard-coded PM timer port, a deadline queue, restricted DMA, and the first virtio
+driver.
 
 ## Ring 3 and syscall entry
 
@@ -451,9 +455,10 @@ restricted DMA, and the first virtio driver.
   status, then spawns a clean worker and requires zero. The monitor reports
   `xero: supervisor ok`, proving creation, crash containment, status delivery,
   and restart entirely from ring 3.
-- **IRQ wait:** `SYS_IRQ_WAIT` takes an IRQ handle and a timeout, and returns
-  the line's interrupt count. The kernel self-test routes a vector and uses a
-  self-IPI to wake a blocked waiter.
+- **IRQ wait:** `SYS_IRQ_WAIT` takes a device handle (or a standalone IRQ
+  handle) and a timeout, and returns the line's interrupt count. The kernel
+  self-test routes a vector and uses a self-IPI to wake a blocked waiter; the
+  ring-3 `mmio` probe does the same through its device grant.
 
 ## Memory objects and zero-copy (M6)
 

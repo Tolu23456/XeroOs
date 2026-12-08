@@ -7,6 +7,7 @@
  *   - maps BAR 0 read/write at 0x2000000 through SYS_MMIO_MAP;
  *   - reads the kernel's seed through the uncached mapping;
  *   - writes a new tag and reads it back;
+ *   - waits on the interrupt line the same grant owns;
  *   - proves a bad BAR index and a kernel address are refused;
  *   - proves a second mapping at the same address is refused.
  *
@@ -42,6 +43,25 @@ _start:
     mov qword ptr [r13], rax
     cmp qword ptr [r13], rax
     jne fail
+
+    /* The same grant handle carries the device's interrupt line. Wait on it:
+       the kernel kicks the grant's test vector until this probe observes one.
+       A wait only counts interrupts that arrive after it registers, so retry
+       the bounded wait instead of assuming the first kick lands in time. */
+    mov ebx, 3
+irq_retry:
+    mov rdi, r12
+    mov esi, 500                /* milliseconds */
+    mov eax, 16                 /* SYS_IRQ_WAIT */
+    syscall
+    test rax, rax
+    jg irq_ok
+    cmp rax, -5                 /* ETIMEDOUT: the firer may still be running */
+    jne fail
+    dec ebx
+    jnz irq_retry
+    jmp fail
+irq_ok:
 
     /* A BAR that does not exist must be refused. */
     mov rdi, r12

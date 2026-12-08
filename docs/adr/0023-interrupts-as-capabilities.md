@@ -50,3 +50,11 @@ blocked driver thread.
 - `SYS_IRQ_WAIT` is implemented but not yet reachable from user space because no
   device discovery grants an `Irq` handle. That grant, MMIO mapping, and the
   first virtio queue are the next M8 increment.
+
+## Update (ADR-0031)
+
+Device discovery now attaches the routed line to the `DeviceGrant` instead of
+installing a separate `Irq` handle. The `Object::Irq` path and the dispatcher
+described here remain, but a driver receives one device handle that carries both
+`MAP` and `WAIT`, and revocation masks the line. See
+[ADR-0031](0031-irq-in-device-grant.md) for the ownership and arming rules.

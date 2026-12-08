@@ -206,7 +206,7 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         core::hint::spin_loop();
     }
     if crate::sys::mmio_ok() {
-        println!("    mmio   : ok (uncached device mapping)");
+        println!("    mmio   : ok (uncached device mapping and irq)");
     } else {
         println!("    mmio   : FAIL (device mapping)");
     }

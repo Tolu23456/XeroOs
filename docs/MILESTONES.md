@@ -35,11 +35,13 @@ PCIe discovery reads the MCFG ECAM region and walks the bus hierarchy, so the
 boot log lists the host bridge, storage, network, and virtio functions actually
 present. Each function's BARs are sized by the all-ones probe, and a decoded
 `DeviceGrant` can be installed as a capability; `SYS_MMIO_MAP` maps a granted BAR
-into the owning domain as uncached, non-executable memory. A ring-3 probe maps a
-synthetic grant, reads a kernel seed, writes a tag the monitor verifies through
-the direct map, and is refused for a bad BAR, a kernel address, and a clash.
-Still open for M8: IRQ grants, restricted DMA, and the first virtio console and
-block drivers.
+into the owning domain as uncached, non-executable memory. The grant also owns
+the function's routed interrupt line: discovery programs it masked, the first
+`SYS_IRQ_WAIT` arms it, and revoking the device capability masks it again. A
+ring-3 probe maps a synthetic grant, reads a kernel seed, writes a tag the
+monitor verifies through the direct map, waits on the grant's interrupt line, and
+is refused for a bad BAR, a kernel address, and a clash. Still open for M8:
+restricted DMA and the first virtio console and block drivers.
 
 A security increment closed the gaps that were reachable from ring 3 before the
 device work continues. Revocation now walks live domains and removes PTEs whose

@@ -56,10 +56,11 @@ pub const SYS_LOOKUP: u64 = 13;
 /// Returns a process handle carrying WAIT|GRANT|CONTROL.
 pub const SYS_SPAWN: u64 = 14;
 /// Wait for a process: `rdi` process handle, `rsi` user pointer to a `u64`
-/// status, `rdx` timeout in milliseconds (0 waits forever).
+/// status, `rdx` timeout in milliseconds (0 selects the bounded default).
 pub const SYS_WAIT: u64 = 15;
-/// Wait for an interrupt: `rdi` IRQ handle, `rsi` timeout in milliseconds
-/// (0 waits forever). Returns the line's interrupt count.
+/// Wait for an interrupt: `rdi` device or IRQ handle, `rsi` timeout in
+/// milliseconds (0 selects the bounded default). Returns the line's interrupt
+/// count.
 pub const SYS_IRQ_WAIT: u64 = 16;
 /// Narrow a capability: `rdi` handle, `rsi` requested rights mask. Returns a
 /// fresh handle that shares the original grant's revocation state.
@@ -142,6 +143,11 @@ pub fn mmio_prepare(phys: usize) {
         (crate::memory::phys_to_virt(phys) as *mut u64).write_volatile(MMIO_SEED);
     }
     MMIO_FRAME.store(phys as u64, Ordering::Release);
+}
+
+/// Whether the ring-3 MMIO probe has finished, successfully or not.
+pub fn mmio_finished() -> bool {
+    MMIO_DONE.load(Ordering::Acquire) || MMIO_FAILED.load(Ordering::Acquire)
 }
 
 /// Whether the ring-3 MMIO probe exited, and whether its write reached the
@@ -571,8 +577,15 @@ pub fn dispatch(frame: &mut InterruptFrame) {
         }
         SYS_IRQ_WAIT => {
             let domain = current_domain();
+            // A device handle carries both its BAR authority and its interrupt
+            // line. A standalone `Irq` handle is still accepted for kernel-built
+            // lines and older callers.
             frame.rax = match domain.cap(frame.rdi, Rights::WAIT) {
-                Ok(cap) => match cap.object.irq() {
+                Ok(cap) => match cap
+                    .object
+                    .irq()
+                    .or_else(|| cap.object.device().and_then(|grant| grant.irq()))
+                {
                     Some(line) => {
                         let deadline = crate::thread::deadline_after_ms(frame.rsi);
                         match crate::irq::wait(line, deadline) {

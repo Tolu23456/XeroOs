@@ -53,10 +53,10 @@ thread. `init` uses this to start a worker that crashes, observe the failure,
 and restart it.
 
 M8 has started with interrupt routing: device vectors are delivered to an
-`IrqLine` capability, `SYS_IRQ_WAIT` blocks a driver on the line, and the I/O
-APIC is mapped and programmed. ACPI discovery parses the RSDP, RSDT/XSDT, and
-MADT, so SMP starts every enabled CPU the firmware reports and the I/O APIC
-address comes from the firmware instead of a constant. The ring-3 entry is now
+`IrqLine`, `SYS_IRQ_WAIT` blocks a driver on the line, and the I/O APIC is mapped
+and programmed. ACPI discovery parses the RSDP, RSDT/XSDT, and MADT, so SMP
+starts every enabled CPU the firmware reports and the I/O APIC address comes
+from the firmware instead of a constant. The ring-3 entry is now
 `syscall`/`sysret`; the legacy `int 0x80` gate remains, and a ring-3 benchmark
 reports about 818 cycles/call against 1127 for the gate on QEMU/KVM. The
 self-test proves the dispatcher and wake path with a self-IPI. PCIe discovery
@@ -64,10 +64,13 @@ parses the MCFG ECAM region, follows bridges, and records vendor/device/class,
 raw BARs, and IRQ routing for each function. A BAR is sized with the all-ones
 probe, and a decoded device grant can be installed as a capability;
 `SYS_MMIO_MAP` maps a granted BAR into the owning domain as uncached,
-non-executable memory. A ring-3 probe maps a synthetic grant, reads a kernel
-seed, writes a tag the monitor checks through the direct map, and is refused for
-a bad BAR, a kernel address, and a clashing mapping. IRQ grants, restricted DMA,
-and the first virtio driver are next.
+non-executable memory. The grant also owns the function's interrupt line, so one
+device handle carries both pieces of authority: discovery routes it masked, the
+first `SYS_IRQ_WAIT` unmasks it, and revocation masks it again. A ring-3 probe
+maps a synthetic grant, reads a kernel seed, writes a tag the monitor checks
+through the direct map, waits on the grant's interrupt, and is refused for a bad
+BAR, a kernel address, and a clashing mapping. Restricted DMA and the first
+virtio driver are next.
 
 A security pass hardened the boundaries before the next device step.
 `SYS_REVOKE` now tears down mappings the revoked lineage had already installed

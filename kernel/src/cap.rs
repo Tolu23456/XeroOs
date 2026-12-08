@@ -87,10 +87,12 @@ impl Rights {
     pub const PROCESS: Self = Self::WAIT.union(Self::GRANT).union(Self::CONTROL);
 
     /// Everything a device MMIO grant can carry. Executable is deliberately
-    /// absent: a BAR is configuration registers, never code.
+    /// absent: a BAR is configuration registers, never code. `WAIT` covers the
+    /// interrupt line the grant owns.
     pub const DEVICE: Self = Self::MAP
         .union(Self::READ)
         .union(Self::WRITE)
+        .union(Self::WAIT)
         .union(Self::GRANT)
         .union(Self::CONTROL);
 
@@ -502,8 +504,17 @@ impl Cap {
     }
 
     /// Invalidate every handle derived from this grant.
+    ///
+    /// A device grant also owns an interrupt line; mask it here so revocation
+    /// stops delivery as well as lookup. A later legitimate holder can re-arm
+    /// it with `SYS_IRQ_WAIT`.
     pub fn revoke(&self) {
         self.revocation.revoke();
+        if let Some(grant) = self.object.device() {
+            if let Some(line) = grant.irq() {
+                crate::irq::disarm(line);
+            }
+        }
     }
 
     /// The shared revocation state of this grant lineage.

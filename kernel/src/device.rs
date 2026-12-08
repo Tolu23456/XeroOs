@@ -12,6 +12,7 @@
 
 use alloc::sync::Arc;
 
+use crate::irq::IrqLine;
 use crate::pci::{Bar, Device};
 
 /// One PCI function a driver may own.
@@ -23,6 +24,10 @@ pub struct DeviceGrant {
     pub bars: [Bar; 6],
     pub irq_line: u8,
     pub irq_pin: u8,
+    /// The routed interrupt line for this function, if discovery could claim
+    /// one. The handle that carries authority for the BARs also carries the
+    /// authority to wait on the device's interrupt.
+    irq: Option<Arc<IrqLine>>,
     /// True only for a kernel-built grant over a frame it already owns. A real
     /// grant must never name firmware-described RAM.
     synthetic: bool,
@@ -38,6 +43,12 @@ impl DeviceGrant {
                 *bar = Bar::EMPTY;
             }
         }
+        let irq = if device.irq_line != 0 && device.irq_line != 0xFF && device.irq_pin != 0 {
+            // The line is programmed masked; the driver's first wait arms it.
+            crate::irq::route_device(device.irq_line as u32)
+        } else {
+            None
+        };
         Arc::new(Self {
             address: device.address,
             vendor: device.vendor,
@@ -46,6 +57,7 @@ impl DeviceGrant {
             bars,
             irq_line: device.irq_line,
             irq_pin: device.irq_pin,
+            irq,
             synthetic: false,
         })
     }
@@ -68,6 +80,16 @@ impl DeviceGrant {
     /// is RAM by construction, so the grant is marked trusted and bypasses the
     /// BAR/RAM provenance filter.
     pub fn synthetic(base: usize, size: usize) -> Arc<Self> {
+        Self::synthetic_inner(base, size, None)
+    }
+
+    /// A synthetic grant that also owns `irq`. Used by the ring-3 probe so the
+    /// same handle proves both the BAR mapping and the interrupt wait.
+    pub fn synthetic_with_irq(base: usize, size: usize, irq: Arc<IrqLine>) -> Arc<Self> {
+        Self::synthetic_inner(base, size, Some(irq))
+    }
+
+    fn synthetic_inner(base: usize, size: usize, irq: Option<Arc<IrqLine>>) -> Arc<Self> {
         let mut bars = [Bar::EMPTY; 6];
         bars[0] = Bar {
             base: base as u64,
@@ -84,8 +106,14 @@ impl DeviceGrant {
             bars,
             irq_line: 0,
             irq_pin: 0,
+            irq,
             synthetic: true,
         })
+    }
+
+    /// The interrupt line this grant owns, if discovery routed one.
+    pub fn irq(&self) -> Option<&Arc<IrqLine>> {
+        self.irq.as_ref()
     }
 }
 

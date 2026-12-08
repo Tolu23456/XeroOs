@@ -1,14 +1,16 @@
 //! IRQ lines and their routing to domains.
 //!
-//! A capability can name an `IrqLine`. A driver waits on it with
-//! `SYS_IRQ_WAIT`; the interrupt dispatcher increments the line's counter,
-//! acknowledges the controller, and wakes every waiter. The line object is the
-//! only thing the kernel keeps: the vector-to-line table is indexed by vector,
-//! and a line is shared by every holder of a capability on it.
+//! A driver does not receive a separate interrupt capability: a `DeviceGrant`
+//! owns the line for its function, so the device handle carries both the MMIO
+//! authority and the authority to wait for the device's interrupts. A driver
+//! waits with `SYS_IRQ_WAIT`; the dispatcher increments the line's counter,
+//! acknowledges the controller, and wakes every waiter.
 //!
-//! Hardware routing goes through the I/O APIC. The software self-test uses a
-//! local self-IPI on the same vector path, so the wait/wake side is exercised
-//! even on a machine with no device assigned yet.
+//! Hardware routing goes through the I/O APIC. A device line is programmed
+//! masked and is unmasked only when a driver first waits on it, so an
+//! unclaimed device cannot deliver into a vector before a waiter exists. The
+//! software self-test uses local self-IPIs on the same vector path, so the
+//! wait/wake side is exercised even on a machine with no device assigned yet.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -28,12 +30,23 @@ pub const VECTOR_LAST: u64 = 0x5F;
 const TEST_VECTOR: u64 = 0x50;
 /// GSI used by the I/O APIC read-back check. It is left masked.
 const TEST_GSI: u32 = 9;
+/// Software-only line the ring-3 device probe waits on. It has no I/O APIC
+/// entry; the firer kicks it with a local self-IPI. The GSI is deliberately
+/// above every controller entry the test machines expose, so it cannot shadow a
+/// real device line.
+const GRANT_TEST_VECTOR: u64 = 0x5F;
+const GRANT_TEST_GSI: u32 = 0xFE;
 
 pub struct IrqLine {
     vector: u8,
     gsi: u32,
     fired: AtomicU64,
     waiters: SpinLock<Vec<*mut Thread>>,
+    /// True when `gsi` has an I/O APIC redirection entry that must be unmasked
+    /// before the first wait. Software lines leave this false.
+    hardware: bool,
+    /// Set once a waiter has unmasked the hardware line.
+    armed: AtomicBool,
 }
 
 // SAFETY: waiter pointers are only dereferenced while the waiter list lock is
@@ -85,9 +98,67 @@ pub fn route(gsi: u32, vector: u8) -> Option<Arc<IrqLine>> {
         gsi,
         fired: AtomicU64::new(0),
         waiters: SpinLock::new(Vec::new()),
+        hardware: false,
+        armed: AtomicBool::new(false),
     });
     routes.push(line.clone());
     Some(line)
+}
+
+/// Claim a hardware GSI for a device grant.
+///
+/// Reuses the line already routed for `gsi`, otherwise takes the next free
+/// device vector and programs the I/O APIC entry masked. The returned line is
+/// unmasked by the first `wait`, not here. Returns `None` when the controller
+/// is not present yet or the GSI has no redirection entry, so a grant built
+/// before IRQ init simply has no interrupt rather than a route that can never
+/// fire.
+pub fn route_device(gsi: u32) -> Option<Arc<IrqLine>> {
+    if gsi == 0 || gsi == 0xFF || !ioapic::present() {
+        return None;
+    }
+
+    let mut routes = ROUTES.lock();
+    if let Some(line) = routes
+        .iter()
+        .find(|line| line.hardware && line.gsi == gsi)
+    {
+        return Some(line.clone());
+    }
+
+    let vector = ((VECTOR_FIRST + 1)..=VECTOR_LAST)
+        .find(|vector| !routes.iter().any(|line| line.vector as u64 == *vector))?
+        as u8;
+    if !ioapic::route_masked(gsi, vector, apic::id()) {
+        return None;
+    }
+
+    let line = Arc::new(IrqLine {
+        vector,
+        gsi,
+        fired: AtomicU64::new(0),
+        waiters: SpinLock::new(Vec::new()),
+        hardware: true,
+        armed: AtomicBool::new(false),
+    });
+    routes.push(line.clone());
+    Some(line)
+}
+
+/// A software line for the ring-3 device probe. It is created once and shares
+/// the normal dispatcher and wait path.
+pub fn grant_test_line() -> Arc<IrqLine> {
+    route(GRANT_TEST_GSI, GRANT_TEST_VECTOR as u8).expect("irq: grant test line")
+}
+
+/// Mask a hardware line and require the next wait to re-arm it. Called when a
+/// device capability is revoked so a torn-down driver cannot leave an
+/// interrupt firing into a vector it no longer owns.
+pub fn disarm(line: &IrqLine) {
+    if line.hardware {
+        line.armed.store(false, Ordering::Release);
+        ioapic::mask(line.gsi);
+    }
 }
 
 fn lookup(vector: u64) -> Option<Arc<IrqLine>> {
@@ -121,8 +192,14 @@ pub fn dispatch(vector: u64) {
 
 /// Block until at least one interrupt arrives after this call begins.
 ///
-/// `deadline` is an absolute timer tick, or 0 for no deadline.
+/// `deadline` is an absolute timer tick, as produced by
+/// `thread::deadline_after_ms`.
 pub fn wait(line: &IrqLine, deadline: u64) -> Result<u64, u64> {
+    if line.hardware && !line.armed.swap(true, Ordering::AcqRel) {
+        // A device line is programmed masked. Unmask it now, when a driver is
+        // actually waiting to service the device.
+        ioapic::unmask(line.gsi);
+    }
     loop {
         let current = thread::current();
         let mut waiters = line.waiters.lock();
@@ -193,6 +270,31 @@ extern "C" fn irq_firer(_arg: usize) -> ! {
     // changes and the waiter observes it.
     thread::yield_now();
     apic::send_self(TEST_VECTOR as u32);
+    thread::exit()
+}
+
+/// Kick the ring-3 device probe's `SYS_IRQ_WAIT`.
+///
+/// A wait only observes interrupts that arrive after it registers, and the
+/// probe reaches the call after an unpredictable number of scheduler slices.
+/// Firing every timer tick while the probe is live closes that window. This is
+/// the same dispatcher and wake path a hardware line uses; only the source of
+/// the vector differs.
+pub fn spawn_grant_firer() {
+    thread::spawn("irq-grant", grant_firer, 0);
+}
+
+extern "C" fn grant_firer(_arg: usize) -> ! {
+    for _ in 0..150 {
+        if crate::sys::mmio_finished() {
+            break;
+        }
+        apic::send_self(GRANT_TEST_VECTOR as u32);
+        let current = thread::current();
+        // SAFETY: `current` is the running thread and the timer is the waker.
+        unsafe { thread::block_until(current, thread::deadline_after_ms(1)) };
+        thread::yield_now();
+    }
     thread::exit()
 }
 

@@ -175,10 +175,15 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     );
     if let Some(phys) = memory::alloc_frame() {
         sys::mmio_prepare(phys);
-        let grant = device::DeviceGrant::synthetic(phys, 4096);
+        // The grant owns the device's interrupt as well as its BAR. The probe
+        // maps the BAR and then waits on the same handle, proving the IRQ
+        // authority travels with the device capability.
+        let grant =
+            device::DeviceGrant::synthetic_with_irq(phys, 4096, irq::grant_test_line());
         let object = Arc::new(cap::Object::Device(grant));
         if let Some(handle) = mmio.install_cap(object, cap::Rights::DEVICE) {
             thread::spawn_in(mmio, "mmio", sys::mmio, handle as usize);
+            irq::spawn_grant_firer();
         }
     }
 
