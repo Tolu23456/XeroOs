@@ -335,8 +335,10 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   probe then points the device at the physical address of a kernel frame the
   driver was never handed, for both a read and a write. VT-d faults both, so a
   second destination never receives the secret and the kernel frame is
-  unchanged. This turns the bound from "the bookkeeping says so" into a real
-  device being refused by hardware translation.
+  unchanged. It then unmaps a live range, overwrites the frame from the CPU,
+  and confirms the device can no longer read it. This turns the bound from "the
+  bookkeeping says so" into a real device being refused by hardware translation
+  and losing access after an unmap.
 - **Bus mastering follows translation:** a grant enables memory decoding in the
   function's command register, but sets the bus-master bit only after a DMA
   domain exists. A covered function therefore masters through its second-level

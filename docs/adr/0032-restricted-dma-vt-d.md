@@ -77,9 +77,12 @@ project uses Intel VT-d on the x86_64 target.
   device copy source -> buffer -> destination; that copy must arrive. It then
   points the device at the secret frame's physical address for a read and a
   write. VT-d must fault both, so a second destination never receives the secret
-  and the secret frame stays intact. Passing this probe means a ring-3 driver
-  wielding a real device handle cannot reach memory outside its mapping, not
-  merely that the kernel's bookkeeping agrees with itself.
+  and the secret frame stays intact. Finally it returns one live mapping,
+  overwrites that frame from the CPU through its still-live user mapping, and
+  has the device read the retired device address. A stale translation would
+  return the new contents; a correct invalidation does not. Passing this probe
+  means a ring-3 driver wielding a real device handle cannot reach memory
+  outside its mapping and cannot keep reaching a range it unmapped.
 - **Bus mastering follows the domain.** A grant enables memory decoding in the
   function's command register, but sets the bus-master bit only when the DMAR
   gave it a DMA domain. A function without translation stays unable to initiate
@@ -93,10 +96,12 @@ project uses Intel VT-d on the x86_64 target.
 - Every grant that owns a function behind the DMAR pays for a context entry and
   a second-level root table even before it maps anything. Table pages are
   allocated on demand and freed on revoke.
-- Device addresses are stable for the life of a mapping but are not reused after
-  unmap. A driver that repeatedly maps and unmaps will exhaust the 39-bit range
-  after about 128 million pages; a production allocator should reuse ranges
-  after invalidation.
+- Device addresses are stable for the life of a mapping. An unmapped run returns
+  to a coalescing free list and is reused first-fit, so repeated map/unmap does
+  not exhaust the 39-bit range. A run becomes reusable only after its IOTLB
+  invalidation completed, and a mapping keeps its object's frames alive until
+  that invalidation finishes, so a stale device translation can never reach a
+  frame that was freed and handed to a new owner.
 - Only the first DRHD and segment zero are used. Machines with multiple units,
   or a device behind a non-zero segment, are not supported yet.
 - Interrupt remapping and ATS/PASID are not enabled. A device can still
@@ -111,5 +116,4 @@ project uses Intel VT-d on the x86_64 target.
 
 - Multiple DRHDs, non-zero segments, and device-scope-to-unit selection.
 - Interrupt remapping, MSI/MSI-X, and ATS.
-- Range reuse and a bounded IOVA allocator.
 - Handing a real virtio function and its DMA domain to a user-space driver.

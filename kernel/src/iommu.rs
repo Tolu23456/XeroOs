@@ -444,6 +444,9 @@ pub struct DmaDomain {
     levels: u8,
     root: usize,
     next_iova: usize,
+    /// Freed IOVA runs, sorted by start address and coalesced when adjacent.
+    /// A range is returned here only after its IOTLB invalidation completed.
+    free: Vec<(usize, usize)>,
     tables: Vec<usize>,
     mappings: Vec<DmaMapping>,
     attached: bool,
@@ -501,6 +504,7 @@ impl DmaDomain {
             levels: unit.levels,
             root,
             next_iova: IOVA_START,
+            free: Vec::new(),
             tables: alloc::vec![root],
             mappings: Vec::new(),
             attached: true,
@@ -549,30 +553,21 @@ impl DmaDomain {
         if pages == 0 {
             return Err(EINVAL);
         }
-        let Some(length) = pages.checked_mul(4096) else {
-            return Err(EINVAL);
-        };
-        let Some(end) = self.next_iova.checked_add(length) else {
-            return Err(ENOMEM);
-        };
-        if end > IOVA_LIMIT {
-            return Err(ENOMEM);
-        }
-        let iova = self.next_iova;
+        let iova = self.alloc_iova(pages)?;
 
         for (page, &phys) in frames.iter().enumerate() {
             if phys & 0xFFF != 0 || !self.map_page(iova + page * 4096, phys, writable) {
-                // Leave no half-authorized run behind. The tables stay for
-                // reuse; only the leaves are removed.
+                // Leave no half-authorized run behind. Remove the leaves, wait
+                // for the invalidation, then hand the address range back.
                 for done in 0..page {
                     self.clear_page(iova + done * 4096);
                 }
                 self.flush();
+                self.release_iova(iova, pages);
                 return Err(ENOMEM);
             }
         }
 
-        self.next_iova = iova + length;
         self.mappings.push(DmaMapping {
             iova,
             pages,
@@ -580,6 +575,60 @@ impl DmaDomain {
         });
         self.flush();
         Ok(iova)
+    }
+
+    /// Reserve `pages` contiguous device addresses, reusing a freed run when one
+    /// fits and otherwise extending the monotonic frontier.
+    fn alloc_iova(&mut self, pages: usize) -> Result<usize, u64> {
+        let Some(length) = pages.checked_mul(4096) else {
+            return Err(EINVAL);
+        };
+        // First fit over the sorted free list. Coalescing keeps it small and
+        // makes a whole unmapped region reusable again.
+        for index in 0..self.free.len() {
+            let (start, available) = self.free[index];
+            if available >= pages {
+                if available == pages {
+                    self.free.remove(index);
+                } else {
+                    self.free[index] = (start + length, available - pages);
+                }
+                return Ok(start);
+            }
+        }
+
+        let Some(end) = self.next_iova.checked_add(length) else {
+            return Err(ENOMEM);
+        };
+        if end > IOVA_LIMIT {
+            return Err(ENOMEM);
+        }
+        let start = self.next_iova;
+        self.next_iova = end;
+        Ok(start)
+    }
+
+    /// Return a range to the free list and coalesce it with adjacent runs.
+    ///
+    /// Callers must have invalidated the IOTLB first: the next map may reuse
+    /// these addresses immediately.
+    fn release_iova(&mut self, start: usize, pages: usize) {
+        self.free.push((start, pages));
+        self.free.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.free.len());
+        for (run_start, run_pages) in self.free.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                let last_end = last
+                    .0
+                    .checked_add(last.1.saturating_mul(4096));
+                if last_end == Some(run_start) {
+                    last.1 += run_pages;
+                    continue;
+                }
+            }
+            merged.push((run_start, run_pages));
+        }
+        self.free = merged;
     }
 
     /// Remove one mapping installed by `map`. The exact range must match, so a
@@ -592,11 +641,15 @@ impl DmaDomain {
         else {
             return false;
         };
-        self.mappings.swap_remove(index);
         for page in 0..pages {
             self.clear_page(iova + page * 4096);
         }
+        // Invalidate while the mapping still owns the object's frames. Dropping
+        // the Arc first could free them for reuse before the device's cached
+        // translation is gone, letting a stale DMA write into a new owner.
         self.flush();
+        self.mappings.swap_remove(index);
+        self.release_iova(iova, pages);
         true
     }
 
@@ -685,7 +738,6 @@ impl DmaDomain {
             return;
         }
         self.attached = false;
-        self.mappings.clear();
 
         let mut guard = UNIT.lock();
         if let Some(unit) = guard.as_mut() {
@@ -709,6 +761,10 @@ impl DmaDomain {
         }
         drop(guard);
 
+        // The domain is drained; now it is safe to release the objects whose
+        // frames the leaves reached.
+        self.mappings.clear();
+        self.free.clear();
         for table in self.tables.drain(..) {
             free_frame(table);
         }
@@ -722,8 +778,8 @@ impl Drop for DmaDomain {
 }
 
 /// Prove the mapping path against the real unit: attach a temporary domain,
-/// map two frames, check both leaves, unmap, then detach. This exercises the
-/// same tables and invalidation a driver will use.
+/// map two frames, check both leaves, unmap, prove the freed range is reused,
+/// then detach. This exercises the same tables and invalidation a driver uses.
 pub fn self_test() -> Result<(), &'static str> {
     let (bus, devfn) = test_scope(0).ok_or("scope")?;
     let mut domain = DmaDomain::attach(bus, devfn).ok_or("attach")?;
@@ -759,6 +815,18 @@ pub fn self_test() -> Result<(), &'static str> {
         }
         if domain.translates(iova, false) {
             return Err("stale mapping");
+        }
+        // Both ranges are free and adjacent, so the next single-page map must
+        // reuse the low end of the coalesced run instead of extending the
+        // monotonic frontier.
+        let reused = domain
+            .map_frames(&[third], false, None)
+            .map_err(|_| "reuse map")?;
+        if reused != iova {
+            return Err("reuse address");
+        }
+        if !domain.unmap(reused, 1) {
+            return Err("unmap reuse");
         }
         Ok(())
     })();

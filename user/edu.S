@@ -6,15 +6,19 @@
  *
  *   page 0  source pattern the kernel seeded (EDU_SOURCE)
  *   page 1  destination the device may write
- *   page 2  second destination
+ *   page 2  second destination, later used for the unmap test
  *   page 3  [0] physical address of a kernel frame, [8] probe published
  *
  * The program maps the object and BAR 0, installs DMA mappings for pages 0..2,
  * and asks the device to copy page 0 into its internal buffer and back into
  * page 1. That copy must arrive. It then points the device at the kernel
  * frame's physical address for a read and a write. The IOMMU must refuse both,
- * so page 2 never receives the secret and the kernel frame is unchanged. The
- * monitor checks the frames after this program exits.
+ * so page 2 never receives the secret and the kernel frame is unchanged.
+ *
+ * Last, it unmaps page 2, overwrites that frame through the still-live user
+ * mapping, and asks the device to read the retired device address. A stale
+ * translation would return the new contents; a correct invalidation does not.
+ * The monitor checks the frames after this program exits.
  *
  * Every `fail` path exits nonzero.
  */
@@ -141,6 +145,100 @@ _start:
        refuse it, so the frame keeps its secret. */
     mov qword ptr [0x2000080], 0x40000
     mov qword ptr [0x2000088], rbx
+    mov qword ptr [0x2000090], 64
+    mov qword ptr [0x2000098], 7
+    call wait_dma
+
+    /* Unmap test: a live range the driver gives back must stop translating
+       before the driver may reuse its frame. Write pattern 2 into page 2 while
+       it is mapped and stage it in the device buffer. */
+    mov rsi, 0x3002000
+    movabs rax, 0x5032503250325032
+    mov ecx, 8
+1:
+    mov qword ptr [rsi], rax
+    add rax, 1
+    add rsi, 8
+    dec ecx
+    jnz 1b
+
+    mov qword ptr [0x2000080], rbp
+    mov qword ptr [0x2000088], 0x40000
+    mov qword ptr [0x2000090], 64
+    mov qword ptr [0x2000098], 5
+    call wait_dma
+
+    /* Copy the staged pattern to page 1 and verify the staging DMA worked. */
+    mov qword ptr [0x2000080], 0x40000
+    mov qword ptr [0x2000088], r15
+    mov qword ptr [0x2000090], 64
+    mov qword ptr [0x2000098], 7
+    call wait_dma
+
+    mov ecx, 8
+    mov rsi, 0x3001000
+    movabs rax, 0x5032503250325032
+1:
+    cmp qword ptr [rsi], rax
+    jne fail
+    add rax, 1
+    add rsi, 8
+    dec ecx
+    jnz 1b
+
+    /* Unmap page 2, then overwrite its frame through the still-live user
+       mapping. A stale device translation would now read pattern 3. */
+    mov rdi, r12
+    mov rsi, rbp
+    mov edx, 1
+    mov eax, 21                 /* SYS_DMA_UNMAP */
+    syscall
+    test rax, rax
+    jne fail
+
+    mov rsi, 0x3002000
+    movabs rax, 0x5033503350335033
+    mov ecx, 8
+1:
+    mov qword ptr [rsi], rax
+    add rax, 1
+    add rsi, 8
+    dec ecx
+    jnz 1b
+
+    /* Read from the unmapped address, then copy whatever the device holds to
+       page 1. A fault may zero or preserve the buffer; either is fine. Seeing
+       pattern 3 means the stale translation survived the unmap, and seeing the
+       sentinel means the copy itself never ran. */
+    movabs rax, 0x53454e54494e454c
+    mov qword ptr [0x3001000], rax
+    mov qword ptr [0x2000080], rbp
+    mov qword ptr [0x2000088], 0x40000
+    mov qword ptr [0x2000090], 64
+    mov qword ptr [0x2000098], 5
+    call wait_dma
+    mov qword ptr [0x2000080], 0x40000
+    mov qword ptr [0x2000088], r15
+    mov qword ptr [0x2000090], 64
+    mov qword ptr [0x2000098], 7
+    call wait_dma
+
+    movabs rax, 0x53454e54494e454c
+    cmp qword ptr [0x3001000], rax
+    je fail                     /* the post-unmap copy never ran */
+    movabs rax, 0x5033503350335033
+    cmp qword ptr [0x3001000], rax
+    je fail                     /* stale mapping survived the invalidation */
+
+    /* Restore page 1 to the kernel's source pattern for the monitor's copy
+       check. Page 2 keeps pattern 3, which is not the secret. */
+    mov qword ptr [0x2000080], r14
+    mov qword ptr [0x2000088], 0x40000
+    mov qword ptr [0x2000090], 64
+    mov qword ptr [0x2000098], 5
+    call wait_dma
+    mov qword ptr [0x2000080], 0x40000
+    mov qword ptr [0x2000088], r15
     mov qword ptr [0x2000090], 64
     mov qword ptr [0x2000098], 7
     call wait_dma

@@ -84,8 +84,10 @@ proves unmapped and out-of-range requests are refused, then revokes and confirms
 new DMA and the old unmap both fail. A second ring-3 probe grants QEMU's real
 `edu` PCI function and has it copy through mapped buffers, then point the device
 at a kernel frame's physical address for a read and a write; VT-d faults both,
-while the legitimate copy still arrives. The synthetic probes validate the
-kernel's tables; the `edu` probe proves a real bus master is bounded by them.
+while the legitimate copy still arrives. The probe then unmaps a live range,
+overwrites its frame from the CPU, and shows the device can no longer read it.
+The synthetic probes validate the kernel's tables; the `edu` probe proves a real
+bus master is bounded by them and loses access when a mapping is returned.
 Bus mastering is enabled only after a function has a DMA domain. See
 [`docs/adr/0032-restricted-dma-vt-d.md`](docs/adr/0032-restricted-dma-vt-d.md).
 The first virtio driver is next.

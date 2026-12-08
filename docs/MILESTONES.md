@@ -58,11 +58,15 @@ gap the synthetic probes leave: QEMU's `edu` function gets its own grant and
 domain, copies through three mapped regions, and is pointed at a kernel frame's
 physical address for both a read and a write. VT-d faults both while the
 legitimate copy arrives, proving isolation against hardware rather than only
-against the kernel's own bookkeeping. That probe also exposed two latent
-programming errors the synthetic tests could not: the root table had been
-written with 8-byte instead of 16-byte entries, and the context entry had been
-programmed as pass-through (`10b`) instead of a second-level walk (`00b`). Still
-open for M8: the first virtio console and block drivers.
+against the kernel's own bookkeeping. It also unmaps a live range, overwrites
+the frame from the CPU, and proves the device cannot read it, so a stale
+translation does not outlive an unmap. Unmapped device ranges now return to a
+coalescing free list and are reused first-fit, and a mapping keeps its object's
+frames alive until its invalidation completes. That probe also exposed two
+latent programming errors the synthetic tests could not: the root table had
+been written with 8-byte instead of 16-byte entries, and the context entry had
+been programmed as pass-through (`10b`) instead of a second-level walk (`00b`).
+Still open for M8: the first virtio console and block drivers.
 
 A security increment closed the gaps that were reachable from ring 3 before the
 device work continues. Revocation now walks live domains and removes PTEs whose

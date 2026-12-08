@@ -95,7 +95,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
             None => println!("  iommu           : ok"),
         }
         match iommu::self_test() {
-            Ok(()) => println!("  iommu dma       : ok (context, unmapped fault, revoke)"),
+            Ok(()) => println!("  iommu dma       : ok (context, unmapped fault, reuse, revoke)"),
             Err(stage) => println!("  iommu dma       : FAIL ({stage})"),
         }
     } else {
