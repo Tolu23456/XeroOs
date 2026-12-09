@@ -45,13 +45,14 @@ function's whole configuration page.
   returned device addresses, never physical addresses, for `queue_desc`,
   `queue_driver`, `queue_device`, and the descriptor's buffer address. The
   queue size is capped at 256 so one page holds the descriptor table.
-- **Transmit first, poll for completion.** The driver negotiates
+- **Transmit, then wait on the grant's own line.** The driver negotiates
   `VIRTIO_F_VERSION_1`, and `VIRTIO_F_ACCESS_PLATFORM` when offered, enables the
   transmit queue, publishes one out-descriptor, writes `DRIVER_OK`, and rings
-  the doorbell. It waits for `used.idx` to reach one. The first driver polls
-  instead of taking an interrupt; interrupt-driven completion is a later
-  increment, and leaving the line masked means an unacknowledged device
-  interrupt cannot disturb the boot.
+  the doorbell. It then blocks in `SYS_IRQ_WAIT` on the device handle, drains the
+  ISR, and checks `used.idx`. The wait loop is bounded and treats a wake from a
+  shared line as spurious unless the ISR reports a queue interrupt. The
+  completion is accepted only after a queue interrupt was actually observed, so
+  a driver that merely polled cannot pass the probe.
 - **`used.len` is zero for a transmit.** A used-ring entry reports the bytes the
   device wrote into the buffer. A transmit buffer is read by the device, so a
   correct completion can have length zero. The driver checks the used id
@@ -84,9 +85,9 @@ function's whole configuration page.
 - The driver is transmit-only and does not open a port through the control
   queue. A single `virtconsole` port needs no open message, and receive is a
   later increment. It also does not read the device-config columns/rows.
-- Polling burns CPU for the duration of one transfer. At one line during boot
-  this is unmeasurable; sustained console traffic wants an interrupt or event
-  index, which needs the IRQ wait path already present in the grant.
+- Polling is gone: the driver blocks on the grant's level-triggered INTx line
+  and drains the device ISR on each wake. Shared lines wake every waiter, so the
+  driver filters the ISR and the used ring and stays bounded.
 - `make test` now depends on `-device virtio-serial-pci` and a file chardev, so
   the console path is exercised on every run on both KVM and TCG.
 
@@ -94,7 +95,6 @@ function's whole configuration page.
 
 - Receive path (queue 0), control queue and multiport, device-config columns and
   rows, and a proper open/close lifecycle.
-- Interrupt-driven completion through `SYS_IRQ_WAIT` instead of polling.
 - A user-space device-info syscall and a loader that starts a driver from a
   namespace entry rather than an embedded image.
 - More than one region per BAR, and a function with more than four virtio

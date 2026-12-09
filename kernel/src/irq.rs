@@ -43,9 +43,10 @@ pub struct IrqLine {
     fired: AtomicU64,
     waiters: SpinLock<Vec<*mut Thread>>,
     /// True when `gsi` has an I/O APIC redirection entry that must be unmasked
-    /// before the first wait. Software lines leave this false.
+    /// for a wait. Software lines leave this false.
     hardware: bool,
-    /// Set once a waiter has unmasked the hardware line.
+    /// True while a hardware line is unmasked for a waiter. `dispatch` clears
+    /// it after masking the line, and `wait` sets it again before blocking.
     armed: AtomicBool,
 }
 
@@ -178,6 +179,14 @@ pub fn dispatch(vector: u64) {
         return;
     };
 
+    if line.hardware {
+        // A PCI INTx line stays asserted until the driver reads the device's
+        // ISR. Mask here so a level entry cannot storm while the woken driver
+        // runs; the driver's next `wait` unmasks and re-evaluates the line.
+        line.armed.store(false, Ordering::Release);
+        ioapic::mask(line.gsi);
+    }
+
     line.fired.fetch_add(1, Ordering::Release);
     let waiters = {
         let mut waiters = line.waiters.lock();
@@ -195,9 +204,12 @@ pub fn dispatch(vector: u64) {
 /// `deadline` is an absolute timer tick, as produced by
 /// `thread::deadline_after_ms`.
 pub fn wait(line: &IrqLine, deadline: u64) -> Result<u64, u64> {
-    if line.hardware && !line.armed.swap(true, Ordering::AcqRel) {
-        // A device line is programmed masked. Unmask it now, when a driver is
-        // actually waiting to service the device.
+    if line.hardware {
+        // A device line is left masked by `dispatch` after each wake. Unmask it
+        // for this wait; a level line that is still asserted immediately
+        // re-enters the dispatcher, and one that has been drained waits for the
+        // next assertion.
+        line.armed.store(true, Ordering::Release);
         ioapic::unmask(line.gsi);
     }
     loop {

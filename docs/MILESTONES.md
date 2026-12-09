@@ -78,8 +78,7 @@ through a split virtqueue. The host writes the line to a chardev file and the
 boot test requires it, so the proof is a device-produced byte stream rather than
 the driver's own bookkeeping. The rig runs the function with
 `iommu_platform=on`, because otherwise QEMU's virtio uses the system address
-space and bypasses the IOMMU. Still open for M8: receive and control queues and
-interrupt-driven completion.
+space and bypasses the IOMMU.
 
 A second real driver reads virtio block. It enables the request queue, publishes
 a header/data/status descriptor chain for sector zero, and completes a
@@ -90,6 +89,17 @@ directly and requires it, so success proves a real translated device write, not
 driver bookkeeping. The rig passes the function with `iommu_platform=on` like
 the console. See
 [`docs/adr/0036-ring3-virtio-block.md`](docs/adr/0036-ring3-virtio-block.md).
+
+Both drivers now complete through the device's interrupt rather than polling.
+Each blocks in `SYS_IRQ_WAIT` after `DRIVER_OK`, drains the virtio ISR on each
+wake, and accepts the used-ring entry only after a queue interrupt was observed.
+PCI lines are routed level-triggered, the dispatcher masks after EOI and the next
+wait unmasks, so an assertion that lands between waits is re-evaluated instead of
+lost; a wake from a shared GSI is filtered by the driver's own ISR and queue
+state. Waits are bounded, so a missing route fails the probe rather than hanging
+the boot. See
+[`docs/adr/0037-interrupt-driven-virtio.md`](docs/adr/0037-interrupt-driven-virtio.md).
+Still open for M8: receive and control queues, a block service, and MSI/MSI-X.
 
 An adversarial audit then attacked the capability model from ring 3 and found
 two real holes. A process could build an endpoint/namespace reference cycle that

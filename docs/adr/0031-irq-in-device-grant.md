@@ -26,8 +26,18 @@ interrupt; if it is revoked, both authorities must stop.
 - **Routing is masked until a driver waits.** `irq::route_device` allocates a
   free vector in `0x51..=0x5F`, reuses an existing hardware line for the same
   GSI, and programs the I/O APIC entry with the mask bit set. `irq::wait`
-  unmasks the entry the first time a thread blocks on a hardware line. A device
-  cannot deliver into a vector before its driver is waiting.
+  unmasks the entry when a thread blocks on a hardware line. A device cannot
+  deliver into a vector before its driver is waiting.
+- **A wake is one-shot.** For a hardware line, `irq::dispatch` masks the entry
+  after EOI and wakes the waiters. The driver's next `wait` unmasks it again.
+  This keeps a level-triggered PCI line that is still asserted from storming the
+  CPU while the woken driver runs.
+- **PCI INTx is a level line.** `route_device` programs the entry
+  level-triggered rather than edge-triggered. The line stays asserted until the
+  driver reads the device's interrupt-status register; because a level entry is
+  re-evaluated on unmask, an assertion that arrived while the driver was between
+  waits is delivered rather than lost. A driver must drain that register after
+  each wake.
 - **The line is fail-closed.** Before `irq::init` maps the controller,
   `route_device` returns `None`, so a grant built early has no interrupt rather
   than an entry that can never fire. A GSI already claimed by a software line is
@@ -49,11 +59,14 @@ interrupt; if it is revoked, both authorities must stop.
   the reverse.
 - A driver that loses its capability also stops receiving interrupts; the line
   is no longer left unmasked after revocation.
-- The line is programmed edge-triggered, active-high, matching the existing
-  `ioapic::route`. PCI INTx is normally level-triggered and active-low; the
-  correct polarity and trigger mode come from ACPI `_PRT`, which is not parsed
-  yet. Until then a real INTx driver must program the device not to assert a
-  level line it cannot deassert, or use MSI/MSI-X.
+- PCI INTx is level-triggered and typically active-low. The kernel programs the
+  trigger mode as level but leaves the polarity active-high, which matches how
+  QEMU presents the asserted line; real hardware takes its polarity from ACPI
+  `_PRT`, which is not parsed yet. Until then a real INTx driver must read its
+  ISR to deassert the line, or use MSI/MSI-X.
+- Drivers sharing one GSI all wake on an interrupt and filter by their own ISR
+  and queue state. That is correct for a shared level line, but every waiter
+  runs; MSI/MSI-X gives a function its own vector.
 - The GSI is taken from the interrupt-line byte the firmware left in PCI
   configuration space. That is correct on the QEMU test machine; a machine whose
   firmware leaves legacy values needs `_PRT` mapping.
@@ -65,4 +78,3 @@ interrupt; if it is revoked, both authorities must stop.
 - ACPI `_PRT` parsing to derive the real GSI, polarity, and trigger mode.
 - MSI/MSI-X, which avoids the I/O APIC for virtio and most modern devices.
 - Restricted DMA / IOMMU before a driver can bus-master safely.
-- The virtio console and block drivers.

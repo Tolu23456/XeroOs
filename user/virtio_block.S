@@ -216,6 +216,14 @@ _start:
     mov dword ptr [r15 + USED + 4], 0
     mov dword ptr [r15 + USED + 8], 0
 
+    /* Arm the line before the device can assert it. This short wait only
+       unmasks the entry; the completion itself is serviced by the interrupt
+       loop below. */
+    mov rdi, r12
+    mov esi, 1                  /* milliseconds */
+    mov eax, 16                 /* SYS_IRQ_WAIT */
+    syscall
+
     /* DRIVER_OK, then make the buffers visible before the doorbell. */
     mov byte ptr [r14 + CC_DEVICE_STATUS], 0x0f
     mfence
@@ -230,18 +238,43 @@ _start:
     add rax, r14
     mov word ptr [rax], REQ_QUEUE
 
-    /* Wait, bounded, for the device to complete the request. */
-    mov ecx, 0x04000000
-3:
+    /* Wait for the device's completion interrupt. Each wait unmasks the
+       level-triggered entry, so an assertion that arrived earlier is delivered
+       too. Every wake drains the ISR, which deasserts the line; a wake from a
+       shared GSI is filtered by the used-ring check below. The loop is bounded
+       and the device does not need another doorbell. */
+    xor r10d, r10d              /* queue interrupts observed */
+    mov ebp, 32                 /* bounded waits: 32 x 20 ms */
+.Lwait:
+    mov rdi, r12
+    mov esi, 20                 /* milliseconds */
+    mov eax, 16                 /* SYS_IRQ_WAIT */
+    syscall
+    test rax, rax
+    js .Lcheck                  /* timeout: check completion anyway */
+    /* Read and clear the ISR at BAR + isr offset. */
+    mov eax, dword ptr [r15 + 0]    /* common offset */
+    mov rdx, r14
+    sub rdx, rax                    /* BAR base */
+    mov eax, dword ptr [r15 + 16]   /* ISR offset */
+    add rdx, rax
+    movzx eax, byte ptr [rdx]
+    test al, 1                      /* bit 0: queue interrupt */
+    jz .Lcheck
+    inc r10d
+.Lcheck:
     movzx eax, word ptr [r15 + USED + 2]
     cmp eax, 1
-    je 4f
-    pause
-    dec ecx
-    jnz 3b
+    je .Lcomplete
+    dec ebp
+    jnz .Lwait
     mov rbp, 18
     jmp fail
-4:
+.Lcomplete:
+    /* The used ring alone is not the proof: the device's queue interrupt must
+       have been observed and its ISR drained. */
+    test r10d, r10d
+    jz fail_code_21
     /* The completed element must name descriptor 0. */
     mov eax, dword ptr [r15 + USED + 4]
     test eax, eax
@@ -277,6 +310,9 @@ fail_code_19:
     jmp fail
 fail_code_20:
     mov rbp, 20
+    jmp fail
+fail_code_21:
+    mov rbp, 21
     jmp fail
 
 fail:

@@ -28,8 +28,8 @@ the kernel monitor a result it can check independently of the driver.
   queue, caps it at 256 entries so one page holds the descriptor table, and
   publishes a chain of header (16 bytes, device-read), data (512 bytes,
   device-write), and status (one byte, device-write). It writes
-  `VIRTIO_BLK_T_IN` with sector zero, rings the doorbell, and polls the used
-  ring with a bounded loop.
+  `VIRTIO_BLK_T_IN` with sector zero, rings the doorbell, and blocks in
+  `SYS_IRQ_WAIT` on the grant's line.
 - **The whole queue run is writable to the device.** The descriptor table,
   available ring, used ring, and payload page are installed with one
   `SYS_DMA_MAP` call marked writable, because the device writes the used ring,
@@ -56,9 +56,9 @@ the kernel monitor a result it can check independently of the driver.
   monitor can validate from host-written state, not from driver bookkeeping.
 - A second real driver runs with the same kernel surface as the first: one
   device handle, one memory handle, and a parsed layout. No ABI was added.
-- The block driver polls and handles exactly one request. It is a probe, not a
-  block service: it does not expose a sector interface, handle interrupts, or
-  recover from a device reset.
+- The block driver handles exactly one request and blocks for its completion
+  interrupt. It is a probe, not a block service: it does not expose a sector
+  interface, recover from a reset, or process a second request.
 - `make test` now depends on a raw disk image and one more PCI function, so the
   block path is exercised on every run under both KVM and TCG.
 - The host signature lives only in the test fixture. A stale or unrelated disk
@@ -66,8 +66,6 @@ the kernel monitor a result it can check independently of the driver.
 
 ## Still open
 
-- Interrupt-driven completion through the grant's `SYS_IRQ_WAIT` line instead of
-  polling; the used-ring and ISR paths are already mapped.
 - A block service: multiple requests, a sector read/write interface, queue
   draining, and reset/recovery.
 - Receive-side virtio console and the control queue (still ADR-0033 open items).

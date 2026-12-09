@@ -380,9 +380,16 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   the monitor reads the device-written payload frame and requires it, so both
   DMA directions and a real translated device write are proven.
 
+- **Interrupt-driven virtio:** device vectors route through the I/O APIC with
+  the level bit set. The dispatcher masks after EOI and wakes every waiter; each
+  `SYS_IRQ_WAIT` unmasks again, so an assertion between waits is re-evaluated.
+  Both virtio drivers block on the grant's line, drain their own ISR, and accept
+  the used ring only after a queue interrupt was observed. A shared GSI wakes
+  every waiter, which filters by its ISR and queue state.
+
 Still to come: XMM save/restore in the stubs, FADT parsing to replace the
 hard-coded PM timer port, a deadline queue, interrupt remapping and ATS, the
-console receive and control queues, and interrupt-driven virtio completion.
+console receive and control queues, a block service, and MSI/MSI-X.
 
 ## Ring 3 and syscall entry
 

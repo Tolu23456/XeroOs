@@ -112,6 +112,15 @@ directly and requires it, so the block probe proves a real translated device
 write as well as a device read. See
 [`docs/adr/0036-ring3-virtio-block.md`](docs/adr/0036-ring3-virtio-block.md).
 
+Both drivers now take the device's interrupt instead of polling. Device lines
+are routed level-triggered; `irq::dispatch` masks after EOI and each
+`SYS_IRQ_WAIT` unmasks again, so an assertion that arrives between waits is
+re-evaluated rather than lost. A driver drains its own ISR, filters wakes from a
+shared GSI by the used ring, and accepts completion only after a queue interrupt
+was observed. The waits are bounded, so a missing route fails the probe instead
+of hanging the boot. See
+[`docs/adr/0037-interrupt-driven-virtio.md`](docs/adr/0037-interrupt-driven-virtio.md).
+
 An adversarial audit then found and closed two ring-3 holes. A process could
 build an endpoint/namespace reference cycle that no handle table could reach, so
 it was never collected; repeating it exhausted the fixed kernel heap and

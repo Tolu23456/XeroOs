@@ -108,16 +108,20 @@ pub fn route(gsi: u32, vector: u8, apic_id: u32) -> bool {
 
 /// Program one redirection entry but leave it masked.
 ///
-/// A device grant owns the line and `irq::wait` unmasks it when a driver first
+/// A device grant owns the line and `irq::wait` unmasks it when a driver
 /// blocks, so a device cannot deliver into a vector before a waiter exists.
 pub fn route_masked(gsi: u32, vector: u8, apic_id: u32) -> bool {
     let Some(entry) = entry_for(gsi) else {
         return false;
     };
 
-    // Mask first with the new vector, then set the destination, so a
-    // half-programmed entry cannot deliver to a CPU that is not the owner.
-    write(entry, vector as u32 | (1 << 16));
+    // Mask with the new vector, then set the destination, so a half-programmed
+    // entry cannot deliver to a CPU that is not the owner. Fixed delivery,
+    // physical destination, active-high, level-triggered: PCI INTx is a level
+    // line that stays asserted until the driver reads the device's ISR, so an
+    // entry unmasked after the assertion must re-evaluate the current level
+    // rather than wait for a new edge.
+    write(entry, vector as u32 | (1 << 16) | (1 << 15));
     write(entry + 1, apic_id << 24);
 
     let low = read(entry);
