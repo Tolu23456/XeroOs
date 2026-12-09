@@ -82,6 +82,9 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     } else {
         println!("  acpi            : not present");
     }
+    // The multi-unit DMAR parser is deterministic, so it is checked on every
+    // boot, including a machine that supplied no DMAR table at all.
+    assert!(acpi::dmar_parser_test(), "acpi: DMAR multi-unit parser");
     if pci::init() {
         pci::self_test();
     } else {
@@ -90,7 +93,8 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     if iommu::init() {
         match iommu::summary() {
             Some((levels, domains, coherent)) => println!(
-                "  iommu           : ok (vt-d {levels}-level, {domains} domains, coherent={coherent})"
+                "  iommu           : ok ({} unit(s), vt-d {levels}-level, {domains} domains, coherent={coherent})",
+                iommu::unit_count()
             ),
             None => println!("  iommu           : ok"),
         }

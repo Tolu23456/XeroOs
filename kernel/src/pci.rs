@@ -173,15 +173,36 @@ impl Device {
     }
 }
 
+/// The bridge a bus hangs off: the PCI function whose secondary bus is that
+/// bus. The root bus has no upstream bridge. This is what lets a DMAR
+/// sub-hierarchy scope (type 2) claim every function below a bridge rather than
+/// only functions the firmware also lists individually.
+#[derive(Clone, Copy)]
+struct Upstream {
+    bus: u8,
+    devfn: u8,
+    present: bool,
+}
+
+impl Upstream {
+    const EMPTY: Self = Self {
+        bus: 0,
+        devfn: 0,
+        present: false,
+    };
+}
+
 #[derive(Clone, Copy)]
 struct Table {
     devices: [Device; MAX_DEVICES],
     count: usize,
+    upstream: [Upstream; 256],
 }
 
 static TABLE: SpinLock<Table> = SpinLock::new(Table {
     devices: [Device::EMPTY; MAX_DEVICES],
     count: 0,
+    upstream: [Upstream::EMPTY; 256],
 });
 
 /// Serializes use of the single mapping window.
@@ -212,15 +233,23 @@ impl Scanner {
             table: Table {
                 devices: [Device::EMPTY; MAX_DEVICES],
                 count: 0,
+                upstream: [Upstream::EMPTY; 256],
             },
         }
     }
 
-    fn scan_bus(&mut self, bus: u8) {
+    fn scan_bus(&mut self, bus: u8, bridge: Option<(u8, u8)>) {
         if self.visited[bus as usize] {
             return;
         }
         self.visited[bus as usize] = true;
+        if let Some((bridge_bus, bridge_devfn)) = bridge {
+            self.table.upstream[bus as usize] = Upstream {
+                bus: bridge_bus,
+                devfn: bridge_devfn,
+                present: true,
+            };
+        }
 
         for slot in 0..32u8 {
             let mut function = 0u8;
@@ -245,7 +274,10 @@ impl Scanner {
                         && info.secondary_bus >= self.start_bus
                         && info.secondary_bus <= self.end_bus
                     {
-                        self.scan_bus(info.secondary_bus);
+                        self.scan_bus(
+                            info.secondary_bus,
+                            Some((bus, address as u8)),
+                        );
                     }
                 }
 
@@ -319,7 +351,7 @@ pub fn init() -> bool {
     }
 
     let mut scanner = Scanner::new(ecam, start_bus, end_bus);
-    scanner.scan_bus(start_bus);
+    scanner.scan_bus(start_bus, None);
     let count = scanner.table.count;
     *TABLE.lock() = scanner.table;
     count > 0
@@ -347,6 +379,39 @@ pub fn find_virtio() -> Option<Device> {
         .iter()
         .copied()
         .find(Device::is_virtio)
+}
+
+/// Whether a function on `bus` sits below the bridge at (`bridge_bus`,
+/// `bridge_devfn`).
+///
+/// Walks the parent-bridge links recorded during discovery. Whether a function
+/// is below a bridge depends only on its bus, so the function number is not
+/// needed. The bridge itself is not "below" itself; a DMAR sub-hierarchy scope
+/// matches the named bridge through its direct scope entry, and its descendants
+/// through this walk.
+pub fn is_under(bridge_bus: u8, bridge_devfn: u8, bus: u8) -> bool {
+    walk_upstream(&TABLE.lock(), bridge_bus, bridge_devfn, bus)
+}
+
+fn walk_upstream(table: &Table, bridge_bus: u8, bridge_devfn: u8, bus: u8) -> bool {
+    let mut current = bus;
+    let mut visited = [false; 256];
+    loop {
+        if visited[current as usize] {
+            return false;
+        }
+        visited[current as usize] = true;
+        let Some(upstream) = table.upstream.get(current as usize) else {
+            return false;
+        };
+        if !upstream.present {
+            return false;
+        }
+        if upstream.bus == bridge_bus && upstream.devfn == bridge_devfn {
+            return true;
+        }
+        current = upstream.bus;
+    }
 }
 
 /// Enable memory decoding and, when the function has a DMA domain, bus
@@ -472,6 +537,30 @@ pub fn self_test() -> bool {
     assert_eq!(command_bits(0, false), 1 << 1, "pci: master clear");
     assert_eq!(command_bits(0, true) & (1 << 2), 1 << 2, "pci: master set");
     assert_eq!(command_bits(0xFFFF, false) & (1 << 2), 0, "pci: master survived");
+
+    // Sub-hierarchy DMAR scopes rely on the recorded parent-bridge links.
+    // Check the walk on a small synthetic topology: bus 0 has bridge 00:01.0
+    // leading to bus 1, and bus 1 has bridge 01:00.0 leading to bus 2.
+    let mut topology = Table {
+        devices: [Device::EMPTY; MAX_DEVICES],
+        count: 0,
+        upstream: [Upstream::EMPTY; 256],
+    };
+    topology.upstream[1] = Upstream {
+        bus: 0,
+        devfn: 0x08,
+        present: true,
+    };
+    topology.upstream[2] = Upstream {
+        bus: 1,
+        devfn: 0x00,
+        present: true,
+    };
+    assert!(walk_upstream(&topology, 0, 0x08, 1), "pci: direct child");
+    assert!(walk_upstream(&topology, 0, 0x08, 2), "pci: nested child");
+    assert!(walk_upstream(&topology, 1, 0x00, 2), "pci: inner bridge");
+    assert!(!walk_upstream(&topology, 0, 0x08, 0), "pci: root bus");
+    assert!(!walk_upstream(&topology, 0, 0x08, 3), "pci: unreachable bus");
 
     println!(
         "  pci             : ok ({} devices, ecam {base:#x}, bus {start}-{end})",

@@ -101,6 +101,21 @@ through a resolved namespace entry, rebinds the name, and reuses the old
 address; it then attempts the cycle 2000 times and requires `EACCES`, proving a
 refused cycle cannot drain the heap. See ADR-0034.
 
+The same audit's two remaining findings are now closed too. Discovery records
+every DRHD in the DMAR, not just the first, and understands type-2
+sub-hierarchy scopes: a bridge claims every function below it, found by walking
+the parent links recorded during PCI enumeration. Each unit on segment zero is
+brought up with its own register window, root table, and invalidation ring, and
+a grant attaches to the unit that actually names its function. QEMU cannot
+emulate two vIOMMUs on x86, so the multi-unit parser and the bridge walk are
+deterministic boot self-tests; the single-unit translation path is still proven
+by the ring-3 `dma` and `edu` probes. The map/revoke race is closed by
+re-checking the authorizing lineage after the PTEs are recorded: a revoke that
+landed during the install makes the syscall prune the run and report failure,
+so a successful map can never leave a dead capability's PTE live. Non-zero PCI
+segments and a ring-3 proof of the race still need a multi-segment scanner or a
+multi-threaded domain. See ADR-0035.
+
 A security increment closed the gaps that were reachable from ring 3 before the
 device work continues. Revocation now walks live domains and removes PTEs whose
 capability lineage was revoked, with a bounded TLB shootdown, so a revoked

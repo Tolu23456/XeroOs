@@ -78,18 +78,16 @@ frames and second-level tables even when the IOTLB invalidation failed.
 - A failed invalidation intentionally leaks memory. The kernel has no recovery
   path for a wedged VT-d unit, and silently reusing the frames would break the
   guarantee that a revoked mapping is dead.
-- DMAR still uses only the first DRHD, segment zero, and direct endpoint scopes.
-  A function covered by an additional unit or by a type-2 sub-hierarchy scope
-  gets no DMA domain, so bus mastering is cleared and it cannot DMA. That is
-  fail-closed but unavailable; multi-unit support is still open.
+- Multi-unit DMAR and type-2 sub-hierarchy scopes are handled; see ADR-0035.
+  Non-zero PCI segments remain unsupported, so their units are parsed but not
+  programmed and their functions lose bus mastering.
 
 ## Still open
 
-- Multiple DRHDs, non-zero segments, and type-2 scope traversal.
+- Non-zero PCI segments.
 - Per-domain object budgets instead of one global counter.
 - Cycle edges through blocked senders' pending messages, which are currently
   bounded by the thread count rather than traversed.
-- A map/revoke race between two threads of one domain. The current thread model
-  runs one thread per domain, so it is not reachable; a multi-threaded domain
-  will need the handle-table operation and the mapping to be atomic with
-  respect to revocation.
+- The map/revoke race is closed by a post-install re-check (ADR-0035); a
+  multi-threaded domain will still need a way to test that interleaving from
+  ring 3.

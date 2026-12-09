@@ -22,11 +22,14 @@ project uses Intel VT-d on the x86_64 target.
 ## Decision
 
 - **Parse the firmware description, program the unit ourselves.** ACPI DMAR
-  parsing records the first DRHD (base, segment, `include_all`) and up to 64
-  endpoint scopes. Only segment zero is supported, and only the first unit.
-  `iommu::init` maps the register page uncached, reads `CAP`/`ECAP`, requires
-  queued invalidation (`ECAP.QI`), and selects 39-bit second-level tables
-  (three levels) when `CAP.SAGAW` advertises them, with 48-bit as the fallback.
+  parsing records every DRHD (base, segment, `include_all`) and each unit's
+  endpoint (type 1) and sub-hierarchy (type 2) scopes, up to eight units and 64
+  scopes per unit. Only segment zero is enumerated. `iommu::init` brings up
+  every unit on that segment, maps each register page uncached, reads
+  `CAP`/`ECAP`, requires queued invalidation (`ECAP.QI`), and selects 39-bit
+  second-level tables (three levels) when `CAP.SAGAW` advertises them, with
+  48-bit as the fallback. A function is attached to the unit whose direct or
+  sub-hierarchy scope names it (ADR-0035).
 - **Fail closed.** The root table is published before translation is enabled
   and it starts empty. A function with no context entry faults; a grant the
   DMAR does not cover gets no DMA domain and `SYS_DMA_MAP` returns `EBADF`.
@@ -102,8 +105,10 @@ project uses Intel VT-d on the x86_64 target.
   invalidation completed, and a mapping keeps its object's frames alive until
   that invalidation finishes, so a stale device translation can never reach a
   frame that was freed and handed to a new owner.
-- Only the first DRHD and segment zero are used. Machines with multiple units,
-  or a device behind a non-zero segment, are not supported yet.
+- Machines with several remapping units are supported when they are on segment
+  zero and each unit is a DRHD with direct or sub-hierarchy scopes. A function
+  on a non-zero PCI segment is still outside the scanner, so it gets no DMA
+  domain and fails closed.
 - Interrupt remapping and ATS/PASID are not enabled. A device can still
   interrupt the CPU through its line; MSI/MSI-X and interrupt remapping are M8
   follow-ups.
@@ -111,10 +116,14 @@ project uses Intel VT-d on the x86_64 target.
   `make test` covers both the translation path and a real bus master
   deterministically. On a machine without a DMAR the `iommu` probes report
   `not present`, the `dma` probe is skipped, and the `edu` probe is absent.
+  QEMU cannot instantiate two vIOMMUs on x86, so the multi-unit and type-2
+  paths are covered by deterministic parser and topology self-tests rather than
+  a second emulated unit.
 
 ## Still open
 
-- Multiple DRHDs, non-zero segments, and device-scope-to-unit selection.
+- Non-zero PCI segments. The ECAM scanner only enumerates segment zero, so a
+  unit on another segment cannot be reached even though its DRHD is parsed.
 - Interrupt remapping, MSI/MSI-X, and ATS.
 - Passing event-index and interrupt-driven completion to a real driver; the
   virtio console currently polls and leaves its line masked. See ADR-0033.

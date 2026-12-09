@@ -115,6 +115,14 @@ for reuse behind a stale translation. The ring-3 `caps` probe proves the rebind
 teardown and attempts the cycle 2000 times, requiring `EACCES` each time. See
 [`docs/adr/0034-bounded-capability-graph.md`](docs/adr/0034-bounded-capability-graph.md).
 
+A follow-up closed the other two audit findings. Every DRHD in the DMAR is
+parsed and every segment-zero unit is brought up, each function attaches to the
+unit that names it, and type-2 sub-hierarchy scopes reach the functions below a
+bridge by walking the recorded PCI topology. A successful `SYS_MAP` also
+re-checks its lineage after installing the PTE, so a revoke that raced the
+install cannot leave a live mapping behind. See
+[`docs/adr/0035-multi-unit-dmar-and-map-race.md`](docs/adr/0035-multi-unit-dmar-and-map-race.md).
+
 A security pass hardened the boundaries before the next device step.
 `SYS_REVOKE` now tears down mappings the revoked lineage had already installed
 in any live domain, then flushes the other CPUs with a bounded TLB shootdown, so

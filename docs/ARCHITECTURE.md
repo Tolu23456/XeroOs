@@ -294,15 +294,20 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   address as `USER|NX|PCD|PWT`. The PCD/PWT pair selects the uncached memory
   type; `NX` means a BAR can never be executed. Only the owning domain can name
   the range, because the physical address is reachable only through the handle.
-- **DMA remapping:** the ACPI DMAR names the first remapping unit and the PCI
-  functions it covers. `iommu::init` maps its register page uncached, requires
-  queued invalidation, prefers 39-bit second-level tables (three levels) and
-  falls back to 48-bit, then enables translation with an empty root table. A
-  function with no context entry cannot DMA at all, so the default is closed.
-  Each `DeviceGrant` covers its function with one DID and one second-level page
-  table; the context entry is present, fault-enabling, uses translation type
-  `00b` (second-level walk, never pass-through), and points at an empty table
-  until the owner maps a buffer.
+- **DMA remapping:** the ACPI DMAR names the remapping units and the PCI
+  functions each covers. Discovery records every DRHD and both direct endpoint
+  and type-2 sub-hierarchy scopes; `iommu::init` brings up every unit on PCI
+  segment zero, mapping each register page uncached, requiring queued
+  invalidation, preferring 39-bit second-level tables (three levels) with 48-bit
+  as the fallback, and enabling translation with an empty root table. A function
+  with no context entry cannot DMA at all, so the default is closed. A grant is
+  attached to the unit whose direct or sub-hierarchy scope names its function,
+  and a type-2 scope reaches every bus below the named bridge by walking the
+  parent links recorded during PCI discovery (ADR-0035). Each `DeviceGrant`
+  covers its function with one DID and one second-level page table; the context
+  entry is present, fault-enabling, uses translation type `00b` (second-level
+  walk, never pass-through), and points at an empty table until the owner maps a
+  buffer.
 - **DMA authority:** the same device handle carries DMA. `SYS_DMA_MAP` takes a
   device handle, a `MemoryObject` handle, first page, page count, and a
   write flag. It requires `MAP|READ` on the device (plus `WRITE` when the
@@ -459,6 +464,12 @@ console receive and control queues, and a virtio block driver.
   TLB shootdown. A revoked lineage cannot install a new mapping even if a stale
   handle reaches the path. Revoking a driver therefore removes the BAR it had
   already mapped, instead of leaving a live PTE behind (ADR-0029).
+- **No success after a racing revoke:** `map_object` and `map_mmio` record the
+  run and then re-check the lineage that authorized it. If a revoke landed
+  while the PTEs were being installed, the call prunes the revoked run and
+  returns failure; a revoke that records the mapping first removes it from the
+  other side. The re-check runs without the mappings lock held, because the
+  prune can shoot down remote TLBs (ADR-0035).
 - **W^X at the syscall boundary:** `SYS_MAP` refuses a request that is both
   writable and executable with `EACCES`. Loaded code stays read-only and
   executable, data and stacks stay writable and `NX`.

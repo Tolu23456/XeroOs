@@ -6,16 +6,24 @@
 //! request from that function faults: the context entry exists but the page
 //! table has no leaf for the address.
 //!
-//! The kernel programs the unit itself rather than trusting firmware tables.
-//! Only the first DRHD in the DMAR is used, and only segment zero; that is the
-//! layout QEMU's q35 and ordinary single-segment machines present. Queued
+//! The kernel programs the units itself rather than trusting firmware tables.
+//! Every DRHD in the DMAR is brought up, in table order, and a function is
+//! attached to the unit its DMAR scopes name. Both direct endpoint scopes
+//! (type 1) and PCI sub-hierarchy scopes (type 2) are understood; a type-2
+//! scope covers every function below the named bridge, found by walking the
+//! bridge topology recorded during PCI discovery. Only PCI segment zero is
+//! enumerated, so a unit on another segment is left disabled. Queued
 //! invalidation is required: modern units advertise it, and it gives one
 //! completion handshake for context and IOTLB changes.
 //!
+//! Each unit is enabled with an empty root table, which blocks unassigned
+//! functions instead of leaving them in pass-through mode. A unit that cannot
+//! be brought up is skipped; functions it covers therefore get no DMA domain,
+//! bus mastering stays clear, and they fail closed rather than bypassing
+//! translation.
+//!
 //! Page tables hold physical addresses and live in normal cached RAM, so every
 //! table write is followed by `clflush` before the invalidation is published.
-//! The unit is enabled with an empty root table, which blocks unassigned
-//! functions instead of leaving them in pass-through mode.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -27,7 +35,8 @@ use crate::memory::{alloc_frame, free_frame, map_page, phys_to_virt, virt_to_phy
 use crate::sync::SpinLock;
 use crate::user::EINVAL;
 
-/// Kernel window for the unit's 4 KiB register page. Neighbours are the ACPI
+/// Kernel window for a unit's 4 KiB register page. Each DRHD gets its own page,
+/// so unit `i` lives at `REG_WINDOW + i * 0x1000`. Neighbours are the ACPI
 /// window at `+0x5000_0000` and the PCI window at `+0x5100_0000`.
 const REG_WINDOW: usize = crate::memory::KERNEL_BASE + 0x5200_0000;
 
@@ -94,6 +103,8 @@ const QI_IOTLB_DOMAIN: u64 = (2 << 60) >> 56;
 static QI_STATUS: AtomicU32 = AtomicU32::new(0);
 
 struct Unit {
+    /// DRHD ordinal in the DMAR, so a domain can find the unit that covers it.
+    index: usize,
     regs: usize,
     cap: u64,
     levels: u8,
@@ -312,7 +323,7 @@ impl Unit {
     }
 }
 
-static UNIT: SpinLock<Option<Unit>> = SpinLock::new(None);
+static UNITS: SpinLock<Vec<Unit>> = SpinLock::new(Vec::new());
 
 fn read_entry(table: usize, index: usize) -> u64 {
     // SAFETY: callers pass a page table frame owned by the unit and an index
@@ -329,115 +340,136 @@ fn write_entry(table: usize, index: usize, value: u64) {
     clflush(address);
 }
 
-/// Bring up the first remapping unit.
+/// Bring up every remapping unit the DMAR describes on PCI segment zero.
 ///
-/// Returns false when the firmware has no DMAR, the unit lacks a required
-/// capability, or the register page cannot be mapped. A false result leaves DMA
-/// the way it was before the call; it does not half-enable translation.
+/// Returns false when the firmware has no usable DMAR, no unit has the required
+/// capability, or no register page can be mapped. A unit that fails is skipped,
+/// leaving its functions uncovered and therefore unable to master; a false
+/// result leaves DMA the way it was before the call.
 pub fn init() -> bool {
-    let Some((base, segment, _)) = crate::acpi::dmar_unit() else {
-        return false;
-    };
-    if segment != 0 || base & 0xFFF != 0 {
-        return false;
+    let mut units: Vec<Unit> = Vec::new();
+    for index in 0..crate::acpi::dmar_unit_count() {
+        let Some((base, segment, _)) = crate::acpi::dmar_unit(index) else {
+            continue;
+        };
+        if segment != 0 || base & 0xFFF != 0 {
+            continue;
+        }
+        let window = REG_WINDOW + index * 0x1000;
+
+        // The unit's register page must not be cacheable, and it holds control
+        // registers, so the window is writable.
+        map_page(window, base, WRITABLE | NX | PCD | PWT);
+
+        let cap: u64 = unsafe { core::ptr::read_volatile((window + CAP_REG) as *const u64) };
+        let ecap: u64 = unsafe { core::ptr::read_volatile((window + ECAP_REG) as *const u64) };
+
+        // Queued invalidation is the only invalidation interface this driver
+        // uses.
+        if ecap & ECAP_QI == 0 {
+            continue;
+        }
+
+        let sagaw = ((cap >> CAP_SAGAW_SHIFT) & 0x1F) as u8;
+        // Prefer 39-bit second-level tables (three levels). Fall back to 48-bit
+        // when the unit does not advertise 39.
+        let levels = if sagaw & 0b10 != 0 {
+            3
+        } else if sagaw & 0b100 != 0 {
+            4
+        } else {
+            continue;
+        };
+        let max_domains = (1u32 << (4 + 2 * (cap & CAP_ND_MASK) as u32)).min(65535);
+        let coherent = ecap & ECAP_COHERENT != 0;
+
+        let Some(root) = alloc_frame() else {
+            continue;
+        };
+        let Some(qi) = alloc_frame() else {
+            free_frame(root);
+            continue;
+        };
+        clflush_range(phys_to_virt(root), 4096);
+        clflush_range(phys_to_virt(qi), 4096);
+
+        let mut unit = Unit {
+            index,
+            regs: window,
+            cap,
+            levels,
+            max_domains,
+            root,
+            qi,
+            qi_tail: 0,
+            gcmd: 0,
+            coherent,
+            dids: [0; 1024],
+            context: [0; BUS_ENTRIES],
+        };
+
+        // Clear stale fault bits (write-one-to-clear) before the first
+        // invalidation.
+        let faults = unit.read32(FSTS_REG);
+        if faults & (FSTS_ERRORS | 0x3) != 0 {
+            unit.write32(FSTS_REG, faults);
+        }
+
+        if !unit.enable() {
+            free_frame(root);
+            free_frame(qi);
+            continue;
+        }
+
+        units.push(unit);
     }
 
-    // The unit's register page must not be cacheable, and it holds control
-    // registers, so the window is writable.
-    map_page(REG_WINDOW, base, WRITABLE | NX | PCD | PWT);
-
-    let cap: u64 = unsafe { core::ptr::read_volatile((REG_WINDOW + CAP_REG) as *const u64) };
-    let ecap: u64 = unsafe { core::ptr::read_volatile((REG_WINDOW + ECAP_REG) as *const u64) };
-
-    // Queued invalidation is the only invalidation interface this driver uses.
-    if ecap & ECAP_QI == 0 {
+    if units.is_empty() {
         return false;
     }
-
-    let sagaw = ((cap >> CAP_SAGAW_SHIFT) & 0x1F) as u8;
-    // Prefer 39-bit second-level tables (three levels). Fall back to 48-bit
-    // when the unit does not advertise 39.
-    let levels = if sagaw & 0b10 != 0 {
-        3
-    } else if sagaw & 0b100 != 0 {
-        4
-    } else {
-        return false;
-    };
-    let max_domains = (1u32 << (4 + 2 * (cap & CAP_ND_MASK) as u32)).min(65535);
-    let coherent = ecap & ECAP_COHERENT != 0;
-
-    let Some(root) = alloc_frame() else {
-        return false;
-    };
-    let Some(qi) = alloc_frame() else {
-        free_frame(root);
-        return false;
-    };
-    clflush_range(phys_to_virt(root), 4096);
-    clflush_range(phys_to_virt(qi), 4096);
-
-    let mut unit = Unit {
-        regs: REG_WINDOW,
-        cap,
-        levels,
-        max_domains,
-        root,
-        qi,
-        qi_tail: 0,
-        gcmd: 0,
-        coherent,
-        dids: [0; 1024],
-        context: [0; BUS_ENTRIES],
-    };
-
-    // Clear stale fault bits (write-one-to-clear) before the first invalidation.
-    let faults = unit.read32(FSTS_REG);
-    if faults & (FSTS_ERRORS | 0x3) != 0 {
-        unit.write32(FSTS_REG, faults);
-    }
-
-    if !unit.enable() {
-        free_frame(root);
-        free_frame(qi);
-        return false;
-    }
-
-    *UNIT.lock() = Some(unit);
+    *UNITS.lock() = units;
     true
 }
 
 /// A short description for the boot log: (levels, maximum domains, coherent).
 pub fn summary() -> Option<(u8, u32, bool)> {
-    UNIT.lock()
-        .as_ref()
+    UNITS
+        .lock()
+        .first()
         .map(|unit| (unit.levels, unit.max_domains, unit.coherent))
 }
 
-/// Whether firmware says this function is behind the remapping unit.
-pub fn covers(bus: u8, devfn: u8) -> bool {
-    crate::acpi::dmar_covers(bus, devfn)
+/// Number of remapping units that came up.
+pub fn unit_count() -> usize {
+    UNITS.lock().len()
 }
 
 /// A function that is safe to use for a temporary context: a device scope, or
 /// a made-up function on an include-all unit. `index` selects among the scopes
 /// so two independent test grants do not share one function's context entry.
-/// Returns `None` when there is no unit to attach to.
+/// Only units that came up are considered. Returns `None` when there is no unit
+/// to attach to.
 pub fn test_scope(index: usize) -> Option<(u8, u8)> {
-    let (_, _, include_all) = crate::acpi::dmar_unit()?;
-    let count = crate::acpi::dmar_scope_count();
-    if count != 0 {
-        let scope = crate::acpi::dmar_scope(index % count)?;
-        Some((scope.bus, scope.devfn))
-    } else if include_all {
-        Some((0, 0xE0 + (index & 0x0F) as u8))
-    } else {
-        None
+    let units = UNITS.lock();
+    for unit in units.iter() {
+        let count = crate::acpi::dmar_scope_count(unit.index);
+        if count != 0 {
+            let scope = crate::acpi::dmar_scope(unit.index, index % count)?;
+            return Some((scope.bus, scope.devfn));
+        }
+        if crate::acpi::dmar_unit(unit.index).is_some_and(|(_, segment, include_all)| {
+            segment == 0 && include_all
+        }) {
+            return Some((0, 0xE0 + (index & 0x0F) as u8));
+        }
     }
+    None
 }
 
 /// One device's DMA domain: a second-level page table and its context entry.
 pub struct DmaDomain {
+    /// DRHD ordinal of the unit that translates this function.
+    unit: usize,
     bus: u8,
     devfn: u8,
     did: u16,
@@ -466,11 +498,10 @@ impl DmaDomain {
     /// The context entry is present but its page table is empty, so the device
     /// can no longer reach any address until the owner maps a buffer.
     pub fn attach(bus: u8, devfn: u8) -> Option<Self> {
-        if !covers(bus, devfn) {
-            return None;
-        }
-        let mut guard = UNIT.lock();
-        let unit = guard.as_mut()?;
+        // The function must be named by a DMAR unit that actually came up.
+        let index = crate::acpi::dmar_unit_for(bus, devfn)?;
+        let mut guard = UNITS.lock();
+        let unit = guard.iter_mut().find(|unit| unit.index == index)?;
         let context_table = unit.context_table(bus)?;
         let root = alloc_frame()?;
         clflush_range(phys_to_virt(root), 4096);
@@ -498,6 +529,7 @@ impl DmaDomain {
         unit.invalidate_domain(did);
 
         Some(Self {
+            unit: index,
             bus,
             devfn,
             did,
@@ -663,8 +695,8 @@ impl DmaDomain {
     /// Drain this domain's IOTLB. Returns whether the unit confirmed the
     /// invalidation; with no unit there is no cache to drain.
     fn flush(&mut self) -> bool {
-        let mut guard = UNIT.lock();
-        match guard.as_mut() {
+        let mut guard = UNITS.lock();
+        match guard.iter_mut().find(|unit| unit.index == self.unit) {
             Some(unit) => unit.invalidate_domain(self.did),
             None => true,
         }
@@ -717,8 +749,10 @@ impl DmaDomain {
 
     /// Whether `iova` currently translates, and writable if requested.
     pub fn translates(&self, iova: usize, writable: bool) -> bool {
-        UNIT.lock()
-            .as_ref()
+        UNITS
+            .lock()
+            .iter()
+            .find(|unit| unit.index == self.unit)
             .is_some_and(|unit| unit.translate(self.root, self.levels, iova, writable))
     }
 
@@ -750,8 +784,8 @@ impl DmaDomain {
         self.attached = false;
 
         let mut invalidated = true;
-        let mut guard = UNIT.lock();
-        if let Some(unit) = guard.as_mut() {
+        let mut guard = UNITS.lock();
+        if let Some(unit) = guard.iter_mut().find(|unit| unit.index == self.unit) {
             if let Some(table) = unit.context.get(self.bus as usize).copied() {
                 if table != 0 {
                     let context = phys_to_virt(table) + self.devfn as usize * 16;

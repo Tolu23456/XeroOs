@@ -428,6 +428,7 @@ impl Domain {
             }
         }
 
+        let check = lineage.clone();
         self.mappings.lock().push(Mapping {
             virt,
             pages: object.pages(),
@@ -436,6 +437,18 @@ impl Domain {
                 lineage,
             },
         });
+        // Close the map/revoke race: the rights check in the syscall and the
+        // pre-check above are not atomic with installing the PTE. If the
+        // lineage was revoked while this run was being installed, remove the
+        // run before returning, so a successful `SYS_MAP` cannot leave a live
+        // PTE for a capability that was revoked. A concurrent revoke that
+        // records the mapping first removes it from the other side instead.
+        if check.is_some_and(|lineage| lineage.is_revoked()) {
+            if self.prune_revoked_mappings() != 0 {
+                crate::smp::tlb_shootdown();
+            }
+            return false;
+        }
         true
     }
 
@@ -499,6 +512,7 @@ impl Domain {
             }
         }
 
+        let check = lineage.clone();
         self.mappings.lock().push(Mapping {
             virt,
             pages,
@@ -507,6 +521,14 @@ impl Domain {
                 lineage,
             },
         });
+        // See `map_object`: a revoke that raced the install must not leave a
+        // device BAR mapped after `SYS_MMIO_MAP` returns success.
+        if check.is_some_and(|lineage| lineage.is_revoked()) {
+            if self.prune_revoked_mappings() != 0 {
+                crate::smp::tlb_shootdown();
+            }
+            return false;
+        }
         true
     }
 
