@@ -13,6 +13,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::cap::Cap;
@@ -66,6 +67,23 @@ impl Endpoint {
             }),
             capacity,
         }
+    }
+
+    /// Clone the capabilities queued on this endpoint, for cycle detection.
+    ///
+    /// Returns `None` if the outgoing edge set cannot be recorded, so the
+    /// caller can refuse the operation instead of guessing.
+    pub fn strong_edges(&self, out: &mut Vec<Arc<crate::cap::Object>>) -> Option<()> {
+        if out.try_reserve(self.capacity).is_err() {
+            return None;
+        }
+        let state = self.state.lock();
+        for message in state.queue.iter() {
+            if let Some(cap) = &message.cap {
+                out.push(cap.object.clone());
+            }
+        }
+        Some(())
     }
 
     /// Number of messages waiting in the queue.

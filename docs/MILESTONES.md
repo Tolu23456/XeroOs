@@ -81,6 +81,26 @@ the driver's own bookkeeping. The rig runs the function with
 space and bypasses the IOMMU. Still open for M8: receive and control queues, the
 block driver, and interrupt-driven completion.
 
+An adversarial audit then attacked the capability model from ring 3 and found
+two real holes. A process could build an endpoint/namespace reference cycle that
+was unreachable from any handle table and therefore never collected; repeating
+it exhausted the fixed heap and panicked the kernel. Replacing a namespace entry
+also revoked lookups but not the PTEs a resolved copy had already installed, so
+a re-registration left the old authority live. The kernel now refuses any
+endpoint or bind edge that would close a strong-reference cycle, and caps the
+number of live objects: creation returns `ENOMEM` at the bound instead of
+panicking. Every revocation path, including a rebind, runs the same
+`Cap::revoke`, which prunes the lineage's mappings after releasing the namespace
+lock; the prune's TLB shootdown must not run under a lock another CPU can spin
+on. The audit also found two fail-open paths: clearing a grant never cleared the
+PCI bus-master bit, and DMA teardown freed frames even when the IOTLB
+invalidation failed. The bus-master bit is now cleared explicitly, and a failed
+invalidation leaks the mapping, DID, tables, and frames rather than returning
+them for reuse behind a stale translation. The ring-3 `caps` probe now maps
+through a resolved namespace entry, rebinds the name, and reuses the old
+address; it then attempts the cycle 2000 times and requires `EACCES`, proving a
+refused cycle cannot drain the heap. See ADR-0034.
+
 A security increment closed the gaps that were reachable from ring 3 before the
 device work continues. Revocation now walks live domains and removes PTEs whose
 capability lineage was revoked, with a bounded TLB shootdown, so a revoked

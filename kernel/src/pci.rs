@@ -361,14 +361,26 @@ pub fn set_enabled(address: u16, master: bool) -> bool {
         return false;
     };
     with_config_mut(ecam, start, end, address, |cfg| {
-        let mut command = u16_at(cfg, 0x04);
-        command |= 1 << 1; // memory space
-        if master {
-            command |= 1 << 2; // bus master
-        }
+        let command = command_bits(u16_at(cfg, 0x04), master);
         write_u16(cfg, 0x04, command);
     })
     .is_some()
+}
+
+/// The command register a function should hold after `set_enabled`.
+///
+/// Memory decoding is always on. The bus-master bit follows `master` in both
+/// directions: a function without a DMA domain must have it cleared, not merely
+/// left at whatever firmware set, or an uncovered device could master host
+/// memory after the kernel decided it had no translation.
+fn command_bits(current: u16, master: bool) -> u16 {
+    let mut command = current | (1 << 1); // memory space
+    if master {
+        command |= 1 << 2; // bus master
+    } else {
+        command &= !(1 << 2);
+    }
+    command
 }
 
 /// The first recorded function with this vendor and device id.
@@ -454,6 +466,12 @@ pub fn self_test() -> bool {
         println!("  pci             : FAIL (no devices)");
         return false;
     }
+
+    // A function without a DMA domain must have bus mastering cleared, not
+    // merely left at the firmware value.
+    assert_eq!(command_bits(0, false), 1 << 1, "pci: master clear");
+    assert_eq!(command_bits(0, true) & (1 << 2), 1 << 2, "pci: master set");
+    assert_eq!(command_bits(0xFFFF, false) & (1 << 2), 0, "pci: master survived");
 
     println!(
         "  pci             : ok ({} devices, ecam {base:#x}, bus {start}-{end})",

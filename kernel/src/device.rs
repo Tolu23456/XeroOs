@@ -232,10 +232,11 @@ pub fn self_test() -> bool {
         return false;
     };
     let grant = DeviceGrant::synthetic(phys, 4096);
-    let cap = Cap::new(
-        Arc::new(Object::Device(grant.clone())),
-        Rights::DEVICE,
-    );
+    let Some(object) = Object::try_arc(|| Object::Device(grant.clone())) else {
+        free_frame(phys);
+        return false;
+    };
+    let cap = Cap::new(object, Rights::DEVICE);
 
     // A real grant must not expose a BAR decoded onto usable RAM. Build one
     // whose BAR points at the frame we just allocated.
@@ -311,8 +312,7 @@ pub fn self_test() -> bool {
     ok &= first.translate(FIRST_VIRT).is_some();
     ok &= second.translate(SECOND_VIRT).is_some();
 
-    cap.revoke();
-    let removed = crate::domain::revoke_mappings();
+    let removed = cap.revoke();
     ok &= removed >= 3; // the read-only mapping plus the two new domains
     ok &= domain.translate(virt).is_none();
     ok &= first.translate(FIRST_VIRT).is_none();

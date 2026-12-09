@@ -1039,7 +1039,10 @@ pub fn self_test() {
     // Handles: a stale handle must not alias the next object that reuses the
     // slot, and a live handle must still enforce its rights mask.
     let handles = Domain::new(13, "handles", 8, 8);
-    let object = Arc::new(crate::cap::Object::Endpoint(crate::ipc::Endpoint::new(1)));
+    let object = crate::cap::Object::try_arc(|| {
+        crate::cap::Object::Endpoint(crate::ipc::Endpoint::new(1))
+    })
+    .expect("handles: object budget");
     let first = handles
         .install_cap(object.clone(), Rights::SEND)
         .expect("handles: install");
@@ -1169,9 +1172,12 @@ pub fn self_test() {
     );
 
     // A handle without MAP must be refused before any page-table work.
-    let read_only_object = Arc::new(crate::cap::Object::Memory(Arc::new(
-        MemoryObject::new(1, &owner).expect("memobj: rights object"),
-    )));
+    let read_only_object = crate::cap::Object::try_arc(|| {
+        crate::cap::Object::Memory(Arc::new(
+            MemoryObject::new(1, &owner).expect("memobj: rights object"),
+        ))
+    })
+    .expect("memobj: object budget");
     let read_only = owner
         .install_cap(read_only_object, Rights::READ)
         .expect("memobj: rights handle");

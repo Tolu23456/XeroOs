@@ -194,7 +194,8 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         // authority travels with the device capability.
         let grant =
             device::DeviceGrant::synthetic_with_irq(phys, 4096, irq::grant_test_line());
-        let object = Arc::new(cap::Object::Device(grant));
+        let object = cap::Object::try_arc(|| cap::Object::Device(grant))
+            .expect("mmio: object budget");
         if let Some(handle) = mmio.install_cap(object, cap::Rights::DEVICE) {
             thread::spawn_in(mmio, "mmio", sys::mmio, handle as usize);
             irq::spawn_grant_firer();
@@ -214,11 +215,13 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         if let Some(memory) = cap::MemoryObject::new(4, &dma) {
             let memory = Arc::new(memory);
             let device_handle = dma.install_cap(
-                Arc::new(cap::Object::Device(grant.clone())),
+                cap::Object::try_arc(|| cap::Object::Device(grant.clone()))
+                    .expect("dma: device object budget"),
                 cap::Rights::DEVICE,
             );
             let memory_handle = dma.install_cap(
-                Arc::new(cap::Object::Memory(memory.clone())),
+                cap::Object::try_arc(|| cap::Object::Memory(memory.clone()))
+                    .expect("dma: memory object budget"),
                 cap::Rights::MEMORY,
             );
             if let (Some(device_handle), Some(memory_handle)) = (device_handle, memory_handle) {
@@ -244,11 +247,13 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
                 if let Some(object) = cap::MemoryObject::new(4, &edu) {
                     let object = Arc::new(object);
                     let device_handle = edu.install_cap(
-                        Arc::new(cap::Object::Device(grant.clone())),
+                        cap::Object::try_arc(|| cap::Object::Device(grant.clone()))
+                            .expect("edu: device object budget"),
                         cap::Rights::DEVICE,
                     );
                     let memory_handle = edu.install_cap(
-                        Arc::new(cap::Object::Memory(object.clone())),
+                        cap::Object::try_arc(|| cap::Object::Memory(object.clone()))
+                            .expect("edu: memory object budget"),
                         cap::Rights::MEMORY,
                     );
                     if let (Some(device_handle), Some(memory_handle)) =
@@ -282,11 +287,13 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
                 if let Some(object) = cap::MemoryObject::new(5, &domain) {
                     let object = Arc::new(object);
                     let device_handle = domain.install_cap(
-                        Arc::new(cap::Object::Device(grant.clone())),
+                        cap::Object::try_arc(|| cap::Object::Device(grant.clone()))
+                            .expect("virtio-console: device object budget"),
                         cap::Rights::DEVICE,
                     );
                     let memory_handle = domain.install_cap(
-                        Arc::new(cap::Object::Memory(object.clone())),
+                        cap::Object::try_arc(|| cap::Object::Memory(object.clone()))
+                            .expect("virtio-console: memory object budget"),
                         cap::Rights::MEMORY,
                     );
                     if let (Some(device_handle), Some(memory_handle)) =
@@ -303,9 +310,10 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
 
     // Two domains share one endpoint through different capabilities: the
     // server gets RECV, the client gets SEND. Neither can do the other's job.
-    let endpoint = Arc::new(cap::Object::Endpoint(ipc::Endpoint::new(
-        ipc::DEFAULT_CAPACITY,
-    )));
+    let endpoint = cap::Object::try_arc(|| {
+        cap::Object::Endpoint(ipc::Endpoint::new(ipc::DEFAULT_CAPACITY))
+    })
+    .expect("ipc: object budget");
     let ipc_server = Arc::new(
         domain::Domain::with_address_space(5, "ipc-server", 64, 128)
             .expect("ipc-server: address space"),

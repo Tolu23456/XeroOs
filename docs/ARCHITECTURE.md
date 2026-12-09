@@ -314,7 +314,11 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   entry, submits a device-selective context invalidation and a domain IOTLB
   invalidation (with read/write drain when the unit advertises it), frees the
   second-level tables, and returns the DID. A revoked driver cannot keep
-  bus-mastering into buffers it mapped before the revoke.
+  bus-mastering into buffers it mapped before the revoke. If the unit does not
+  confirm an invalidation, `unmap` keeps the mapping and its IOVA reserved and
+  `detach` leaks the DID, tables, and frames instead of returning them for
+  reuse behind a possibly stale translation. A wedged IOMMU costs memory, not
+  isolation (ADR-0034).
 - **Coherence:** page tables and context tables are normal cached RAM. The
   driver writes them and `clflush`es each touched line before publishing the
   invalidation. QEMU does not advertise `ECAP.Coherent`, so this is required;
@@ -340,9 +344,10 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   bookkeeping says so" into a real device being refused by hardware translation
   and losing access after an unmap.
 - **Bus mastering follows translation:** a grant enables memory decoding in the
-  function's command register, but sets the bus-master bit only after a DMA
-  domain exists. A covered function therefore masters through its second-level
-  table; an uncovered one cannot initiate DMA at all.
+  function's command register, but `pci::set_enabled(address, false)` clears
+  the bus-master bit and it is set only after a DMA domain exists. A covered
+  function therefore masters through its second-level table; an uncovered one
+  cannot initiate DMA at all, even if firmware left the bit set.
 - **MMIO proof:** a kernel self-test maps a fresh frame through a synthetic
   grant and checks the user mapping, while a ring-3 `mmio` probe maps the page,
   reads the kernel's seed, writes a tag, and has the monitor verify the tag
@@ -445,7 +450,9 @@ console receive and control queues, and a virtio block driver.
   installed from a transfer, and every handle resolved from a namespace entry
   all stop working at once. Revocation is checked in `Cap::allows`, which is
   the single gateway every syscall and lookup uses, so a revoked handle cannot
-  slip through a path that forgot to check it.
+  slip through a path that forgot to check it. The same `Cap::revoke` path used
+  by `SYS_REVOKE` also runs for a namespace rebind, so no revocation can stop
+  lookups while leaving a page-table entry alive (ADR-0034).
 - **Mappings follow revocation:** a mapping records the lineage that created
   it. `SYS_REVOKE` also walks a registry of live domains and removes every
   mapping whose lineage is revoked, then flushes the other CPUs with a bounded
@@ -457,7 +464,12 @@ console receive and control queues, and a virtio block driver.
   executable, data and stacks stay writable and `NX`.
 - **Object lifetime:** closing a handle clears its slot. The object is freed
   when the last `Arc` goes away, which happens when every holding domain has
-  closed it or been destroyed.
+  closed it or been destroyed. Objects a domain can name are created through
+  `Object::try_arc`, which charges a global budget of 512 live objects and
+  returns `ENOMEM` at the limit; `Drop` returns the charge. Before a namespace
+  entry or a queued capability adds a strong edge, `cap::reaches` walks the
+  graph and refuses an edge that would close a cycle. Repeated cycles therefore
+  cost at most the budget, not the kernel heap (ADR-0034).
 - **Endpoint:** a bounded queue (default eight messages) of four `u64` words.
   If a receiver is blocked, `send` hands the message directly to that thread and
   wakes it; otherwise it appends to the queue. A full queue blocks the sender,
@@ -569,8 +581,13 @@ console receive and control queues, and a virtio block driver.
   also hold `GRANT` on the capability, because binding *moves* it into the
   namespace; the binder's handle stops working. A failed bind hands the
   capability back instead of dropping it.
-- **Cycles:** a namespace may not contain a namespace. A strong self-reference
-  would make the object immortal, so the bind path rejects that object type.
+- **Cycles:** a strong edge that would make a namespace reachable from itself
+  is refused with `EACCES`. The check is a bounded reachability walk over
+  namespace entries and queued endpoint capabilities, not only a direct
+  namespace-contains-namespace test, so an endpoint holding the namespace
+  cannot then be bound into it. An allocation failure during the walk is also
+  refused, and the global live-object budget bounds any cycle the walk cannot
+  see.
 - **Syscalls:** `SYS_NAMESPACE_CREATE` (11) returns a handle carrying
   `NAMESPACE` rights; `SYS_BIND` (12) takes a namespace handle, name pointer and
   length, and a capability handle; `SYS_LOOKUP` (13) takes the same name and
@@ -578,18 +595,25 @@ console receive and control queues, and a virtio block driver.
 - **Proof:** `init` creates a namespace, binds an endpoint as `echo`, proves the
   bound handle now returns `EBADF`, resolves the name, and sends and receives on
   the resolved handle. The monitor reports `xero: namespace ok`. A kernel
-  self-test covers bind, lookup, replace, miss, and the failed-bind hand-back.
-- **Revocation:** replacing a name revokes the old lineage before installing the
-  new capability. A handle resolved from the old entry stops working, and
-  `lookup` skips revoked entries, so a service re-registration is a real
-  revocation point rather than a silent second copy.
+  self-test covers bind, lookup, replace, miss, failed-bind hand-back, cycle
+  rejection, and the live-object budget.
+- **Revocation:** replacing a name removes the old capability under the entry
+  lock and revokes its lineage after releasing the lock. `Cap::revoke` prunes
+  the mappings that lineage installed, so a client that already mapped a
+  resolved copy loses the PTE, not just future lookups. `lookup` skips revoked
+  entries, so a service re-registration is a real revocation point rather than
+  a silent second copy.
 - **Proof of attenuation:** a ring-3 `caps` probe creates an endpoint,
   attenuates it to `SEND`, checks that `RECV` is denied, checks that widening,
   reserved bits, and an empty mask are refused, then revokes the original grant
   and checks that both the parent and the attenuated child fail. It also maps a
   memory page, revokes the object, proves the revoked handle cannot map again,
   and maps a fresh object at the same address; that last map succeeds only if
-  the first PTE was actually removed. The monitor reports
+  the first PTE was actually removed. It then resolves a namespace entry, maps
+  through the resolved copy, rebinds the name, and reuses the old address,
+  proving the rebind removed the PTE. Finally it attempts an
+  endpoint/namespace cycle 2000 times and requires `EACCES` every time, so a
+  refused cycle cannot drain the heap. The monitor reports
   `caps : ok (attenuation and revocation)`.
 - **Not yet:** names are flat, there is no directory or inheritance, and lookup
   does not attenuate per requester beyond the rights the entry already holds.

@@ -647,16 +647,26 @@ impl DmaDomain {
         // Invalidate while the mapping still owns the object's frames. Dropping
         // the Arc first could free them for reuse before the device's cached
         // translation is gone, letting a stale DMA write into a new owner.
-        self.flush();
+        if !self.flush() {
+            // Fail closed: the unit did not confirm the invalidation, so a
+            // cached translation may still point at these frames. Keep the
+            // mapping, its frames, and its IOVA reserved. The caller sees the
+            // failure; the range is deliberately leaked rather than reused
+            // behind a translation the kernel cannot revoke.
+            return false;
+        }
         self.mappings.swap_remove(index);
         self.release_iova(iova, pages);
         true
     }
 
-    fn flush(&mut self) {
+    /// Drain this domain's IOTLB. Returns whether the unit confirmed the
+    /// invalidation; with no unit there is no cache to drain.
+    fn flush(&mut self) -> bool {
         let mut guard = UNIT.lock();
-        if let Some(unit) = guard.as_mut() {
-            unit.invalidate_domain(self.did);
+        match guard.as_mut() {
+            Some(unit) => unit.invalidate_domain(self.did),
+            None => true,
         }
     }
 
@@ -739,6 +749,7 @@ impl DmaDomain {
         }
         self.attached = false;
 
+        let mut invalidated = true;
         let mut guard = UNIT.lock();
         if let Some(unit) = guard.as_mut() {
             if let Some(table) = unit.context.get(self.bus as usize).copied() {
@@ -755,11 +766,28 @@ impl DmaDomain {
                 }
             }
             let sid = (self.bus as u16) << 8 | self.devfn as u16;
-            unit.invalidate_context_device(sid, self.did);
-            unit.invalidate_domain(self.did);
-            unit.free_did(self.did);
+            let context_ok = unit.invalidate_context_device(sid, self.did);
+            let domain_ok = unit.invalidate_domain(self.did);
+            if context_ok && domain_ok {
+                unit.free_did(self.did);
+            } else {
+                // Keep the DID allocated too: reusing it for another domain
+                // could alias a stale cache entry from this one.
+                invalidated = false;
+            }
         }
         drop(guard);
+
+        if !invalidated {
+            // Fail closed: the unit did not confirm that the function's cached
+            // translations are gone. Do not free the frames or tables those
+            // translations can still reach. Leaking them is the only safe
+            // outcome when revocation cannot be proven.
+            core::mem::forget(core::mem::take(&mut self.mappings));
+            core::mem::forget(core::mem::take(&mut self.tables));
+            self.free.clear();
+            return;
+        }
 
         // The domain is drained; now it is safe to release the objects whose
         // frames the leaves reached.

@@ -11,7 +11,7 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::domain::Domain;
 use crate::ipc::Endpoint;
@@ -137,6 +137,18 @@ impl core::ops::BitOr for Rights {
     }
 }
 
+/// Most kernel objects that may exist at once.
+///
+/// Every object a domain can name is created through [`Object::try_arc`]. The
+/// budget turns a reference-cycle leak into a bounded amount of memory and an
+/// `ENOMEM` from the creating syscall, instead of unbounded growth until the
+/// kernel heap's allocation-failure panic. Boot creates a few dozen objects, so
+/// this leaves ample room for real services while keeping the worst case below
+/// a fraction of the 1 MiB heap.
+pub const MAX_LIVE_OBJECTS: usize = 512;
+
+static LIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
+
 /// A kernel object a capability can name.
 ///
 /// One enum keeps the handle table fixed-size and lets the match in a syscall
@@ -207,6 +219,91 @@ impl Object {
             _ => None,
         }
     }
+
+    /// Allocate a counted object, or refuse when the live-object budget is full.
+    ///
+    /// The count is charged before `make` runs, so two CPUs cannot both pass
+    /// the limit check and a refused caller never constructs (and therefore
+    /// never has to destroy) an object. The count is returned in `Drop`.
+    pub fn try_arc(make: impl FnOnce() -> Object) -> Option<Arc<Self>> {
+        let mut live = LIVE_OBJECTS.load(Ordering::Relaxed);
+        loop {
+            if live >= MAX_LIVE_OBJECTS {
+                return None;
+            }
+            match LIVE_OBJECTS.compare_exchange_weak(
+                live,
+                live + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Arc::new(make())),
+                Err(current) => live = current,
+            }
+        }
+    }
+
+    /// Number of live kernel objects, for tests and diagnostics.
+    pub fn live_count() -> usize {
+        LIVE_OBJECTS.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        LIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Whether `target` is reachable from `from` by following strong references.
+///
+/// Used before adding a strong edge: if the object about to be stored can
+/// already reach the container, the edge would close a cycle and the pair
+/// would never be freed. The walk snapshots each object's edges under its own
+/// lock and releases it before descending, so it cannot invert lock order.
+/// Allocation failure makes the walk conservative: it reports a cycle rather
+/// than allowing an unchecked edge.
+pub fn reaches(from: &Arc<Object>, target: &Arc<Object>) -> bool {
+    let mut stack: Vec<Arc<Object>> = Vec::new();
+    let mut seen: Vec<Arc<Object>> = Vec::new();
+    if stack.try_reserve(8).is_err() || seen.try_reserve(8).is_err() {
+        return true;
+    }
+    stack.push(from.clone());
+
+    while let Some(object) = stack.pop() {
+        if Arc::ptr_eq(&object, target) {
+            return true;
+        }
+        if seen.iter().any(|entry| Arc::ptr_eq(entry, &object)) {
+            continue;
+        }
+        if seen.len() >= MAX_LIVE_OBJECTS {
+            return true;
+        }
+
+        let mut edges: Vec<Arc<Object>> = Vec::new();
+        if edges.try_reserve(4).is_err() {
+            return true;
+        }
+        let ok = match &*object {
+            Object::Endpoint(endpoint) => endpoint.strong_edges(&mut edges).is_some(),
+            Object::Namespace(namespace) => namespace.strong_edges(&mut edges),
+            _ => true,
+        };
+        if !ok {
+            return true;
+        }
+
+        seen.push(object);
+        for edge in edges {
+            if stack.try_reserve(1).is_err() {
+                return true;
+            }
+            stack.push(edge);
+        }
+    }
+    false
 }
 
 /// A name-to-capability table.
@@ -239,29 +336,52 @@ impl Namespace {
         if name.is_empty() || name.len() > NAME_MAX {
             return Err((crate::user::EINVAL, cap));
         }
-        let mut entries = self.entries.lock();
-        if let Some(entry) = entries
-            .iter_mut()
-            .find(|entry| &entry.name[..entry.len] == name)
-        {
-            // Replacing a name revokes the old lineage. Handles already
-            // resolved from that entry stop working, which is what makes a
-            // service re-registration a real revocation point.
-            let old = core::mem::replace(&mut entry.cap, cap);
+
+        // Take the old capability out under the lock, then revoke it after the
+        // lock is released. Revocation prunes page tables and performs a TLB
+        // shootdown; holding the namespace lock across an IPI wait can deadlock
+        // against a CPU spinning on that lock with interrupts disabled.
+        let replaced = {
+            let mut entries = self.entries.lock();
+            if let Some(entry) = entries
+                .iter_mut()
+                .find(|entry| &entry.name[..entry.len] == name)
+            {
+                // Replacing a name revokes the old lineage. Handles already
+                // resolved from that entry stop working, which is what makes a
+                // service re-registration a real revocation point.
+                Some(core::mem::replace(&mut entry.cap, cap))
+            } else {
+                if entries.len() >= NAMESPACE_CAPACITY {
+                    return Err((ENOMEM, cap));
+                }
+                let mut stored = [0u8; NAME_MAX];
+                stored[..name.len()].copy_from_slice(name);
+                entries.push(NamespaceEntry {
+                    name: stored,
+                    len: name.len(),
+                    cap,
+                });
+                None
+            }
+        };
+
+        if let Some(old) = replaced {
             old.revoke();
-            return Ok(());
         }
-        if entries.len() >= NAMESPACE_CAPACITY {
-            return Err((ENOMEM, cap));
-        }
-        let mut stored = [0u8; NAME_MAX];
-        stored[..name.len()].copy_from_slice(name);
-        entries.push(NamespaceEntry {
-            name: stored,
-            len: name.len(),
-            cap,
-        });
         Ok(())
+    }
+
+    /// Clone the objects this namespace strongly references, for cycle checks.
+    pub fn strong_edges(&self, out: &mut Vec<Arc<Object>>) -> bool {
+        let entries = self.entries.lock();
+        if out.try_reserve(entries.len()).is_err() {
+            return false;
+        }
+        for entry in entries.iter() {
+            out.push(entry.cap.object.clone());
+        }
+        true
     }
 
     /// Clone the capability stored under `name`.
@@ -295,7 +415,7 @@ pub fn self_test() {
     // parent must invalidate the child, and an attenuation request that adds a
     // right must be refused.
     let broad = Cap::new(
-        Arc::new(Object::Endpoint(Endpoint::new(1))),
+        Object::try_arc(|| Object::Endpoint(Endpoint::new(1))).expect("caps: object budget"),
         Rights::SEND | Rights::RECV | Rights::CONTROL,
     );
     let narrow = broad
@@ -319,7 +439,8 @@ pub fn self_test() {
     println!("    caps   : ok");
 
     let namespace = Namespace::new();
-    let endpoint = Arc::new(Object::Endpoint(Endpoint::new(1)));
+    let endpoint = Object::try_arc(|| Object::Endpoint(Endpoint::new(1)))
+        .expect("caps: object budget");
 
     assert!(
         namespace
@@ -359,10 +480,70 @@ pub fn self_test() {
 
     // A failed bind must hand the capability back, not drop it.
     let oversized = [b'x'; NAME_MAX + 1];
-    match namespace.bind(&oversized, Cap::new(Arc::new(Object::Endpoint(Endpoint::new(1))), Rights::SEND)) {
+    match namespace.bind(
+        &oversized,
+        Cap::new(
+            Object::try_arc(|| Object::Endpoint(Endpoint::new(1)))
+                .expect("caps: object budget"),
+            Rights::SEND,
+        ),
+    ) {
         Err((_, cap)) => assert!(cap.allows(Rights::SEND), "names: lost cap on failed bind"),
         Ok(()) => panic!("names: oversized name accepted"),
     }
+
+    // Reachability rejects the classic cycle: an endpoint that already holds a
+    // namespace must not then be bound into that namespace. The direct
+    // self-reference is the same rule with the object equal to its container.
+    let held_endpoint = Object::try_arc(|| Object::Endpoint(Endpoint::new(1)))
+        .expect("caps: object budget");
+    let cycle_namespace = Object::try_arc(|| Object::Namespace(Namespace::new()))
+        .expect("caps: object budget");
+    assert!(
+        cycle_namespace
+            .namespace()
+            .expect("caps: namespace")
+            .bind(b"endpoint", Cap::new(held_endpoint.clone(), Rights::SEND))
+            .is_ok(),
+        "caps: cycle setup"
+    );
+    assert!(
+        reaches(&cycle_namespace, &held_endpoint),
+        "caps: missed namespace-to-endpoint edge"
+    );
+    assert!(
+        !reaches(&held_endpoint, &cycle_namespace),
+        "caps: invented an endpoint-to-namespace edge"
+    );
+    assert!(
+        reaches(&cycle_namespace, &cycle_namespace),
+        "caps: an object must reach itself"
+    );
+
+    // The live-object budget is a hard bound, not a hint: creation fails with
+    // `None` at the limit and the count returns to its baseline after the
+    // objects are dropped. This is what turns a leaked cycle into `ENOMEM`
+    // instead of an allocation-failure panic.
+    let baseline = Object::live_count();
+    let mut held: Vec<Arc<Object>> = Vec::new();
+    while let Some(object) = Object::try_arc(|| Object::Namespace(Namespace::new())) {
+        held.push(object);
+        assert!(
+            held.len() <= MAX_LIVE_OBJECTS,
+            "caps: budget admitted too many objects"
+        );
+    }
+    assert_eq!(
+        Object::live_count(),
+        MAX_LIVE_OBJECTS,
+        "caps: budget count mismatch"
+    );
+    drop(held);
+    assert_eq!(
+        Object::live_count(),
+        baseline,
+        "caps: budget did not return on drop"
+    );
 
     println!("    names  : ok");
 }
@@ -503,12 +684,19 @@ impl Cap {
         })
     }
 
-    /// Invalidate every handle derived from this grant.
+    /// Invalidate every handle derived from this grant and prune the mappings
+    /// that lineage installed.
     ///
     /// A device grant also owns an interrupt line; mask it here so revocation
     /// stops delivery as well as lookup. A later legitimate holder can re-arm
-    /// it with `SYS_IRQ_WAIT`.
-    pub fn revoke(&self) {
+    /// it with `SYS_IRQ_WAIT`. Returns the number of user pages removed, so a
+    /// caller can assert that revocation reached the page tables.
+    ///
+    /// Every revocation path goes through here, including a namespace rebind,
+    /// so no caller can revoke a name and leave its PTE alive. Callers must not
+    /// hold a lock that another CPU can spin on with interrupts disabled: the
+    /// prune performs a TLB shootdown.
+    pub fn revoke(&self) -> usize {
         self.revocation.revoke();
         if let Some(grant) = self.object.device() {
             if let Some(line) = grant.irq() {
@@ -519,6 +707,7 @@ impl Cap {
             // unit already accepted.
             grant.revoke_dma();
         }
+        crate::domain::revoke_mappings()
     }
 
     /// The shared revocation state of this grant lineage.

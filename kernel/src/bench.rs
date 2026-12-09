@@ -208,7 +208,10 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
     // The ring-3 capability probe must prove attenuation and revocation are
     // enforced by the kernel, not only by the in-kernel self-test.
     let caps_start = time::ticks();
-    while !crate::sys::caps_done() && time::ticks().wrapping_sub(caps_start) < 50 {
+    // The capability probe deliberately repeats a refused cycle thousands of
+    // times, which is slow under TCG. Give it room without weakening the
+    // assertion: the monitor still fails if the probe exits nonzero.
+    while !crate::sys::caps_done() && time::ticks().wrapping_sub(caps_start) < 300 {
         core::hint::spin_loop();
     }
     if crate::sys::caps_done() {

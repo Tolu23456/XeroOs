@@ -10,6 +10,10 @@
  *   - revoking the original grant invalidates the parent and the child at once;
  *   - revoking a mapped memory object tears down the live PTE: a fresh object
  *     can be mapped at the revoked object's old address;
+ *   - replacing a namespace entry revokes the stored lineage and removes the
+ *     PTE a resolved copy installed, not only future lookups;
+ *   - a capability edge that would close a strong-reference cycle is refused,
+ *     so repeating the attempt cannot exhaust the kernel heap;
  *   - a handle without CONTROL cannot revoke.
  *
  * Every `fail` path exits nonzero.
@@ -169,6 +173,167 @@ _start:
     cmp rax, 0x55667788
     jne fail
 
+    /*
+     * A namespace rebind must revoke the lineage stored under the replaced
+     * name, not only stop new lookups. A copy resolved before the rebind
+     * shares that lineage and may already have installed a PTE. Prove the
+     * teardown without faulting: after the rebind, map a fresh object at the
+     * copy's old address. It succeeds only if the old PTE was removed.
+     */
+    mov eax, 11                 /* SYS_NAMESPACE_CREATE */
+    syscall
+    test rax, rax
+    jle fail
+    mov r12, rax                /* namespace handle */
+
+    mov edi, 1
+    mov eax, 8                  /* SYS_MEMORY_CREATE */
+    syscall
+    test rax, rax
+    jle fail
+    mov r13, rax                /* memory handle, moved into the namespace */
+
+    mov rdi, r12
+    lea rsi, [rip + svc]
+    mov edx, 3
+    mov r10, r13
+    mov eax, 12                 /* SYS_BIND "svc" <- memory */
+    syscall
+    test rax, rax
+    jne fail
+
+    mov rdi, r12
+    lea rsi, [rip + svc]
+    mov edx, 3
+    mov eax, 13                 /* SYS_LOOKUP "svc" */
+    syscall
+    test rax, rax
+    jle fail
+    mov r14, rax                /* resolved copy shares the stored lineage */
+
+    mov rdi, r14
+    mov esi, 0x3200000
+    mov edx, 1
+    mov eax, 9                  /* SYS_MAP from the resolved capability */
+    syscall
+    test rax, rax
+    jne fail
+
+    mov eax, 3                  /* replacement capability */
+    syscall
+    test rax, rax
+    jle fail
+    mov r13, rax
+
+    mov rdi, r12
+    lea rsi, [rip + svc]
+    mov edx, 3
+    mov r10, r13
+    mov eax, 12                 /* SYS_BIND replaces the name */
+    syscall
+    test rax, rax
+    jne fail
+
+    mov edi, 1
+    mov eax, 8                  /* SYS_MEMORY_CREATE: fresh object */
+    syscall
+    test rax, rax
+    jle fail
+    mov r13, rax
+
+    mov rdi, r13
+    mov esi, 0x3200000
+    mov edx, 1
+    mov eax, 9                  /* must reuse the rebind-revoked address */
+    syscall
+    test rax, rax
+    jne fail
+
+    /* The resolved copy is dead as well, not merely blocked on lookup. */
+    mov rdi, r14
+    mov esi, 0x3300000
+    mov edx, 1
+    mov eax, 9
+    syscall
+    cmp rax, -4                 /* EACCES */
+    jne fail
+
+    /*
+     * Strong-reference cycles. An endpoint holding a namespace must not then
+     * be sent through that namespace, and a namespace holding an endpoint must
+     * not then receive that endpoint. Either edge would make the pair
+     * unreachable from the handle table and impossible to collect. Repeat the
+     * attempt many times: if the second edge were admitted, the fixed heap
+     * would fill and the next allocation would fail (or panic).
+     */
+    lea rdi, [rip + cyclemsg]
+    mov esi, cyclemsg_end - cyclemsg
+    mov eax, 2
+    syscall
+
+    mov r12d, 2000
+cycle_loop:
+    mov eax, 3                  /* SYS_ENDPOINT_CREATE */
+    syscall
+    test rax, rax
+    jle fail
+    mov r13, rax
+
+    mov eax, 11                 /* SYS_NAMESPACE_CREATE */
+    syscall
+    test rax, rax
+    jle fail
+    mov r14, rax
+
+    mov rdi, r14
+    lea rsi, [rip + svc]
+    mov edx, 3
+    mov r10, r13                /* namespace <- endpoint */
+    mov eax, 12                 /* SYS_BIND */
+    syscall
+    test rax, rax
+    jne fail
+
+    mov rdi, r14
+    lea rsi, [rip + svc]
+    mov edx, 3
+    mov eax, 13                 /* SYS_LOOKUP: clone of the endpoint */
+    syscall
+    test rax, rax
+    jle fail
+    mov r15, rax
+
+    mov rdi, r15
+    mov rsi, r14                /* endpoint <- namespace would close a cycle */
+    xor edx, edx
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, 7                  /* SYS_SEND_CAP */
+    syscall
+    cmp rax, -4                 /* EACCES: cycle refused */
+    jne fail
+
+    /* Close in reverse order so every object can be freed. */
+    mov rdi, r15
+    mov eax, 6                  /* SYS_CLOSE */
+    syscall
+    test rax, rax
+    jne fail
+    mov rdi, r14
+    mov eax, 6
+    syscall
+    test rax, rax
+    jne fail
+
+    dec r12d
+    jnz cycle_loop
+
+    lea rdi, [rip + cycledone]
+    mov esi, cycledone_end - cycledone
+    mov eax, 2
+    syscall
+
     lea rdi, [rip + ok]
     mov esi, ok_end - ok
     mov eax, 2                  /* SYS_WRITE */
@@ -206,3 +371,11 @@ ok_end:
 bad:
     .ascii "xero: caps test failed\n"
 bad_end:
+cyclemsg:
+    .ascii "xero: cycle probe start\n"
+cyclemsg_end:
+cycledone:
+    .ascii "xero: cycle probe done\n"
+cycledone_end:
+svc:
+    .ascii "svc"

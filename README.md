@@ -88,7 +88,8 @@ while the legitimate copy still arrives. The probe then unmaps a live range,
 overwrites its frame from the CPU, and shows the device can no longer read it.
 The synthetic probes validate the kernel's tables; the `edu` probe proves a real
 bus master is bounded by them and loses access when a mapping is returned.
-Bus mastering is enabled only after a function has a DMA domain. See
+Bus mastering is enabled only after a function has a DMA domain, and clearing a
+grant explicitly clears the bit. See
 [`docs/adr/0032-restricted-dma-vt-d.md`](docs/adr/0032-restricted-dma-vt-d.md).
 
 The first real driver is a ring-3 virtio console. Discovery parses the modern
@@ -101,6 +102,18 @@ transmits a line. `make test` sends the console to a file and requires the host
 to have received the line, so the proof is device-emitted output rather than the
 driver's own report. See
 [`docs/adr/0033-ring3-virtio-console.md`](docs/adr/0033-ring3-virtio-console.md).
+
+An adversarial audit then found and closed two ring-3 holes. A process could
+build an endpoint/namespace reference cycle that no handle table could reach, so
+it was never collected; repeating it exhausted the fixed kernel heap and
+panicked. The kernel now refuses an endpoint or bind edge that would close a
+strong-reference cycle, and bounds live objects so creation returns `ENOMEM`
+instead of panicking. The same audit found that a namespace rebind revoked
+lookups but left a resolved client's PTE alive; every revocation path now prunes
+the lineage's mappings. A failed IOTLB invalidation also no longer frees frames
+for reuse behind a stale translation. The ring-3 `caps` probe proves the rebind
+teardown and attempts the cycle 2000 times, requiring `EACCES` each time. See
+[`docs/adr/0034-bounded-capability-graph.md`](docs/adr/0034-bounded-capability-graph.md).
 
 A security pass hardened the boundaries before the next device step.
 `SYS_REVOKE` now tears down mappings the revoked lineage had already installed

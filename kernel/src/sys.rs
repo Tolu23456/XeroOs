@@ -699,9 +699,13 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 };
         }
         SYS_ENDPOINT_CREATE => {
-            let endpoint = Arc::new(Object::Endpoint(Endpoint::new(ipc::DEFAULT_CAPACITY)));
-            frame.rax = match current_domain().install_cap(endpoint, Rights::ENDPOINT) {
-                Some(handle) => handle,
+            frame.rax = match Object::try_arc(|| {
+                Object::Endpoint(Endpoint::new(ipc::DEFAULT_CAPACITY))
+            }) {
+                Some(endpoint) => match current_domain().install_cap(endpoint, Rights::ENDPOINT) {
+                    Some(handle) => handle,
+                    None => ENOMEM,
+                },
                 None => ENOMEM,
             };
         }
@@ -724,10 +728,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             frame.rax = match domain.cap(frame.rdi, Rights::SEND) {
                 Ok(endpoint_cap) => match endpoint_cap.object.endpoint() {
                     Some(endpoint) => match domain.cap(frame.rsi, Rights::GRANT) {
-                        // Sending an endpoint through itself would make the
-                        // queued message hold the only reference to its own
-                        // queue; the pair could never be collected.
-                        Ok(peek) if Arc::ptr_eq(&endpoint_cap.object, &peek.object) => EACCES,
+                        // Adding this edge must not close a strong-reference
+                        // cycle: an endpoint may hold a namespace that already
+                        // reaches the endpoint, for example. The direct
+                        // endpoint-through-itself case is one instance of that
+                        // check.
+                        Ok(peek) if crate::cap::reaches(&peek.object, &endpoint_cap.object) => EACCES,
                         Ok(_) => match domain.take_cap(frame.rsi, Rights::GRANT) {
                             Ok(cap) => {
                                 let message = ipc::Message {
@@ -760,9 +766,13 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 let owner = crate::thread::current_domain_arc();
                 match MemoryObject::new(pages, &owner) {
                     Some(memory) => {
-                        let object = Arc::new(Object::Memory(Arc::new(memory)));
-                        match current_domain().install_cap(object, Rights::MEMORY) {
-                            Some(handle) => handle,
+                        match Object::try_arc(move || Object::Memory(Arc::new(memory))) {
+                            Some(object) => {
+                                match current_domain().install_cap(object, Rights::MEMORY) {
+                                    Some(handle) => handle,
+                                    None => ENOMEM,
+                                }
+                            }
                             None => ENOMEM,
                         }
                     }
@@ -813,9 +823,11 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             };
         }
         SYS_NAMESPACE_CREATE => {
-            let object = Arc::new(Object::Namespace(Namespace::new()));
-            frame.rax = match current_domain().install_cap(object, Rights::NAMESPACE) {
-                Some(handle) => handle,
+            frame.rax = match Object::try_arc(|| Object::Namespace(Namespace::new())) {
+                Some(object) => match current_domain().install_cap(object, Rights::NAMESPACE) {
+                    Some(handle) => handle,
+                    None => ENOMEM,
+                },
                 None => ENOMEM,
             };
         }
@@ -830,10 +842,19 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     Ok(_) => match domain.cap(frame.rdi, Rights::BIND) {
                         Ok(namespace_cap) => match namespace_cap.object.namespace() {
                             Some(namespace) => {
-                                // A namespace may not contain itself: a strong
-                                // reference in its own table would never drop.
+                                // Binding must not close a strong-reference
+                                // cycle: the cap may already reach this
+                                // namespace through entries in another table.
+                                // The direct self-bind case is one instance.
                                 match domain.cap(frame.r10, Rights::GRANT) {
-                                    Ok(peek) if peek.object.namespace().is_some() => EACCES,
+                                    Ok(peek)
+                                        if crate::cap::reaches(
+                                            &peek.object,
+                                            &namespace_cap.object,
+                                        ) =>
+                                    {
+                                        EACCES
+                                    }
                                     Ok(_) => match domain.take_cap(frame.r10, Rights::GRANT) {
                                         Ok(cap) => match namespace.bind(&name[..len], cap) {
                                             Ok(()) => 0,
@@ -971,12 +992,10 @@ pub fn dispatch(frame: &mut InterruptFrame) {
         }
         SYS_REVOKE => {
             frame.rax = match current_domain().cap(frame.rdi, Rights::CONTROL) {
+                // Revocation prunes the lineage's page-table entries itself, so
+                // no caller can stop lookups but leave the old authority usable.
                 Ok(cap) => {
                     cap.revoke();
-                    // A capability can already be installed in page tables.
-                    // Tear those mappings down now; otherwise revocation would
-                    // stop new lookups but leave the old authority usable.
-                    crate::domain::revoke_mappings();
                     0
                 }
                 Err(code) => code,
@@ -1495,7 +1514,7 @@ fn spawn_image(image: &[u8]) -> Result<u64, u64> {
 
     // Reserve the handle before the child can run. A full table must fail the
     // spawn, not leave a live process that no one can wait for.
-    let object = Arc::new(Object::Process(process.clone()));
+    let object = Object::try_arc(|| Object::Process(process.clone())).ok_or(ENOMEM)?;
     let handle = parent
         .install_cap(object, Rights::PROCESS)
         .ok_or(ENOMEM)?;
