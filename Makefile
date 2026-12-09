@@ -15,18 +15,23 @@ QEMUFLAGS := -machine q35 -m 512M -smp 2 -display none -monitor none -no-reboot 
 # 28 bits, which would clamp the 0x1_0000_0000 device addresses back into low
 # memory; the mask is widened so the probe exercises translation.
 QEMUFLAGS += -device edu,dma_mask=0xffffffffffffffff
-# A modern-only virtio console for the M8 driver. The console's output goes to
-# a file so a test can assert what the driver actually emitted. `disable-legacy`
-# makes the function expose only the modern capability list, which is the path
-# the driver is written for. `iommu_platform=on` makes QEMU route the function's
-# DMA through the emulated IOMMU: without it the device uses the system address
-# space and ignores VT-d, so the driver's device addresses would not translate.
-QEMUFLAGS += -chardev file,id=vc0,path=$(BUILD)/vc0.log
+# A modern-only virtio console for the M8 driver. It is a bidirectional pipe:
+# the guest's transmit line appears on `.out`, and the peer script writes the
+# receive line into `.in` only after seeing the transmit line, so the boot test
+# proves both queue directions. `disable-legacy` makes the function expose only
+# the modern capability list, which is the path the driver is written for.
+# `iommu_platform=on` makes QEMU route the function's DMA through the emulated
+# IOMMU: without it the device uses the system address space and ignores VT-d,
+# so the driver's device addresses would not translate.
+CONSOLE_PIPE := $(BUILD)/vc0
+CONSOLE_PEER := scripts/virtio-console-peer.sh
+QEMUFLAGS += -chardev pipe,id=vc0,path=$(CONSOLE_PIPE)
 QEMUFLAGS += -device virtio-serial-pci,disable-legacy=on,iommu_platform=on
 QEMUFLAGS += -device virtconsole,chardev=vc0
 # A modern virtio block function with a small raw disk. Sector 0 holds a
-# signature the kernel monitor checks in the device-written DMA buffer, so the
-# block probe proves a real read through the function's VT-d domain.
+# signature the kernel monitor requires from a device read, and sector 1 is
+# written, flushed, and read back; the boot test greps the image afterwards.
+# The disk is four sectors so the write is in range.
 QEMUFLAGS += -drive file=$(DISK),if=none,id=blk0,format=raw
 QEMUFLAGS += -device virtio-blk-pci,disable-legacy=on,iommu_platform=on,drive=blk0
 # The 32-bit stub is the multiboot kernel; the flat 64-bit image is placed at
@@ -51,11 +56,11 @@ $(PAYLOAD): kernel
 
 # Sector 0 of the block test disk. The signature is host-side only; the user
 # image never contains it, so the monitor can only observe it after a real
-# device read.
+# device read. The remaining sectors give the write request room.
 $(DISK):
 	@mkdir -p $(BUILD)
 	@printf 'XERO-BLK-SECTOR0' > $@
-	@truncate -s 512 $@
+	@truncate -s 4096 $@
 
 $(BOOT_OBJ): boot/boot32.S boot/boot32.ld
 	@mkdir -p $(BUILD)
@@ -65,16 +70,24 @@ $(BOOT_ELF): $(BOOT_OBJ) boot/boot32.ld
 	ld -m elf_i386 -T boot/boot32.ld -o $(BOOT_ELF) $(BOOT_OBJ)
 
 run: build
+	@rm -f $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
+	@mkfifo $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
+	@sh $(CONSOLE_PEER) $(CONSOLE_PIPE).out $(CONSOLE_PIPE).in echo &
 	$(QEMU) $(QEMUFLAGS) -accel $(ACCEL) $(CPUFLAG) $(LOADFLAGS) -serial stdio -kernel $(BOOT_ELF)
 
 test: build
-	@rm -f serial.log $(BUILD)/vc0.log
+	@rm -f serial.log $(BUILD)/vc0.log $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
+	@mkfifo $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
+	@printf 'XERO-BLK-SECTOR0' > $(DISK)
+	@truncate -s 4096 $(DISK)
+	@sh $(CONSOLE_PEER) $(CONSOLE_PIPE).out $(CONSOLE_PIPE).in - $(BUILD)/vc0.log &
 	@timeout 20 $(QEMU) $(QEMUFLAGS) -accel $(ACCEL) $(CPUFLAG) $(LOADFLAGS) -serial file:serial.log -kernel $(BOOT_ELF) || true
 	@cat serial.log
-	@for probe in "xero: alive" "kernel base     :" "running at      :" "identity map    : dropped" "hardening       :" "frames : ok" "paging : ok" "split  : ok" "range  : ok" "heap   : ok" "quota  : ok" "domain : ok" "handles: ok" "process: ok" "memobj : ok (zero-copy)" "names  : ok" "userptr: ok" "idt    : ok" "syscall: ok (fast path benchmark)" "caps   : ok (attenuation and revocation)" "mmio   : ok" "ring3  : ok" "teardown: ok" "userfault: ok" "nx     : ok" "init   : ok" "hello from ring 3" "user-pointer checks passed" "endpoint handle ok" "xero: namespace ok" "xero: supervisor ok" "ipc    : ok (queue)" "ipc    : ok (client -> server)" "ipc    : ok (blocking)" "acpi            :" "ioapic          :" "pci             : ok" "pci virtio      : ok" "iommu           : ok" "iommu dma       : ok" "dev             : ok" "dma    : ok (slpt, refusal, revoke)" "edu    : ok (bus-master isolation)" "virtio : ok (console transmit)" "virtio : ok (block read)" "irq    : ok (vector routed)" "xero: ipc server received" "xero: ipc capability transferred" "xero: ipc capability moved" "xero: shared memory ok" "xero: channel ok (4 records)" "xero: ipc timeout ok" "reap   : ok" "timer  : ok" "smp    : ok" "threads: ok" "apwork : ok" "preempt: ok" "bench  :"; do \
+	@for probe in "xero: alive" "kernel base     :" "running at      :" "identity map    : dropped" "hardening       :" "frames : ok" "paging : ok" "split  : ok" "range  : ok" "heap   : ok" "quota  : ok" "domain : ok" "handles: ok" "process: ok" "memobj : ok (zero-copy)" "names  : ok" "userptr: ok" "idt    : ok" "syscall: ok (fast path benchmark)" "caps   : ok (attenuation and revocation)" "mmio   : ok" "ring3  : ok" "teardown: ok" "userfault: ok" "nx     : ok" "init   : ok" "hello from ring 3" "user-pointer checks passed" "endpoint handle ok" "xero: namespace ok" "xero: supervisor ok" "ipc    : ok (queue)" "ipc    : ok (client -> server)" "ipc    : ok (blocking)" "acpi            :" "ioapic          :" "pci             : ok" "pci virtio      : ok" "iommu           : ok" "iommu dma       : ok" "dev             : ok" "dma    : ok (slpt, refusal, revoke)" "edu    : ok (bus-master isolation)" "virtio : ok (console tx+rx)" "virtio : ok (block transfer)" "irq    : ok (vector routed)" "xero: ipc server received" "xero: ipc capability transferred" "xero: ipc capability moved" "xero: shared memory ok" "xero: channel ok (4 records)" "xero: ipc timeout ok" "reap   : ok" "timer  : ok" "smp    : ok" "threads: ok" "apwork : ok" "preempt: ok" "bench  :"; do \
 		grep -q "$$probe" serial.log || { echo "FAIL: missing '$$probe'"; exit 1; }; \
 	done
-	@if [ -f $(BUILD)/vc0.log ]; then grep -q "hello from virtio console" $(BUILD)/vc0.log || { echo "FAIL: console chardev did not receive output"; exit 1; }; else echo "FAIL: console chardev file missing"; exit 1; fi
+	@if [ -f $(BUILD)/vc0.log ]; then grep -q "hello from virtio console" $(BUILD)/vc0.log || { echo "FAIL: console chardev did not receive output"; exit 1; }; else echo "FAIL: console chardev log missing"; exit 1; fi
+	@dd if=$(DISK) bs=512 skip=1 count=1 2>/dev/null | grep -q "XERO-BLK-WRITE1" || { echo "FAIL: block write did not reach the disk image"; exit 1; }
 	@echo "PASS: xero booted (memory, interrupts, threads, SMP, and benchmark ok)"
 
 clean:

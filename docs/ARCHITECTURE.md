@@ -364,21 +364,23 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   through the PCI capability list, so discovery parses and validates the
   common, notify, ISR, and device-config capabilities against the BAR each
   names. The kernel writes that layout into a shared page and gives the console
-  domain a device grant and a five-page memory object. The driver maps the
+  domain a device grant and a nine-page memory object. The driver maps the
   control BAR, negotiates `VIRTIO_F_VERSION_1` and, when offered,
-  `ACCESS_PLATFORM`, installs a split virtqueue in the device's VT-d domain, and
-  transmits a line. The host chardev file must contain that line, so success is
-  proven by the device rather than by the driver's own verdict. The test rig
-  enables `iommu_platform=on`; without it QEMU's virtio uses the system address
-  space and bypasses the IOMMU.
+  `ACCESS_PLATFORM`, installs receive and transmit split virtqueues in the
+  device's VT-d domain, posts a receive buffer, and transmits a line. A host
+  peer answers only after the transmitted line appears, and the monitor checks
+  the device-written receive payload against a host-only signature, so both
+  directions are proven by the device. The test rig enables
+  `iommu_platform=on`; without it QEMU's virtio uses the system address space
+  and bypasses the IOMMU.
 
 - **Ring-3 virtio block:** the same parsed layout and five-page object drive a
-  modern block function. The driver enables the request queue, publishes a
-  header/data/status descriptor chain for one `VIRTIO_BLK_T_IN` request, and
-  uses writable DMA for the used ring, data buffer, and status byte. The test
-  disk's sector zero carries `XERO-BLK-SECTOR0`, which is not in the user image;
-  the monitor reads the device-written payload frame and requires it, so both
-  DMA directions and a real translated device write are proven.
+  modern block function. The driver enables the request queue, reads sector
+  zero, writes and flushes a pattern to sector 1, and reads it back with
+  header/data/status descriptor chains. The test disk's sector zero carries
+  `XERO-BLK-SECTOR0`, which is not in the user image; the monitor requires it in
+  a proof slot, and the host greps sector 1 after QEMU exits, so both DMA
+  directions and a real translated device write are proven.
 
 - **Interrupt-driven virtio:** device vectors route through the I/O APIC with
   the level bit set. The dispatcher masks after EOI and wakes every waiter; each
@@ -388,8 +390,9 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   every waiter, which filters by its ISR and queue state.
 
 Still to come: XMM save/restore in the stubs, FADT parsing to replace the
-hard-coded PM timer port, a deadline queue, interrupt remapping and ATS, the
-console receive and control queues, a block service, and MSI/MSI-X.
+hard-coded PM timer port, a deadline queue, interrupt remapping and ATS,
+MSI/MSI-X and ACPI `_PRT`, a concurrent block service with reset recovery, and
+the console control/multiport queues.
 
 ## Ring 3 and syscall entry
 

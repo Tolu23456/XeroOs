@@ -43,15 +43,16 @@ failure mode.
   driver does a one-millisecond `SYS_IRQ_WAIT` to unmask the entry. The
   completion wait follows the doorbell. If the device asserts between the two,
   the level entry is re-evaluated by the second wait rather than lost.
-- **The console and block drivers share the same path.** Both use their own
-  device handle for `SYS_IRQ_WAIT`, their own ISR, and their own queue. Sharing
-  GSI 10 on the QEMU q35 rig now exercises the multi-waiter filter on every
-  boot.
+- **The console and block drivers share the same path.** The console waits for
+  both receive and transmit queues; the block driver waits once per request.
+  Both use their own device handle for `SYS_IRQ_WAIT`, their own ISR, and their
+  own queue. Sharing GSI 10 on the QEMU q35 rig now exercises the multi-waiter
+  filter on every boot.
 
 ## Consequences
 
 - Both real drivers complete through hardware interrupts, with no polling loop
-  left in their transmit/read paths.
+  left in their transmit, receive, or request paths.
 - A missing or misrouted line is a bounded failure, not a hang: the deadlines
   let the monitor report `FAIL` and the boot test exit.
 - Dispatcher masking assumes a level source. An edge line that asserts while
@@ -67,5 +68,5 @@ failure mode.
 - MSI/MSI-X: a per-function vector, no shared GSI, no I/O APIC for virtio.
 - ACPI `_PRT` for real interrupt-line polarity and trigger mode.
 - Event suppression and `used`-event index instead of one interrupt per request.
-- A block service and the console receive/control queues on top of these
+- A block service and the console control/multiport queues on top of these
   interrupt-driven completions.

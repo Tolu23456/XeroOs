@@ -177,8 +177,15 @@ static CONSOLE_FAILED: AtomicBool = AtomicBool::new(false);
 pub const CONSOLE_MAGIC: u64 = 0x5649_5254_434f_4e53; // "VIRTCONS"
 /// Stage word the driver writes when the device consumed its buffer.
 pub const CONSOLE_STAGE_OK: u64 = 1;
+/// Word holding the number of bytes the device transmitted.
+pub const CONSOLE_TX_LENGTH_WORD: usize = CONSOLE_LAYOUT_WORDS + 1;
+/// Word holding the number of bytes the device delivered on the receive queue.
+pub const CONSOLE_RX_LENGTH_WORD: usize = CONSOLE_LAYOUT_WORDS + 2;
 /// Words in the layout page the kernel fills.
 pub const CONSOLE_LAYOUT_WORDS: usize = 8;
+/// Host line sent into the console receive queue. It is not in the user image,
+/// so only a real host-to-device transfer can place it in the RX payload.
+pub const CONSOLE_RX_SIGNATURE: &[u8; 16] = b"XERO-CONSOLE-RX\n";
 
 /// State of the ring-3 virtio block probe.
 static BLOCK_MEMORY: SpinLock<Option<Arc<MemoryObject>>> = SpinLock::new(None);
@@ -193,9 +200,20 @@ pub const BLOCK_MAGIC: u64 = 0x004b_4c42_5452_4956; // "VIRTBLK"
 pub const BLOCK_STAGE_OK: u64 = 1;
 /// Words in the layout page the kernel fills.
 pub const BLOCK_LAYOUT_WORDS: usize = 8;
+/// Word the driver sets after the write, flush, and read-back all completed.
+pub const BLOCK_WRITE_WORD: usize = 10;
+/// Word the driver sets to the number of completed requests.
+pub const BLOCK_REQUESTS_WORD: usize = 11;
+/// Proof slot holding the host's sector-0 signature as the device read it.
+pub const BLOCK_READ0_PROOF: usize = 96;
+/// Proof slot holding the written sector-1 pattern as the device read it back.
+pub const BLOCK_READ1_PROOF: usize = 112;
 /// First bytes the host writes into sector 0 of the test disk. The user image
 /// does not contain this constant, so only a real device read can produce it.
 pub const BLOCK_SIGNATURE: &[u8; 16] = b"XERO-BLK-SECTOR0";
+/// Pattern the driver writes to sector 1 and reads back. The host also checks
+/// the disk file after QEMU exits, which proves the write side independently.
+pub const BLOCK_WRITE_SIGNATURE: &[u8; 16] = b"XERO-BLK-WRITE1\n";
 
 /// First word the kernel writes into the edu source page.
 pub const EDU_SOURCE: u64 = 0x5845_524f_4544_5530; // "XEROEDU0"
@@ -450,11 +468,12 @@ pub fn edu_ok() -> bool {
 /// Validate the four modern virtio capabilities and write the register layout
 /// into page 0 of `memory`, with `magic` written last.
 ///
-/// Page 0 carries the layout; pages 1..4 are the descriptor table, available
-/// ring, used ring, and payload. The kernel writes the magic word last so the
-/// driver cannot observe a half-filled page. All four regions must be in one
-/// BAR, which is how QEMU lays out the function and keeps a driver from needing
-/// a scatter of mappings.
+/// Page 0 carries the layout; the console driver uses pages 1..4 for the
+/// receive descriptor table, available ring, used ring, and payload, and pages
+/// 5..8 for the same transmit structures. The kernel writes the magic word last
+/// so the driver cannot observe a half-filled page. All four regions must be in
+/// one BAR, which is how QEMU lays out the function and keeps a driver from
+/// needing a scatter of mappings.
 fn write_virtio_layout(
     memory: &MemoryObject,
     caps: crate::pci::VirtioCaps,
@@ -483,7 +502,7 @@ fn write_virtio_layout(
         let base = crate::memory::phys_to_virt(layout) as *mut u64;
         let words = [
             (common.bar as u64) << 32 | common.offset as u64,
-            (notify.offset as u64) << 32 | notify.multiplier as u64,
+            (notify.multiplier as u64) << 32 | notify.offset as u64,
             isr.offset as u64,
             device.offset as u64,
             device.length as u64,
@@ -525,10 +544,10 @@ pub fn console_finished() -> bool {
     CONSOLE_DONE.load(Ordering::Acquire) || CONSOLE_FAILED.load(Ordering::Acquire)
 }
 
-/// Whether the driver set the stage word and recorded the transmitted length.
+/// Whether the driver transmitted a line and received the host's line.
 ///
-/// The host-side chardev is the real proof; the monitor only confirms the
-/// driver reports a completed send.
+/// The host-side chardev and the receive payload are the real proofs; the
+/// monitor checks both, instead of trusting the driver's stage word alone.
 pub fn console_ok() -> bool {
     if !CONSOLE_DONE.load(Ordering::Acquire) || CONSOLE_FAILED.load(Ordering::Acquire) {
         return false;
@@ -539,11 +558,21 @@ pub fn console_ok() -> bool {
     let Some(layout) = memory.frame(0) else {
         return false;
     };
-    // SAFETY: the object owns the frame and the driver has exited.
+    let Some(rx) = memory.frame(4) else {
+        return false;
+    };
+    // SAFETY: the object owns the frames and the driver has exited.
     unsafe {
         let base = crate::memory::phys_to_virt(layout) as *const u64;
-        base.add(CONSOLE_LAYOUT_WORDS).read_volatile() == CONSOLE_STAGE_OK
-            && base.add(CONSOLE_LAYOUT_WORDS + 1).read_volatile() > 0
+        let stage = base.add(CONSOLE_LAYOUT_WORDS).read_volatile();
+        let tx_len = base.add(CONSOLE_TX_LENGTH_WORD).read_volatile();
+        let rx_len = base.add(CONSOLE_RX_LENGTH_WORD).read_volatile();
+        let received =
+            core::slice::from_raw_parts(crate::memory::phys_to_virt(rx) as *const u8, 16);
+        stage == CONSOLE_STAGE_OK
+            && tx_len > 0
+            && rx_len >= CONSOLE_RX_SIGNATURE.len() as u64
+            && received == CONSOLE_RX_SIGNATURE
     }
 }
 
@@ -574,11 +603,43 @@ pub fn block_finished() -> bool {
     BLOCK_DONE.load(Ordering::Acquire) || BLOCK_FAILED.load(Ordering::Acquire)
 }
 
-/// Whether the device wrote the host's sector-0 signature into the DMA buffer.
+/// Failure code the block driver recorded in the layout page, or zero.
 ///
-/// The signature is not in the user image, so only a real device read through
-/// the driver's VT-d domain can produce it. The monitor reads the payload
-/// frame directly, so the driver's own stage word is not sufficient.
+/// The driver stores a stage-specific code at word 9 before it exits nonzero,
+/// so a failed boot reports where it stopped instead of only `FAIL`.
+pub fn block_failure() -> u64 {
+    let Some(memory) = BLOCK_MEMORY.lock().clone() else {
+        return 0;
+    };
+    let Some(layout) = memory.frame(0) else {
+        return 0;
+    };
+    // SAFETY: the object owns the frame.
+    unsafe {
+        (crate::memory::phys_to_virt(layout) as *const u64)
+            .add(9)
+            .read_volatile()
+    }
+}
+
+/// The last virtio-blk status byte in the driver's payload frame.
+pub fn block_status() -> u8 {
+    let Some(memory) = BLOCK_MEMORY.lock().clone() else {
+        return 0xff;
+    };
+    let Some(payload) = memory.frame(4) else {
+        return 0xff;
+    };
+    // SAFETY: the object owns the frame.
+    unsafe { *((crate::memory::phys_to_virt(payload) as *const u8).add(528)) }
+}
+
+/// Whether the device read the host's sector 0, and the driver wrote sector 1,
+/// flushed it, and read the pattern back.
+///
+/// The sector-0 signature is not in the user image, so only a real device read
+/// can produce it. The sector-1 pattern is checked here and again in the host
+/// disk image after QEMU exits, which proves the write direction.
 pub fn block_ok() -> bool {
     if !BLOCK_DONE.load(Ordering::Acquire) || BLOCK_FAILED.load(Ordering::Acquire) {
         return false;
@@ -586,20 +647,20 @@ pub fn block_ok() -> bool {
     let Some(memory) = BLOCK_MEMORY.lock().clone() else {
         return false;
     };
-    let Some(payload) = memory.frame(4) else {
-        return false;
-    };
     let Some(layout) = memory.frame(0) else {
         return false;
     };
-    // SAFETY: the object owns both frames and the driver has exited.
+    // SAFETY: the object owns the frame and the driver has exited.
     unsafe {
-        let stage = (crate::memory::phys_to_virt(layout) as *const u64)
-            .add(BLOCK_LAYOUT_WORDS)
-            .read_volatile();
-        let data = (crate::memory::phys_to_virt(payload) as *const u8).add(16);
-        stage == BLOCK_STAGE_OK
-            && core::slice::from_raw_parts(data, BLOCK_SIGNATURE.len()) == BLOCK_SIGNATURE
+        let base = crate::memory::phys_to_virt(layout) as *const u8;
+        let word = |index: usize| (base as *const u64).add(index).read_volatile();
+        let read0 = core::slice::from_raw_parts(base.add(BLOCK_READ0_PROOF), 16);
+        let read1 = core::slice::from_raw_parts(base.add(BLOCK_READ1_PROOF), 16);
+        word(BLOCK_LAYOUT_WORDS) == BLOCK_STAGE_OK
+            && word(BLOCK_WRITE_WORD) == 1
+            && word(BLOCK_REQUESTS_WORD) >= 4
+            && read0 == BLOCK_SIGNATURE
+            && read1 == BLOCK_WRITE_SIGNATURE
     }
 }
 

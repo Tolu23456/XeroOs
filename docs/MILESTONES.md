@@ -19,13 +19,13 @@ promise; it is an artifact.
 | M11 | Linux | Linux syscall personality, run busybox |
 | M12 | Network | virtio-net driver, TCP/IP server, sockets |
 
-**Status:** M0–M6 are complete, and M7 has begun. Memory objects map zero-copy
+**Status:** M0–M8 are complete. Memory objects map zero-copy
 into several domains, capability handles transfer over endpoints, blocked IPC has
 deadlines, and a user-space ring over a shared page carries bulk records with
 only a small notification through the kernel. A kernel `Channel` object and
 page-fault demand mapping are deferred until a service needs them.
 
-M8 has started: device vectors `0x50..=0x5F` route through an `IrqLine`
+M8 is complete: device vectors `0x50..=0x5F` route through an `IrqLine`
 capability, `SYS_IRQ_WAIT` blocks a driver on the line with deadline semantics,
 and the I/O APIC is mapped and programmed (probe plus a masked read-back). The
 self-test uses a self-IPI on the same vector path. ACPI discovery now parses the
@@ -70,36 +70,43 @@ been programmed as pass-through (`10b`) instead of a second-level walk (`00b`).
 The first real driver now runs in ring 3. Discovery parses the modern virtio
 capability list and validates the common, notify, ISR, and device-config regions
 against the BAR they name. The kernel writes that layout into a shared page and
-gives a console domain one device grant plus a five-page memory object. The
+gives a console domain one device grant plus a nine-page memory object. The
 driver maps the control BAR, negotiates `VIRTIO_F_VERSION_1` (and
-`ACCESS_PLATFORM` when offered), installs its descriptor table, available ring,
-used ring, and payload page in the device's VT-d domain, and transmits a line
-through a split virtqueue. The host writes the line to a chardev file and the
-boot test requires it, so the proof is a device-produced byte stream rather than
-the driver's own bookkeeping. The rig runs the function with
+`ACCESS_PLATFORM` when offered), installs receive and transmit descriptor
+tables, available rings, used rings, and payload pages in the device's VT-d
+domain, posts a receive buffer, and transmits a line. The console is a
+bidirectional pipe: a host peer waits for the transmitted line, then writes
+`XERO-CONSOLE-RX` back. The boot test requires the host-side line, and the
+monitor requires the host-only receive signature in the device-written payload,
+so both directions are proven by the device. The rig runs the function with
 `iommu_platform=on`, because otherwise QEMU's virtio uses the system address
 space and bypasses the IOMMU.
 
-A second real driver reads virtio block. It enables the request queue, publishes
-a header/data/status descriptor chain for sector zero, and completes a
-`VIRTIO_BLK_T_IN` request through the same five-page DMA object and layout. The
-disk image's first sector begins with `XERO-BLK-SECTOR0`, a signature that is
-not in the user image; the kernel monitor reads the device-written payload frame
-directly and requires it, so success proves a real translated device write, not
-driver bookkeeping. The rig passes the function with `iommu_platform=on` like
-the console. See
+A second real driver drives virtio block. It enables the request queue, reads
+sector zero, writes and flushes a pattern to sector 1, and reads that sector
+back through header/data/status descriptor chains in the same five-page DMA
+object and layout. The disk image's first sector begins with
+`XERO-BLK-SECTOR0`, a signature that is not in the user image; the kernel monitor
+requires it in a proof slot, and the host independently greps sector 1 of the
+disk image after QEMU exits, so both DMA directions are proven outside the
+driver's own bookkeeping. The driver requires `VIRTIO_BLK_F_FLUSH` so a cached
+write cannot masquerade as persistent. See
 [`docs/adr/0036-ring3-virtio-block.md`](docs/adr/0036-ring3-virtio-block.md).
 
 Both drivers now complete through the device's interrupt rather than polling.
 Each blocks in `SYS_IRQ_WAIT` after `DRIVER_OK`, drains the virtio ISR on each
-wake, and accepts the used-ring entry only after a queue interrupt was observed.
+wake, and accepts a used-ring entry only after a queue interrupt was observed.
 PCI lines are routed level-triggered, the dispatcher masks after EOI and the next
 wait unmasks, so an assertion that lands between waits is re-evaluated instead of
 lost; a wake from a shared GSI is filtered by the driver's own ISR and queue
 state. Waits are bounded, so a missing route fails the probe rather than hanging
 the boot. See
 [`docs/adr/0037-interrupt-driven-virtio.md`](docs/adr/0037-interrupt-driven-virtio.md).
-Still open for M8: receive and control queues, a block service, and MSI/MSI-X.
+
+M8's acceptance is met: IRQ routing plus virtio console and block drivers in
+ring 3. The next device increments are tracked separately: MSI/MSI-X and
+interrupt remapping, ACPI `_PRT` polarity/trigger parsing, a concurrent block
+service with reset recovery, and the console control/multiport queues.
 
 An adversarial audit then attacked the capability model from ring 3 and found
 two real holes. A process could build an endpoint/namespace reference cycle that

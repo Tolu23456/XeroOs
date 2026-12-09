@@ -272,9 +272,9 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
             core::hint::spin_loop();
         }
         if crate::sys::console_ok() {
-            println!("    virtio : ok (console transmit)");
+            println!("    virtio : ok (console tx+rx)");
         } else {
-            println!("    virtio : FAIL (console transmit)");
+            println!("    virtio : FAIL (console tx+rx)");
         }
     } else {
         println!("    virtio : not present");
@@ -289,9 +289,13 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
             core::hint::spin_loop();
         }
         if crate::sys::block_ok() {
-            println!("    virtio : ok (block read)");
+            println!("    virtio : ok (block transfer)");
         } else {
-            println!("    virtio : FAIL (block read)");
+            println!(
+                "    virtio : FAIL (block transfer, code {} status {})",
+                crate::sys::block_failure(),
+                crate::sys::block_status()
+            );
         }
     } else {
         println!("    virtio : not present (block)");

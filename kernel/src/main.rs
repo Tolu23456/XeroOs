@@ -288,7 +288,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
                     domain::Domain::with_address_space(13, "virtio-console", 96, 192)
                         .expect("virtio-console: address space"),
                 );
-                if let Some(object) = cap::MemoryObject::new(5, &domain) {
+                if let Some(object) = cap::MemoryObject::new(9, &domain) {
                     let object = Arc::new(object);
                     let device_handle = domain.install_cap(
                         cap::Object::try_arc(|| cap::Object::Device(grant.clone()))

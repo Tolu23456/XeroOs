@@ -29,8 +29,8 @@ make test    # boot headless, assert on serial output
 
 ## Current state
 
-**M4 domains, M5 capabilities and IPC, M6 zero-copy, and the first M7
-increment.** Multiboot
+**M4 domains, M5 capabilities and IPC, M6 zero-copy, M7 family, and M8 devices
+are complete.** Multiboot
 v1 → long mode, higher-half paging with a 1 GiB direct map, bitmap frame
 allocator, 1 MiB kernel heap, 256-entry IDT, local APIC, one-shot timer,
 preemptive kernel threads with per-CPU round-robin run queues, and a second CPU
@@ -52,7 +52,7 @@ a ring-3 fault is reported as a nonzero status instead of only killing a
 thread. `init` uses this to start a worker that crashes, observe the failure,
 and restart it.
 
-M8 has started with interrupt routing: device vectors are delivered to an
+M8 is complete with interrupt routing: device vectors are delivered to an
 `IrqLine`, `SYS_IRQ_WAIT` blocks a driver on the line, and the I/O APIC is mapped
 and programmed. ACPI discovery parses the RSDP, RSDT/XSDT, and MADT, so SMP
 starts every enabled CPU the firmware reports and the I/O APIC address comes
@@ -95,21 +95,22 @@ grant explicitly clears the bit. See
 The first real driver is a ring-3 virtio console. Discovery parses the modern
 virtio capability list and validates the common, notify, ISR, and device-config
 regions against the BAR they name. The kernel gives the console domain one
-device grant and a five-page memory object, with the parsed layout in the first
+device grant and a nine-page memory object, with the parsed layout in the first
 page. The driver maps the control BAR, negotiates `VIRTIO_F_VERSION_1` and
-`ACCESS_PLATFORM`, installs a split virtqueue in the device's VT-d domain, and
-transmits a line. `make test` sends the console to a file and requires the host
-to have received the line, so the proof is device-emitted output rather than the
-driver's own report. See
+`ACCESS_PLATFORM`, installs receive and transmit split virtqueues in the
+device's VT-d domain, posts a receive buffer, and transmits a line. A host peer
+answers only after that line appears; `make test` requires the host to have
+received it and the monitor requires the host-only signature in the
+device-written receive payload, so both directions are device-proven. See
 [`docs/adr/0033-ring3-virtio-console.md`](docs/adr/0033-ring3-virtio-console.md).
 
-A second ring-3 driver reads virtio block. It negotiates the modern function,
-enables the request queue, and completes one `VIRTIO_BLK_T_IN` request for
-sector zero through a header/data/status descriptor chain in the device's VT-d
-domain. The test disk's first sector carries a signature that never appears in
-the user image; the kernel monitor checks the device-written payload frame
-directly and requires it, so the block probe proves a real translated device
-write as well as a device read. See
+A second ring-3 driver drives virtio block. It negotiates the modern function,
+enables the request queue, reads sector zero, writes and flushes a pattern to
+sector 1, and reads it back through header/data/status descriptor chains in the
+device's VT-d domain. The test disk's first sector carries a signature that
+never appears in the user image; the kernel monitor checks a device-written
+proof slot and requires it, and the host independently greps sector 1 after
+QEMU exits, so the block probe proves both translated DMA directions. See
 [`docs/adr/0036-ring3-virtio-block.md`](docs/adr/0036-ring3-virtio-block.md).
 
 Both drivers now take the device's interrupt instead of polling. Device lines
