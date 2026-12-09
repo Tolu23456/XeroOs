@@ -111,6 +111,8 @@ static DMA_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dma.bin"));
 static EDU_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/edu.bin"));
 /// Ring-3 virtio console driver.
 static CONSOLE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/virtio_console.bin"));
+/// Ring-3 virtio block read driver.
+static BLOCK_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/virtio_block.bin"));
 
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
@@ -177,6 +179,23 @@ pub const CONSOLE_MAGIC: u64 = 0x5649_5254_434f_4e53; // "VIRTCONS"
 pub const CONSOLE_STAGE_OK: u64 = 1;
 /// Words in the layout page the kernel fills.
 pub const CONSOLE_LAYOUT_WORDS: usize = 8;
+
+/// State of the ring-3 virtio block probe.
+static BLOCK_MEMORY: SpinLock<Option<Arc<MemoryObject>>> = SpinLock::new(None);
+static BLOCK_DEVICE_HANDLE: AtomicU64 = AtomicU64::new(0);
+static BLOCK_MEMORY_HANDLE: AtomicU64 = AtomicU64::new(0);
+static BLOCK_DONE: AtomicBool = AtomicBool::new(false);
+static BLOCK_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Magic word that identifies the block driver's layout page.
+pub const BLOCK_MAGIC: u64 = 0x004b_4c42_5452_4956; // "VIRTBLK"
+/// Stage word the driver writes after the device completed the read.
+pub const BLOCK_STAGE_OK: u64 = 1;
+/// Words in the layout page the kernel fills.
+pub const BLOCK_LAYOUT_WORDS: usize = 8;
+/// First bytes the host writes into sector 0 of the test disk. The user image
+/// does not contain this constant, so only a real device read can produce it.
+pub const BLOCK_SIGNATURE: &[u8; 16] = b"XERO-BLK-SECTOR0";
 
 /// First word the kernel writes into the edu source page.
 pub const EDU_SOURCE: u64 = 0x5845_524f_4544_5530; // "XEROEDU0"
@@ -428,19 +447,18 @@ pub fn edu_ok() -> bool {
         && has_words(secret, EDU_SECRET)
 }
 
-/// Record the object, device handles, and virtio layout the console driver
-/// needs.
+/// Validate the four modern virtio capabilities and write the register layout
+/// into page 0 of `memory`, with `magic` written last.
 ///
 /// Page 0 carries the layout; pages 1..4 are the descriptor table, available
 /// ring, used ring, and payload. The kernel writes the magic word last so the
 /// driver cannot observe a half-filled page. All four regions must be in one
-/// BAR, which is how QEMU lays out the function and keeps the first driver
-/// from needing a scatter of mappings.
-pub fn console_prepare(
-    memory: Arc<MemoryObject>,
+/// BAR, which is how QEMU lays out the function and keeps a driver from needing
+/// a scatter of mappings.
+fn write_virtio_layout(
+    memory: &MemoryObject,
     caps: crate::pci::VirtioCaps,
-    device_handle: u64,
-    memory_handle: u64,
+    magic: u64,
 ) -> bool {
     let (Some(common), Some(notify), Some(isr), Some(device)) = (
         caps.find(crate::pci::VIRTIO_CAP_COMMON),
@@ -471,11 +489,25 @@ pub fn console_prepare(
             device.length as u64,
             0,
             0,
-            CONSOLE_MAGIC,
+            magic,
         ];
         for (index, word) in words.iter().enumerate() {
             base.add(index).write_volatile(*word);
         }
+    }
+    true
+}
+
+/// Record the object, device handles, and virtio layout the console driver
+/// needs.
+pub fn console_prepare(
+    memory: Arc<MemoryObject>,
+    caps: crate::pci::VirtioCaps,
+    device_handle: u64,
+    memory_handle: u64,
+) -> bool {
+    if !write_virtio_layout(&memory, caps, CONSOLE_MAGIC) {
+        return false;
     }
     *CONSOLE_MEMORY.lock() = Some(memory);
     CONSOLE_DEVICE_HANDLE.store(device_handle, Ordering::Release);
@@ -512,6 +544,62 @@ pub fn console_ok() -> bool {
         let base = crate::memory::phys_to_virt(layout) as *const u64;
         base.add(CONSOLE_LAYOUT_WORDS).read_volatile() == CONSOLE_STAGE_OK
             && base.add(CONSOLE_LAYOUT_WORDS + 1).read_volatile() > 0
+    }
+}
+
+/// Record the object, device handles, and virtio layout the block driver
+/// needs.
+pub fn block_prepare(
+    memory: Arc<MemoryObject>,
+    caps: crate::pci::VirtioCaps,
+    device_handle: u64,
+    memory_handle: u64,
+) -> bool {
+    if !write_virtio_layout(&memory, caps, BLOCK_MAGIC) {
+        return false;
+    }
+    *BLOCK_MEMORY.lock() = Some(memory);
+    BLOCK_DEVICE_HANDLE.store(device_handle, Ordering::Release);
+    BLOCK_MEMORY_HANDLE.store(memory_handle, Ordering::Release);
+    true
+}
+
+/// Whether a virtio block function was handed to the ring-3 driver.
+pub fn block_prepared() -> bool {
+    BLOCK_MEMORY.lock().is_some()
+}
+
+/// Whether the block driver finished, successfully or not.
+pub fn block_finished() -> bool {
+    BLOCK_DONE.load(Ordering::Acquire) || BLOCK_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the device wrote the host's sector-0 signature into the DMA buffer.
+///
+/// The signature is not in the user image, so only a real device read through
+/// the driver's VT-d domain can produce it. The monitor reads the payload
+/// frame directly, so the driver's own stage word is not sufficient.
+pub fn block_ok() -> bool {
+    if !BLOCK_DONE.load(Ordering::Acquire) || BLOCK_FAILED.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(memory) = BLOCK_MEMORY.lock().clone() else {
+        return false;
+    };
+    let Some(payload) = memory.frame(4) else {
+        return false;
+    };
+    let Some(layout) = memory.frame(0) else {
+        return false;
+    };
+    // SAFETY: the object owns both frames and the driver has exited.
+    unsafe {
+        let stage = (crate::memory::phys_to_virt(layout) as *const u64)
+            .add(BLOCK_LAYOUT_WORDS)
+            .read_volatile();
+        let data = (crate::memory::phys_to_virt(payload) as *const u8).add(16);
+        stage == BLOCK_STAGE_OK
+            && core::slice::from_raw_parts(data, BLOCK_SIGNATURE.len()) == BLOCK_SIGNATURE
     }
 }
 
@@ -1205,6 +1293,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         CONSOLE_FAILED.store(true, Ordering::Release);
                     }
                 }
+                "virtio-block" => {
+                    BLOCK_DONE.store(true, Ordering::Release);
+                    if !success {
+                        BLOCK_FAILED.store(true, Ordering::Release);
+                    }
+                }
                 _ => {}
             }
             // Return to ring 0 instead of back to user. CS=0x08 makes the ISR
@@ -1591,6 +1685,14 @@ pub extern "C" fn console(_arg: usize) -> ! {
     run_image2(CONSOLE_IMAGE, device, memory)
 }
 
+/// Run the virtio block read driver with the device handle in `rdi` and the
+/// shared object in `rsi`.
+pub extern "C" fn block(_arg: usize) -> ! {
+    let device = BLOCK_DEVICE_HANDLE.load(Ordering::Acquire) as usize;
+    let memory = BLOCK_MEMORY_HANDLE.load(Ordering::Acquire) as usize;
+    run_image2(BLOCK_IMAGE, device, memory)
+}
+
 #[no_mangle]
 extern "C" fn ring3_done() -> ! {
     // The domain and its user pages are freed when this thread is reaped.
@@ -1617,6 +1719,7 @@ extern "C" fn ring3_done() -> ! {
         && name != "dma"
         && name != "edu"
         && name != "virtio-console"
+        && name != "virtio-block"
         && !supervised
     {
         assert!(

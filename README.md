@@ -103,6 +103,15 @@ to have received the line, so the proof is device-emitted output rather than the
 driver's own report. See
 [`docs/adr/0033-ring3-virtio-console.md`](docs/adr/0033-ring3-virtio-console.md).
 
+A second ring-3 driver reads virtio block. It negotiates the modern function,
+enables the request queue, and completes one `VIRTIO_BLK_T_IN` request for
+sector zero through a header/data/status descriptor chain in the device's VT-d
+domain. The test disk's first sector carries a signature that never appears in
+the user image; the kernel monitor checks the device-written payload frame
+directly and requires it, so the block probe proves a real translated device
+write as well as a device read. See
+[`docs/adr/0036-ring3-virtio-block.md`](docs/adr/0036-ring3-virtio-block.md).
+
 An adversarial audit then found and closed two ring-3 holes. A process could
 build an endpoint/namespace reference cycle that no handle table could reach, so
 it was never collected; repeating it exhausted the fixed kernel heap and

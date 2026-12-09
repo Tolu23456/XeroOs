@@ -372,9 +372,17 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   enables `iommu_platform=on`; without it QEMU's virtio uses the system address
   space and bypasses the IOMMU.
 
+- **Ring-3 virtio block:** the same parsed layout and five-page object drive a
+  modern block function. The driver enables the request queue, publishes a
+  header/data/status descriptor chain for one `VIRTIO_BLK_T_IN` request, and
+  uses writable DMA for the used ring, data buffer, and status byte. The test
+  disk's sector zero carries `XERO-BLK-SECTOR0`, which is not in the user image;
+  the monitor reads the device-written payload frame and requires it, so both
+  DMA directions and a real translated device write are proven.
+
 Still to come: XMM save/restore in the stubs, FADT parsing to replace the
 hard-coded PM timer port, a deadline queue, interrupt remapping and ATS, the
-console receive and control queues, and a virtio block driver.
+console receive and control queues, and interrupt-driven virtio completion.
 
 ## Ring 3 and syscall entry
 

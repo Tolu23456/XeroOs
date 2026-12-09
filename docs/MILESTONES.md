@@ -78,8 +78,18 @@ through a split virtqueue. The host writes the line to a chardev file and the
 boot test requires it, so the proof is a device-produced byte stream rather than
 the driver's own bookkeeping. The rig runs the function with
 `iommu_platform=on`, because otherwise QEMU's virtio uses the system address
-space and bypasses the IOMMU. Still open for M8: receive and control queues, the
-block driver, and interrupt-driven completion.
+space and bypasses the IOMMU. Still open for M8: receive and control queues and
+interrupt-driven completion.
+
+A second real driver reads virtio block. It enables the request queue, publishes
+a header/data/status descriptor chain for sector zero, and completes a
+`VIRTIO_BLK_T_IN` request through the same five-page DMA object and layout. The
+disk image's first sector begins with `XERO-BLK-SECTOR0`, a signature that is
+not in the user image; the kernel monitor reads the device-written payload frame
+directly and requires it, so success proves a real translated device write, not
+driver bookkeeping. The rig passes the function with `iommu_platform=on` like
+the console. See
+[`docs/adr/0036-ring3-virtio-block.md`](docs/adr/0036-ring3-virtio-block.md).
 
 An adversarial audit then attacked the capability model from ring 3 and found
 two real holes. A process could build an endpoint/namespace reference cycle that

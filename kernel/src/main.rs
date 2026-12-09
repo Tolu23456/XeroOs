@@ -312,6 +312,42 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         }
     }
 
+    // Second real driver: a modern virtio block function. The driver reads
+    // sector 0, whose first bytes the host writes into the disk image. The
+    // monitor checks the DMA buffer directly against that signature, so success
+    // proves a real device transaction, not just driver bookkeeping.
+    if let Some(found) = pci::find(0x1AF4, 0x1042) {
+        if let Some(caps) = pci::virtio_caps(found.address) {
+            let grant = device::DeviceGrant::from_pci(&found);
+            if grant.dma_ready() && caps.find(pci::VIRTIO_CAP_COMMON).is_some() {
+                let domain = Arc::new(
+                    domain::Domain::with_address_space(14, "virtio-block", 96, 192)
+                        .expect("virtio-block: address space"),
+                );
+                if let Some(object) = cap::MemoryObject::new(5, &domain) {
+                    let object = Arc::new(object);
+                    let device_handle = domain.install_cap(
+                        cap::Object::try_arc(|| cap::Object::Device(grant.clone()))
+                            .expect("virtio-block: device object budget"),
+                        cap::Rights::DEVICE,
+                    );
+                    let memory_handle = domain.install_cap(
+                        cap::Object::try_arc(|| cap::Object::Memory(object.clone()))
+                            .expect("virtio-block: memory object budget"),
+                        cap::Rights::MEMORY,
+                    );
+                    if let (Some(device_handle), Some(memory_handle)) =
+                        (device_handle, memory_handle)
+                    {
+                        if sys::block_prepare(object, caps, device_handle, memory_handle) {
+                            thread::spawn_in(domain, "virtio-block", sys::block, 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Two domains share one endpoint through different capabilities: the
     // server gets RECV, the client gets SEND. Neither can do the other's job.
     let endpoint = cap::Object::try_arc(|| {

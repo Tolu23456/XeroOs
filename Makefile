@@ -4,6 +4,7 @@ BUILD      := build
 PAYLOAD    := $(BUILD)/kernel64.bin
 BOOT_OBJ   := $(BUILD)/boot32.o
 BOOT_ELF   := $(BUILD)/xero-boot.elf
+DISK       := $(BUILD)/disk.img
 
 ACCEL ?= $(shell test -w /dev/kvm && echo kvm || echo tcg)
 CPUFLAG := $(if $(filter kvm,$(ACCEL)),-cpu host,-cpu max)
@@ -23,6 +24,11 @@ QEMUFLAGS += -device edu,dma_mask=0xffffffffffffffff
 QEMUFLAGS += -chardev file,id=vc0,path=$(BUILD)/vc0.log
 QEMUFLAGS += -device virtio-serial-pci,disable-legacy=on,iommu_platform=on
 QEMUFLAGS += -device virtconsole,chardev=vc0
+# A modern virtio block function with a small raw disk. Sector 0 holds a
+# signature the kernel monitor checks in the device-written DMA buffer, so the
+# block probe proves a real read through the function's VT-d domain.
+QEMUFLAGS += -drive file=$(DISK),if=none,id=blk0,format=raw
+QEMUFLAGS += -device virtio-blk-pci,disable-legacy=on,iommu_platform=on,drive=blk0
 # The 32-bit stub is the multiboot kernel; the flat 64-bit image is placed at
 # 1 MiB by the loader device. Keeping them separate means the boot ELF stays
 # small no matter how large the kernel grows.
@@ -32,7 +38,7 @@ LOADFLAGS := -device loader,file=$(PAYLOAD),addr=0x100000,force-raw=on
 
 all: build
 
-build: $(BOOT_ELF) $(PAYLOAD)
+build: $(BOOT_ELF) $(PAYLOAD) $(DISK)
 
 kernel:
 	cargo build
@@ -42,6 +48,14 @@ payload: $(PAYLOAD)
 $(PAYLOAD): kernel
 	@mkdir -p $(BUILD)
 	objcopy -O binary $(KERNEL_ELF) $(PAYLOAD)
+
+# Sector 0 of the block test disk. The signature is host-side only; the user
+# image never contains it, so the monitor can only observe it after a real
+# device read.
+$(DISK):
+	@mkdir -p $(BUILD)
+	@printf 'XERO-BLK-SECTOR0' > $@
+	@truncate -s 512 $@
 
 $(BOOT_OBJ): boot/boot32.S boot/boot32.ld
 	@mkdir -p $(BUILD)
@@ -57,7 +71,7 @@ test: build
 	@rm -f serial.log $(BUILD)/vc0.log
 	@timeout 20 $(QEMU) $(QEMUFLAGS) -accel $(ACCEL) $(CPUFLAG) $(LOADFLAGS) -serial file:serial.log -kernel $(BOOT_ELF) || true
 	@cat serial.log
-	@for probe in "xero: alive" "kernel base     :" "running at      :" "identity map    : dropped" "hardening       :" "frames : ok" "paging : ok" "split  : ok" "range  : ok" "heap   : ok" "quota  : ok" "domain : ok" "handles: ok" "process: ok" "memobj : ok (zero-copy)" "names  : ok" "userptr: ok" "idt    : ok" "syscall: ok (fast path benchmark)" "caps   : ok (attenuation and revocation)" "mmio   : ok" "ring3  : ok" "teardown: ok" "userfault: ok" "nx     : ok" "init   : ok" "hello from ring 3" "user-pointer checks passed" "endpoint handle ok" "xero: namespace ok" "xero: supervisor ok" "ipc    : ok (queue)" "ipc    : ok (client -> server)" "ipc    : ok (blocking)" "acpi            :" "ioapic          :" "pci             : ok" "pci virtio      : ok" "iommu           : ok" "iommu dma       : ok" "dev             : ok" "dma    : ok (slpt, refusal, revoke)" "edu    : ok (bus-master isolation)" "virtio : ok (console transmit)" "irq    : ok (vector routed)" "xero: ipc server received" "xero: ipc capability transferred" "xero: ipc capability moved" "xero: shared memory ok" "xero: channel ok (4 records)" "xero: ipc timeout ok" "reap   : ok" "timer  : ok" "smp    : ok" "threads: ok" "apwork : ok" "preempt: ok" "bench  :"; do \
+	@for probe in "xero: alive" "kernel base     :" "running at      :" "identity map    : dropped" "hardening       :" "frames : ok" "paging : ok" "split  : ok" "range  : ok" "heap   : ok" "quota  : ok" "domain : ok" "handles: ok" "process: ok" "memobj : ok (zero-copy)" "names  : ok" "userptr: ok" "idt    : ok" "syscall: ok (fast path benchmark)" "caps   : ok (attenuation and revocation)" "mmio   : ok" "ring3  : ok" "teardown: ok" "userfault: ok" "nx     : ok" "init   : ok" "hello from ring 3" "user-pointer checks passed" "endpoint handle ok" "xero: namespace ok" "xero: supervisor ok" "ipc    : ok (queue)" "ipc    : ok (client -> server)" "ipc    : ok (blocking)" "acpi            :" "ioapic          :" "pci             : ok" "pci virtio      : ok" "iommu           : ok" "iommu dma       : ok" "dev             : ok" "dma    : ok (slpt, refusal, revoke)" "edu    : ok (bus-master isolation)" "virtio : ok (console transmit)" "virtio : ok (block read)" "irq    : ok (vector routed)" "xero: ipc server received" "xero: ipc capability transferred" "xero: ipc capability moved" "xero: shared memory ok" "xero: channel ok (4 records)" "xero: ipc timeout ok" "reap   : ok" "timer  : ok" "smp    : ok" "threads: ok" "apwork : ok" "preempt: ok" "bench  :"; do \
 		grep -q "$$probe" serial.log || { echo "FAIL: missing '$$probe'"; exit 1; }; \
 	done
 	@if [ -f $(BUILD)/vc0.log ]; then grep -q "hello from virtio console" $(BUILD)/vc0.log || { echo "FAIL: console chardev did not receive output"; exit 1; }; else echo "FAIL: console chardev file missing"; exit 1; fi

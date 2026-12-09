@@ -280,6 +280,23 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         println!("    virtio : not present");
     }
 
+    // The second real driver: a ring-3 virtio block read. The monitor compares
+    // the device-written DMA buffer with the host's sector-0 signature, which
+    // never appears in the user image.
+    if crate::sys::block_prepared() {
+        let block_start = time::ticks();
+        while !crate::sys::block_finished() && time::ticks().wrapping_sub(block_start) < 400 {
+            core::hint::spin_loop();
+        }
+        if crate::sys::block_ok() {
+            println!("    virtio : ok (block read)");
+        } else {
+            println!("    virtio : FAIL (block read)");
+        }
+    } else {
+        println!("    virtio : not present (block)");
+    }
+
     // One user domain must be able to send to another through a capability.
     let ipc_start = time::ticks();
     while !crate::sys::ipc_done() && time::ticks().wrapping_sub(ipc_start) < 50 {
