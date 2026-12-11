@@ -1,0 +1,468 @@
+//! Minimal `no_std` userland runtime for xero.
+//!
+//! This crate is the whole boundary between a Rust program and the kernel's
+//! existing syscall ABI (numbers 0–30 and 40–42). It contains three kinds of
+//! code and nothing else:
+//!
+//! * the `syscall` primitive and thin, `unsafe`-free wrappers over it;
+//! * `_start`, the panic handler, and the `mem*` glue a bare-metal static link
+//!   needs;
+//! * `print!`/`println!` over `SYS_WRITE`, which is the kernel's ambient console
+//!   debug path: it needs no capability and is not a transport a service should
+//!   use for real output. Programs that own a console capability should write
+//!   through it instead.
+//!
+//! There is no `std` and no `alloc`. A user program is a fixed static image at
+//! `0x400000`; every buffer it needs is on its stack or in a mapped memory
+//! object, so a heap would add failure paths without adding authority.
+//!
+//! Wrappers return the kernel's signed result split into a [`Result`]: a
+//! non-negative value is success and a negative value is the kernel errno
+//! (for example [`EBADF`]). No wrapper panics on a programmer or user error.
+//!
+//! # Bootstrap handles
+//!
+//! `SYS_SPAWN_FDS` and `SYS_EXEC` place an inherited handle array at the top of
+//! the initial stack, with the first handle at `[rsp]`. `_start` reads that
+//! first word and passes it to the program as `xero_main`'s argument. A plain
+//! `SYS_SPAWN_ELF` child sees zero because its fresh stack is zeroed. This
+//! crate deliberately does not define a wider argument ABI; a program that
+//! expects several handles must agree with its spawner on the layout, exactly
+//! as the assembly probes already do.
+
+#![no_std]
+
+use core::ffi::c_void;
+use core::fmt;
+
+/// Syscall numbers, fixed by the kernel ABI.
+pub mod sys {
+    pub const EXIT: u64 = 1;
+    pub const WRITE: u64 = 2;
+    pub const CLOSE: u64 = 6;
+    pub const MAP: u64 = 9;
+    pub const UNMAP: u64 = 10;
+    pub const NAMESPACE_CREATE: u64 = 11;
+    pub const BIND: u64 = 12;
+    pub const LOOKUP: u64 = 13;
+    pub const WAIT: u64 = 15;
+    pub const OPEN: u64 = 25;
+    pub const READ: u64 = 26;
+    pub const FILE_WRITE: u64 = 27;
+    pub const SEEK: u64 = 28;
+    pub const CREATE: u64 = 29;
+    pub const UNLINK: u64 = 30;
+    pub const SPAWN_ELF: u64 = 40;
+    pub const EXEC: u64 = 41;
+    pub const SPAWN_FDS: u64 = 42;
+}
+
+/// Kernel errno values, as the signed return of a syscall.
+pub const EFAULT: i64 = -1;
+pub const EINVAL: i64 = -2;
+pub const EBADF: i64 = -3;
+pub const EACCES: i64 = -4;
+pub const ENOMEM: i64 = -5;
+pub const ETIMEDOUT: i64 = -6;
+
+/// A successful result is a non-negative `u64`; a failure is a kernel errno.
+pub type Result<T> = core::result::Result<T, i64>;
+
+#[inline]
+fn result(raw: i64) -> Result<u64> {
+    if raw < 0 {
+        Err(raw)
+    } else {
+        Ok(raw as u64)
+    }
+}
+
+/// The one hardware boundary in this crate.
+///
+/// # Safety
+///
+/// `number` must be a syscall this kernel implements and the argument registers
+/// must match that syscall's documented contract. A buffer pointer must be
+/// readable/writable in the caller's address space for the length given.
+#[inline(always)]
+unsafe fn syscall6(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
+    let ret: i64;
+    // SAFETY: the caller upholds the syscall contract; the kernel validates
+    // every user pointer before it touches it. `syscall` clobbers rcx/r11.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") number => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
+            in("r8") a5,
+            in("r9") a6,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+unsafe fn syscall3(number: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    // SAFETY: forwarded to `syscall6`, which carries the contract.
+    unsafe { syscall6(number, a1, a2, a3, 0, 0, 0) }
+}
+
+#[inline(always)]
+unsafe fn syscall2(number: u64, a1: u64, a2: u64) -> i64 {
+    // SAFETY: forwarded to `syscall6`, which carries the contract.
+    unsafe { syscall6(number, a1, a2, 0, 0, 0, 0) }
+}
+
+#[inline(always)]
+unsafe fn syscall1(number: u64, a1: u64) -> i64 {
+    // SAFETY: forwarded to `syscall6`, which carries the contract.
+    unsafe { syscall6(number, a1, 0, 0, 0, 0, 0) }
+}
+
+#[inline(always)]
+unsafe fn syscall0(number: u64) -> i64 {
+    // SAFETY: forwarded to `syscall6`, which carries the contract.
+    unsafe { syscall6(number, 0, 0, 0, 0, 0, 0) }
+}
+
+#[inline]
+fn ptr_len(bytes: &[u8]) -> (u64, u64) {
+    (bytes.as_ptr() as u64, bytes.len() as u64)
+}
+
+/// Leave user mode with `status`. Never returns.
+pub fn exit(status: i32) -> ! {
+    // SAFETY: SYS_EXIT has no pointer arguments; if it ever returns, parking
+    // the thread is safer than running past the end of the program.
+    unsafe {
+        let _ = syscall1(sys::EXIT, status as u64);
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Write bytes to the kernel console. This is an ambient debug path, not a
+/// capability-gated stream: any ring-3 program may call it.
+pub fn write(bytes: &[u8]) -> Result<usize> {
+    let (ptr, len) = ptr_len(bytes);
+    // SAFETY: `bytes` is a live slice in this program's address space for `len`.
+    result(unsafe { syscall3(sys::WRITE, ptr, len, 0) }).map(|n| n as usize)
+}
+
+/// Open a path relative to `dir` (a directory handle).
+pub fn open(dir: u64, path: &[u8], flags: u64) -> Result<u64> {
+    let (ptr, len) = ptr_len(path);
+    // SAFETY: `path` is a live byte slice for `len`.
+    result(unsafe { syscall6(sys::OPEN, dir, ptr, len, flags, 0, 0) })
+}
+
+/// Read into `buf`, returning the number of bytes read (short at EOF).
+pub fn read(file: u64, buf: &mut [u8]) -> Result<usize> {
+    let (ptr, len) = ptr_len(buf);
+    // SAFETY: `buf` is a live writable slice for `len`.
+    result(unsafe { syscall3(sys::READ, file, ptr, len) }).map(|n| n as usize)
+}
+
+/// Write `buf` through a writable file handle.
+pub fn file_write(file: u64, buf: &[u8]) -> Result<usize> {
+    let (ptr, len) = ptr_len(buf);
+    // SAFETY: `buf` is a live readable slice for `len`.
+    result(unsafe { syscall3(sys::FILE_WRITE, file, ptr, len) }).map(|n| n as usize)
+}
+
+/// Move a file description's offset. `whence` is 0 (set), 1 (current), or 2
+/// (end), matching the kernel's contract.
+pub fn seek(file: u64, offset: i64, whence: u8) -> Result<u64> {
+    // SAFETY: the offset is signed by contract; no pointer is involved.
+    result(unsafe { syscall3(sys::SEEK, file, offset as u64, whence as u64) })
+}
+
+/// Create a writable file in `dir` and return its open description.
+pub fn create(dir: u64, name: &[u8]) -> Result<u64> {
+    let (ptr, len) = ptr_len(name);
+    // SAFETY: `name` is a live byte slice for `len`.
+    result(unsafe { syscall3(sys::CREATE, dir, ptr, len) })
+}
+
+/// Remove a name from `dir`. An open description keeps the bytes alive.
+pub fn unlink(dir: u64, name: &[u8]) -> Result<()> {
+    let (ptr, len) = ptr_len(name);
+    // SAFETY: `name` is a live byte slice for `len`.
+    result(unsafe { syscall3(sys::UNLINK, dir, ptr, len) }).map(|_| ())
+}
+
+/// Close a handle.
+pub fn close(handle: u64) -> Result<()> {
+    // SAFETY: a handle is a plain value; the kernel validates it.
+    result(unsafe { syscall1(sys::CLOSE, handle) }).map(|_| ())
+}
+
+/// Load a static ELF64 executable into a fresh process.
+pub fn spawn_elf(image: &[u8]) -> Result<u64> {
+    let (ptr, len) = ptr_len(image);
+    // SAFETY: `image` is a live byte slice for `len`.
+    result(unsafe { syscall3(sys::SPAWN_ELF, ptr, len, 0) })
+}
+
+/// Load a static ELF64 executable and clone `handles` into its table.
+///
+/// The kernel accepts at most eight handles. The child finds them at the base
+/// of its initial stack, as described in the crate documentation.
+pub fn spawn_fds(image: &[u8], handles: &[u64]) -> Result<u64> {
+    const MAX_INHERIT: usize = 8;
+    if handles.len() > MAX_INHERIT {
+        return Err(EINVAL);
+    }
+    let (ptr, len) = ptr_len(image);
+    // SAFETY: `image` and `handles` are live slices for their lengths.
+    result(unsafe {
+        syscall6(
+            sys::SPAWN_FDS,
+            ptr,
+            len,
+            0,
+            handles.as_ptr() as u64,
+            handles.len() as u64,
+            0,
+        )
+    })
+}
+
+/// Replace this process's image with `image`. On success it never returns; on
+/// failure the caller keeps running with `Err`.
+pub fn exec(image: &[u8]) -> Result<()> {
+    let (ptr, len) = ptr_len(image);
+    // SAFETY: `image` is a live byte slice for `len`.
+    result(unsafe { syscall2(sys::EXEC, ptr, len) }).map(|_| ())
+}
+
+/// Wait for a process handle and return its exit status.
+pub fn wait(process: u64, timeout_ms: u64) -> Result<u64> {
+    let mut status = 0u64;
+    // SAFETY: `status` is a live writable `u64`; the kernel writes one word.
+    result(unsafe {
+        syscall3(
+            sys::WAIT,
+            process,
+            &mut status as *mut u64 as u64,
+            timeout_ms,
+        )
+    })
+    .map(|_| status)
+}
+
+/// Create an empty namespace and return its handle.
+pub fn namespace_create() -> Result<u64> {
+    // SAFETY: no arguments.
+    result(unsafe { syscall0(sys::NAMESPACE_CREATE) })
+}
+
+/// Bind `capability` under `name` in `namespace`, moving the capability in.
+pub fn bind(namespace: u64, name: &[u8], capability: u64) -> Result<()> {
+    let (ptr, len) = ptr_len(name);
+    // SAFETY: `name` is a live byte slice for `len`.
+    result(unsafe { syscall6(sys::BIND, namespace, ptr, len, capability, 0, 0) }).map(|_| ())
+}
+
+/// Resolve `name` in `namespace` to a fresh handle.
+pub fn lookup(namespace: u64, name: &[u8]) -> Result<u64> {
+    let (ptr, len) = ptr_len(name);
+    // SAFETY: `name` is a live byte slice for `len`.
+    result(unsafe { syscall3(sys::LOOKUP, namespace, ptr, len) })
+}
+
+/// Map a memory-object handle at `address`.
+pub fn map(memory: u64, address: u64, writable: bool, executable: bool) -> Result<()> {
+    let flags = writable as u64 | ((executable as u64) << 1);
+    // SAFETY: flags are values; the kernel checks the handle and the range.
+    result(unsafe { syscall3(sys::MAP, memory, address, flags) }).map(|_| ())
+}
+
+/// Remove `pages` shared pages starting at `address`.
+pub fn unmap(address: u64, pages: u64) -> Result<()> {
+    // SAFETY: the kernel validates that the range is a live shared mapping.
+    result(unsafe { syscall2(sys::UNMAP, address, pages) }).map(|_| ())
+}
+
+struct Console;
+
+impl fmt::Write for Console {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        // The console syscall copies at most 256 bytes; split longer pieces so
+        // a formatted argument is never silently truncated.
+        for chunk in text.as_bytes().chunks(256) {
+            write(chunk).map_err(|_| fmt::Error)?;
+        }
+        Ok(())
+    }
+}
+
+/// Implementation detail for [`print!`] and [`println!`].
+#[doc(hidden)]
+pub fn print(args: fmt::Arguments<'_>) {
+    use fmt::Write;
+    let _ = Console.write_fmt(args);
+}
+
+/// Print to the ambient kernel console.
+#[macro_export]
+macro_rules! print {
+    ($($arg:tt)*) => {
+        $crate::print(core::format_args!($($arg)*))
+    };
+}
+
+/// Print to the ambient kernel console followed by a newline.
+#[macro_export]
+macro_rules! println {
+    () => {
+        $crate::print(core::format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::print(core::format_args!("{}\n", core::format_args!($($arg)*)))
+    };
+}
+
+// The program entry point, provided by the user crate.
+extern "C" {
+    fn xero_main(first_handle: u64) -> i32;
+}
+
+// `_start` shim. The kernel enters with an unknown stack alignment and, for an
+// fd-inheriting spawn, a handle at `[rsp]`. Read the word, align the stack for
+// the SysV call, and enter Rust.
+core::arch::global_asm!(
+    ".section .text",
+    ".global _start",
+    ".type _start, @function",
+    "_start:",
+    "    mov rdi, qword ptr [rsp]",
+    "    and rsp, -16",
+    "    call xero_start",
+    "    ud2",
+    ".size _start, . - _start",
+);
+
+#[no_mangle]
+extern "C" fn xero_start(first_handle: u64) -> ! {
+    // SAFETY: `xero_main` is supplied by the linked user crate and follows the
+    // declared C ABI.
+    let status = unsafe { xero_main(first_handle) };
+    exit(status)
+}
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+    let _ = write(b"xero: rust panic\n");
+    exit(127)
+}
+
+// Bare-metal glue. The target is built without `compiler-builtins-mem`, so
+// these are ours; `core` and LLVM lower copies and fills to them.
+
+/// # Safety
+///
+/// `dst` must be valid for `len` writable bytes and `src` for `len` readable
+/// bytes; the ranges may not overlap.
+#[no_mangle]
+pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, len: usize) -> *mut c_void {
+    let dst = dst as *mut u8;
+    let src = src as *const u8;
+    let mut i = 0;
+    while i < len {
+        // SAFETY: the caller guarantees both ranges are valid for `len`.
+        unsafe {
+            *dst.add(i) = *src.add(i);
+        }
+        i += 1;
+    }
+    dst as *mut c_void
+}
+
+/// # Safety
+///
+/// `dst` and `src` must each be valid for `len` bytes; they may overlap.
+#[no_mangle]
+pub unsafe extern "C" fn memmove(
+    dst: *mut c_void,
+    src: *const c_void,
+    len: usize,
+) -> *mut c_void {
+    let dst = dst as *mut u8;
+    let src = src as *const u8;
+    if (dst as usize) < (src as usize) {
+        let mut i = 0;
+        while i < len {
+            // SAFETY: the caller guarantees both ranges are valid for `len`.
+            unsafe {
+                *dst.add(i) = *src.add(i);
+            }
+            i += 1;
+        }
+    } else if dst as usize != src as usize {
+        let mut i = len;
+        while i > 0 {
+            i -= 1;
+            // SAFETY: the caller guarantees both ranges are valid for `len`.
+            unsafe {
+                *dst.add(i) = *src.add(i);
+            }
+        }
+    }
+    dst as *mut c_void
+}
+
+/// # Safety
+///
+/// `dst` must be valid for `len` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn memset(dst: *mut c_void, value: i32, len: usize) -> *mut c_void {
+    let dst = dst as *mut u8;
+    let byte = value as u8;
+    let mut i = 0;
+    while i < len {
+        // SAFETY: the caller guarantees the range is writable for `len`.
+        unsafe {
+            *dst.add(i) = byte;
+        }
+        i += 1;
+    }
+    dst as *mut c_void
+}
+
+/// # Safety
+///
+/// `left` and `right` must each be valid for `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn memcmp(left: *const c_void, right: *const c_void, len: usize) -> i32 {
+    let left = left as *const u8;
+    let right = right as *const u8;
+    let mut i = 0;
+    while i < len {
+        // SAFETY: the caller guarantees both ranges are valid for `len`.
+        let (a, b) = unsafe { (*left.add(i), *right.add(i)) };
+        if a != b {
+            return a as i32 - b as i32;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Some compiler releases emit `bcmp` for equality comparisons.
+///
+/// # Safety
+///
+/// `left` and `right` must each be valid for `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn bcmp(left: *const c_void, right: *const c_void, len: usize) -> i32 {
+    // SAFETY: forwarded with the same contract.
+    unsafe { memcmp(left, right, len) }
+}

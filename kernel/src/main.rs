@@ -385,6 +385,15 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     );
     thread::spawn_in(exec_domain, "execprobe", sys::execprobe, 0);
 
+    // Rust userland: a ring-3 assembly loader embeds a real Rust ELF built
+    // against libxero, loads it through SYS_SPAWN_ELF and SYS_SPAWN_FDS, and
+    // waits for status 0. The Rust program proves file I/O and the marker.
+    let rust_domain = Arc::new(
+        domain::Domain::with_address_space(19, "rustprobe", 64, 128)
+            .expect("rustprobe: address space"),
+    );
+    thread::spawn_in(rust_domain, "rustprobe", sys::rustprobe, 0);
+
     // Two domains share one endpoint through different capabilities: the
     // server gets RECV, the client gets SEND. Neither can do the other's job.
     let endpoint = cap::Object::try_arc(|| {

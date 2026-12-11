@@ -19,7 +19,7 @@ promise; it is an artifact.
 | M11 | Linux | Linux syscall personality, run busybox |
 | M12 | Network | virtio-net driver, TCP/IP server, sockets |
 
-**Status:** M0–M8 are complete, M9 is in progress, and M10 stages B1–B3 are
+**Status:** M0–M8 are complete, M9 is in progress, and M10 stages B1–B4 are
 complete. Memory objects map zero-copy
 into several domains, capability handles transfer over endpoints, blocked IPC has
 deadlines, and a user-space ring over a shared page carries bulk records with
@@ -262,6 +262,20 @@ handle and prints `xero: exec ok`. The monitor reports
 implemented; explicit handle lists plus exec cover the shell use case without
 implicit authority duplication. See
 [ADR-0041](adr/0041-exec-and-fd-inheritance.md).
+
+M10 B4 makes Rust the normal way to write a user program. `user/` is a separate
+`no_std` cargo workspace with `libxero` (the syscall wrappers, `_start`, panic
+handler, and `mem*` glue) and the first real Rust program, `rust_hello`. The
+Makefile builds that workspace first and passes the finished static ELF to
+`kernel/build.rs`, so no cargo runs while the kernel's cargo holds its
+workspace lock and no network or pre-installed target is needed. The target is
+static, non-PIE, and linked at `0x400000`. A flat assembly probe in domain 19
+embeds the ELF, loads it through `SYS_SPAWN_ELF` and again through
+`SYS_SPAWN_FDS` with a seeded directory handle; the Rust program opens `hello`,
+reads, seeks, reads again, closes, prints `xero: rust userland ok`, and exits 0.
+The monitor reports `rust   : ok (libxero, static ELF)`. `SYS_WRITE` remains an
+ambient console debug path, not a capability. See
+[ADR-0042](adr/0042-rust-userland.md).
 
 After M12: SMP scaling, interrupt remapping, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.

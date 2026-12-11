@@ -171,6 +171,9 @@ static ELF_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elfpro
 /// Ring-3 exec and inherited-handle probe.
 static EXEC_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/execprobe.bin"));
 
+/// Ring-3 Rust userland probe. It embeds the ELF from `user/rust_hello`.
+static RUST_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustprobe.bin"));
+
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
@@ -260,6 +263,10 @@ static ELF_FAILED: AtomicBool = AtomicBool::new(false);
 
 static EXEC_DONE: AtomicBool = AtomicBool::new(false);
 static EXEC_FAILED: AtomicBool = AtomicBool::new(false);
+
+static RUST_DONE: AtomicBool = AtomicBool::new(false);
+static RUST_FAILED: AtomicBool = AtomicBool::new(false);
+
 /// User frames the successful exec returned to the allocator.
 static EXEC_RELEASED: AtomicUsize = AtomicUsize::new(0);
 static EXEC_CHARGED_BEFORE: AtomicUsize = AtomicUsize::new(0);
@@ -717,6 +724,16 @@ pub fn exec_ok() -> bool {
         && !EXEC_FAILED.load(Ordering::Acquire)
         && EXEC_ACCOUNTED.load(Ordering::Acquire)
         && EXEC_RELEASED.load(Ordering::Acquire) > 0
+}
+
+/// Whether the Rust userland probe has finished, successfully or not.
+pub fn rust_finished() -> bool {
+    RUST_DONE.load(Ordering::Acquire) || RUST_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the Rust userland probe exited successfully.
+pub fn rust_ok() -> bool {
+    RUST_DONE.load(Ordering::Acquire) && !RUST_FAILED.load(Ordering::Acquire)
 }
 
 /// User frames released by the successful exec.
@@ -1968,6 +1985,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         EXEC_FAILED.store(true, Ordering::Release);
                     }
                 }
+                "rustprobe" => {
+                    RUST_DONE.store(true, Ordering::Release);
+                    if !success {
+                        RUST_FAILED.store(true, Ordering::Release);
+                    }
+                }
                 _ => {}
             }
             // Return to ring 0 instead of back to user. CS=0x08 makes the ISR
@@ -2543,6 +2566,22 @@ pub extern "C" fn execprobe(_arg: usize) -> ! {
     run_image2(EXEC_PROBE_IMAGE, base_handle as usize, tmp_handle as usize)
 }
 
+/// Run the Rust userland probe with a seeded read-only directory handle.
+///
+/// The probe is still assembly: it embeds the Rust ELF and only loads and waits.
+/// The Rust program itself opens `hello`, reads, seeks, reads again, closes,
+/// and prints the marker the host asserts.
+pub extern "C" fn rustprobe(_arg: usize) -> ! {
+    let (base, _tmp) = crate::fs::seed();
+    let domain = current_domain();
+    let base = crate::fs::Dir::new(base).expect("rustprobe: base directory");
+    let base = Object::try_arc(|| Object::Dir(Arc::new(base))).expect("rustprobe: base object");
+    let base_handle = domain
+        .install_cap(base, Rights::LOOKUP | Rights::GRANT | Rights::CONTROL)
+        .expect("rustprobe: base handle");
+    run_image(RUST_PROBE_IMAGE, base_handle as usize)
+}
+
 #[no_mangle]
 extern "C" fn ring3_done() -> ! {
     // The domain and its user pages are freed when this thread is reaped.
@@ -2572,6 +2611,7 @@ extern "C" fn ring3_done() -> ! {
         && name != "virtio-block"
         && name != "elfprobe"
         && name != "execprobe"
+        && name != "rustprobe"
         && !supervised
     {
         assert!(

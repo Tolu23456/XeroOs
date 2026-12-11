@@ -44,6 +44,11 @@ fn main() {
     fs::write(&exec_wx, mark_segment_writable(&exec_bytes))
         .expect("failed to write the W^X exec ELF");
 
+    // The Rust user image is built by the Makefile's separate user workspace,
+    // before cargo takes the kernel workspace lock. Build.rs only copies the
+    // finished ELF so `include_bytes!` can embed it; it never invokes cargo.
+    let rust_hello = copy_rust_user_elf(&manifest, &out);
+
     for name in [
         "init",
         "ipc_server",
@@ -59,6 +64,7 @@ fn main() {
         "files",
         "elfprobe",
         "execprobe",
+        "rustprobe",
     ] {
         let extra = match name {
             "jobs" => vec![
@@ -74,6 +80,7 @@ fn main() {
                 format!("-DEXEC_ELF=\"{}\"", exec.display()),
                 format!("-DWX_EXEC_ELF=\"{}\"", exec_wx.display()),
             ],
+            "rustprobe" => vec![format!("-DRUST_ELF=\"{}\"", rust_hello.display())],
             _ => Vec::new(),
         };
         build_user_image(&cc, &manifest, &out, name, &extra);
@@ -171,7 +178,28 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/fds_child.S");
     println!("cargo:rerun-if-changed=../user/exec_elf.S");
     println!("cargo:rerun-if-changed=../user/execprobe.S");
+    println!("cargo:rerun-if-changed=../user/rustprobe.S");
     println!("cargo:rerun-if-changed=kernel.ld");
+}
+
+/// Copy the Rust user ELF built by the Makefile into `OUT_DIR` for
+/// `include_bytes!`. The path is passed explicitly so this script never runs
+/// cargo while the kernel's cargo holds the workspace lock.
+fn copy_rust_user_elf(manifest: &std::path::Path, out: &std::path::Path) -> PathBuf {
+    let source = env::var_os("XERO_RUST_HELLO_ELF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest.join("../build/rust_hello.elf"));
+    assert!(
+        source.is_file(),
+        "missing Rust user ELF {}; run `make build` (or build user/ first)",
+        source.display()
+    );
+
+    let dest = out.join("rust_hello.elf");
+    fs::copy(&source, &dest).expect("failed to copy the Rust user ELF");
+    println!("cargo:rerun-if-env-changed=XERO_RUST_HELLO_ELF");
+    println!("cargo:rerun-if-changed={}", source.display());
+    dest
 }
 
 /// Assemble and link `user/<name>.S` into a flat binary at 0x400000, then copy
