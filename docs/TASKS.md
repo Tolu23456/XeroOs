@@ -18,12 +18,13 @@ Rules:
 | ID | Slice | Milestone | Owned paths | Verification |
 |----|-------|-----------|-------------|--------------|
 | T1 | `xpm` bundle format and host CLI | M9/M10 packaging | `tools/xpm/**`, `docs/adr/0044-package-bundles.md`, `docs/packaging.md` | merged in `c15e0d6` |
-| T2 | Filesystem server RPC protocol | M9 | `docs/adr/0050-fs-server-rpc.md`, `docs/rpc/fs.md` | docs only |
+| T2 | Filesystem server RPC protocol | M9 | `docs/adr/0050-fs-server-rpc.md`, `docs/rpc/fs.md` | merged in `33bc826` |
 | T3 | Linux ABI coverage map | M10/M11 | `docs/linux-abi.md`, `docs/adr/0051-linux-personality.md` | docs only |
 
-T1 is complete; see the merged commit. T2 is the recommended next handoff: the
-M9 server split needs a protocol before any code, and the design paths cannot
-conflict with the kernel work.
+T1 and T2 are complete; see the merged commits. T3 is the recommended next
+handoff if M11 stays in scope. Otherwise the next parallel slice is the host
+side of the M9 package store under `tools/xpm`, which now has a protocol for
+identity, rename, and enumeration to build against.
 
 The three tasks do not overlap each other or the kernel. T1 is the recommended
 first handoff because it is real code and needs no QEMU.
