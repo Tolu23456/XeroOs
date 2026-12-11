@@ -201,5 +201,18 @@ closes the kill path (ADR-0038). Still open for M7: a service registry with
 restart policy limits, and mounting the first long-running service in the
 namespace.
 
+M10's first stage (B1) is complete: a bounded ELF64 static loader.
+`SYS_SPAWN_ELF` (40) validates and copies the user image into a kernel buffer
+and accepts only ELF64 `ET_EXEC`/`EM_X86_64` with bounded `PT_LOAD` segments.
+Each segment is mapped into a fresh job-charged domain with exactly its header
+rights, `p_filesz` is copied, and the `.bss` tail is zeroed; a `PF_W | PF_X`
+segment is refused with `EACCES` before a frame is allocated, and every
+malformed field with `EINVAL`. The child gets a two-page NX stack and starts at
+`e_entry`, with a process handle installed in the parent. The ring-3 `elfprobe`
+embeds a real static binary, requires status 0 and a zero `.bss`, and proves the
+loader refuses truncated and garbage headers and a writable-executable variant.
+The monitor reports `elf    : ok (entry, w^x, bad header)`. B2 (edit/fork) has
+not started. See [ADR-0040](adr/0040-elf-loader.md).
+
 After M12: SMP scaling, interrupt remapping, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.

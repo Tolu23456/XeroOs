@@ -566,6 +566,38 @@ the console control/multiport queues.
   self-test routes a vector and uses a self-IPI to wake a blocked waiter; the
   ring-3 `mmio` probe does the same through its device grant.
 
+## ELF loading (M10)
+
+- **Syscall:** `SYS_SPAWN_ELF` is 40. `rdi` is the image pointer, `rsi` the
+  byte length, and `rdx` a job handle (0 selects the caller's job, otherwise
+  `SPAWN` is required). The kernel copies the range with `copy_from_user` into
+  a bounded buffer and parses the kernel copy; no user pointer is dereferenced.
+- **Accepted image:** ELF64, little-endian, `ET_EXEC`, `EM_X86_64`, 1–16
+  program headers, at most 8 `PT_LOAD` segments, and at most 64 mapped pages
+  including `.bss`. The file is capped at 64 KiB, the same `MAX_IMAGE_BYTES` as
+  the flat spawn path. File ranges must be inside the image, page-congruent,
+  and `p_filesz <= p_memsz`; segment page ranges must not overlap.
+- **Rights:** each segment is mapped with exactly its header rights. x86 has no
+  per-page read bit, so `PF_R` is required; `PF_W` selects a writable mapping;
+  a segment without `PF_X` is mapped `NX`. A `PF_W | PF_X` segment is refused
+  with `EACCES` before any frame is allocated. The loader cannot upgrade a
+  read-only or non-executable segment.
+- **Layout:** the loader copies `p_filesz` bytes into fresh frames and zeroes
+  the `p_memsz - p_filesz` tail through the direct map. `e_entry` must lie in
+  an executable segment. A two-page NX stack is mapped just below `USER_TOP`,
+  and the child enters ring 3 at `e_entry` with that stack.
+- **Lifecycle:** the child domain is created with `Domain::with_job`, charged
+  to the selected job. A killed job returns `EKILLED`; a full handle table or a
+  frame-allocation failure returns `ENOMEM` and does not leave a live child.
+- **Proof:** the ring-3 `elfprobe` loads a real linked payload built by
+  `kernel/build.rs`, requires status 0, and the payload proves its `.bss` is
+  zero and writes through `SYS_WRITE`. The probe also requires `EINVAL` for a
+  truncated and a garbage header, and `EACCES` for the same image with its
+  executable `PT_LOAD` marked writable. The monitor reports
+  `elf    : ok (entry, w^x, bad header)`.
+- **Deferred:** `PT_INTERP`/`ld.so`, PIE and relocations, `PT_GNU_STACK`,
+  program arguments, and file-backed demand paging. See ADR-0040.
+
 ## Jobs, budgets, and kill (ADR-0038)
 
 - **Attribution:** every `Domain` is constructed with exactly one `Arc<Job>`,

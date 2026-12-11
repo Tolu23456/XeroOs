@@ -321,6 +321,22 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         );
     }
 
+    // A ring-3 probe loads a real ELF64 executable, waits for status 0, and
+    // requires the loader to refuse a bad header and a writable-executable
+    // segment. The payload checks its own zeroed BSS before it exits.
+    let elf_start = time::ticks();
+    while !crate::sys::elf_finished() && time::ticks().wrapping_sub(elf_start) < 400 {
+        core::hint::spin_loop();
+    }
+    if crate::sys::elf_ok() {
+        println!("    elf    : ok (entry, w^x, bad header)");
+    } else {
+        println!(
+            "    elf    : FAIL (done={})",
+            crate::sys::elf_finished()
+        );
+    }
+
     // One user domain must be able to send to another through a capability.
     let ipc_start = time::ticks();
     while !crate::sys::ipc_done() && time::ticks().wrapping_sub(ipc_start) < 50 {
