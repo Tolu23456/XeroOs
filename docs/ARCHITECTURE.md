@@ -790,8 +790,10 @@ validates its destination before it moves the offset, and both the directory
 size and the file size are bounded so a ring-3 loop cannot grow the kernel heap
 without limit. A per-domain namespace binds a subtree under a name and resolves
 it to a fresh handle, so the mount view is a name-to-capability table inside the
-domain rather than a kernel path table. The storage is still in the kernel; the
-server split, `unlink`, `mmap`, descriptor inheritance, and a block-backed
+domain rather than a kernel path table. Unlinking a file drops the name while an
+open description keeps the bytes alive; a directory needs a recursive policy
+that does not exist yet, so it is refused. The storage is still in the kernel;
+the server split, `rename`, `mmap`, descriptor inheritance, and a block-backed
 filesystem are the rest of M9.
 
 ## Efficiency targets

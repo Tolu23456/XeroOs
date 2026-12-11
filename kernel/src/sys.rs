@@ -105,6 +105,9 @@ pub const SYS_SEEK: u64 = 28;
 /// Create a file: `rdi` directory handle, `rsi` name pointer, `rdx` length.
 /// Returns a read-write file handle.
 pub const SYS_CREATE: u64 = 29;
+/// Remove a file name: `rdi` directory handle, `rsi` name pointer, `rdx`
+/// length. An open description keeps the file alive.
+pub const SYS_UNLINK: u64 = 30;
 
 /// Largest memory object, in pages (4 MiB), so one request cannot exhaust the
 /// allocator.
@@ -1582,6 +1585,27 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                                 }
                                 Err(code) => code,
                             },
+                            Err(code) => code,
+                        },
+                        Err(code) => code,
+                    },
+                    None => EBADF,
+                },
+                Err(code) => code,
+            };
+        }
+        SYS_UNLINK => {
+            let domain = current_domain();
+            let mut name = [0u8; crate::fs::NAME_MAX];
+            frame.rax = match domain.cap(frame.rdi, Rights::CREATE) {
+                Ok(cap) => match cap.object.dir() {
+                    Some(dir) => match crate::user::copy_from_user(
+                        frame.rsi as usize,
+                        frame.rdx as usize,
+                        &mut name,
+                    ) {
+                        Ok(len) => match dir.unlink(&name[..len]) {
+                            Ok(()) => 0,
                             Err(code) => code,
                         },
                         Err(code) => code,

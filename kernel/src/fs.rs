@@ -188,6 +188,31 @@ impl Dir {
         entries.push(node.clone());
         Ok(node)
     }
+
+    /// Remove a name from this directory.
+    ///
+    /// Only files are removable; a directory would need a recursive policy that
+    /// does not exist yet. An open description keeps the node and its bytes
+    /// alive after the name is gone, which is the POSIX unlink property.
+    pub fn unlink(&self, name: &[u8]) -> Result<(), u64> {
+        if name.is_empty() || name.len() > NAME_MAX {
+            return Err(EINVAL);
+        }
+        if name.contains(&b'/') || name == b"." || name == b".." {
+            return Err(EINVAL);
+        }
+        let entries = self.node.entries().ok_or(EINVAL)?;
+        let mut entries = entries.lock();
+        let index = entries
+            .iter()
+            .position(|node| node.has_name(name))
+            .ok_or(ENOENT)?;
+        if entries[index].is_dir() {
+            return Err(EACCES);
+        }
+        entries.remove(index);
+        Ok(())
+    }
 }
 
 /// An open file description.
@@ -286,6 +311,7 @@ pub fn seed() -> (Arc<Node>, Arc<Node>) {
     let docs = base.add_dir(b"docs");
     docs.add_file(b"readme", b"xero tmpfs\n", false);
     let tmp = root.add_dir(b"tmp");
+    tmp.add_dir(b"keep");
     (base, tmp)
 }
 
@@ -343,6 +369,23 @@ pub fn self_test() {
     assert!(
         Dir::new(base.resolve(b"hello").unwrap()).is_none(),
         "fs: file as directory"
+    );
+
+    // Unlink drops the name, but an open description keeps the bytes alive.
+    let gone = tmp.create(b"gone").expect("fs: create gone");
+    let gone = File::open(gone, true).expect("fs: open gone");
+    assert_eq!(gone.write(b"abc"), Ok(3), "fs: write gone");
+    assert_eq!(tmp.unlink(b"gone"), Ok(()), "fs: unlink");
+    assert_eq!(tmp.resolve(b"gone").err(), Some(ENOENT), "fs: gone");
+    assert_eq!(gone.seek(0, 0), Ok(0), "fs: gone rewind");
+    assert_eq!(gone.read(&mut small), 3, "fs: gone read");
+    assert_eq!(&small[..3], b"abc", "fs: gone contents");
+    assert_eq!(tmp.unlink(b"gone").err(), Some(ENOENT), "fs: unlink twice");
+    assert_eq!(tmp.unlink(b"..").err(), Some(EINVAL), "fs: unlink dotdot");
+    assert_eq!(
+        base.unlink(b"docs").err(),
+        Some(EACCES),
+        "fs: unlink directory"
     );
 
     println!("  fs              : ok (tmpfs, containment, read-only)");

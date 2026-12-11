@@ -90,6 +90,7 @@ first, so the object lock is never held while touching user memory.
 | 27 | `SYS_FILE_WRITE` | `rdi` file handle, `rsi` source, `rdx` length | bytes written |
 | 28 | `SYS_SEEK` | `rdi` file handle, `rsi` signed offset, `rdx` whence | new offset |
 | 29 | `SYS_CREATE` | `rdi` dir handle, `rsi` name, `rdx` length | read-write file handle |
+| 30 | `SYS_UNLINK` | `rdi` dir handle, `rsi` name, `rdx` length | 0, `ENOENT`, `EACCES`, `EINVAL` |
 
 ## Proof
 
@@ -111,7 +112,10 @@ subtree and a writable `tmp` subtree. Stage by stage it proves:
 11. a per-domain namespace binds the subtree under a name, `SYS_LOOKUP`
     resolves it to a fresh handle, and that handle opens the same file. The
     mount view is therefore names-to-capabilities inside a domain, not a kernel
-    path table.
+    path table;
+12. `SYS_UNLINK` removes a name while the open description still reads the
+    bytes it wrote, a second unlink returns `ENOENT`, and a directory is
+    refused with `EACCES`.
 
 The monitor prints `files : ok (tmpfs, containment, read-only)` and the boot
 test asserts on it. `fs::self_test` additionally checks the kernel-side object

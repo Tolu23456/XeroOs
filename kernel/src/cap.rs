@@ -60,7 +60,7 @@ impl Rights {
     pub const SPAWN: Self = Self(1 << 11);
     /// May freeze, thaw, or kill a `Job` and its descendants.
     pub const KILL: Self = Self(1 << 12);
-    /// May create a name in a `Dir`.
+    /// May create or remove a name in a `Dir`.
     pub const CREATE: Self = Self(1 << 13);
 
     /// No rights. Useful for a liveness check on an existing handle.

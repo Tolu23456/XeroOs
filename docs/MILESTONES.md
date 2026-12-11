@@ -33,9 +33,10 @@ read-only handle cannot be written. The ring-3 `files` probe proves open, read,
 EOF, seek, short read, create, `EEXIST`, `ENOENT`, containment, the read-only
 rules, and `EBADF` after close, while a sibling subtree is unnameable. A
 per-domain namespace then binds the subtree under a name and resolves a fresh
-handle, so the mount view is names-to-capabilities. Still
+handle, so the mount view is names-to-capabilities; unlinking a file leaves an
+open description readable, and a directory is refused. Still
 open for M9: the filesystem as a restarted ring-3 server, the RPC wire protocol,
-`unlink`/`rename`, a per-domain mount view, `mmap` of files, descriptor
+`rename`, a per-domain mount view, `mmap` of files, descriptor
 inheritance across `SYS_SPAWN_IN`, and a block-backed filesystem.
 
 M8 is complete: device vectors `0x50..=0x5F` route through an `IrqLine`

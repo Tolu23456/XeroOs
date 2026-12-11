@@ -19,6 +19,8 @@
  *   - closing a handle invalidates it (`EBADF`);
  *   - the read-only subtree has no CREATE right, so it cannot be grown even
  *     though its files are reachable;
+ *   - `SYS_UNLINK` removes a name while an open description keeps its bytes,
+ *     and a directory is not removable;
  *   - a per-domain namespace binds the subtree under a name and resolves a
  *     fresh handle that still opens the file, proving the mount view is
  *     names-to-handles rather than a kernel path table.
@@ -262,13 +264,81 @@ _start:
     cmp rax, -4                 /* EACCES */
     jne fail13
 
-    /* 14. a namespace resolves a name back to the same subtree, and the
+    /* 14. unlink removes a name, an open description survives it, and a
+     * directory is not removable. */
+    mov rdi, r12
+    lea rsi, [rip + gone_name]
+    mov edx, gone_name_end - gone_name
+    mov eax, 29                 /* SYS_CREATE */
+    syscall
+    test rax, rax
+    jle fail14
+    mov r13, rax
+
+    mov rdi, r13
+    lea rsi, [rip + abc_text]
+    mov edx, abc_text_end - abc_text
+    mov eax, 27
+    syscall
+    cmp rax, abc_text_end - abc_text
+    jne fail14
+
+    mov rdi, r13
+    xor esi, esi
+    xor edx, edx
+    mov eax, 28
+    syscall
+    test rax, rax
+    jne fail14
+
+    mov rdi, r12
+    lea rsi, [rip + gone_name]
+    mov edx, gone_name_end - gone_name
+    mov eax, 30                 /* SYS_UNLINK */
+    syscall
+    test rax, rax
+    jne fail14
+
+    /* The open description still reads the bytes it wrote. */
+    mov rdi, r13
+    lea rsi, [rsp]
+    mov edx, 3
+    mov eax, 26
+    syscall
+    cmp rax, 3
+    jne fail14
+    lea rdi, [rsp]
+    lea rsi, [rip + abc_text]
+    mov ecx, 3
+    repe cmpsb
+    jne fail14
+
+    /* ...but the name no longer resolves. */
+    mov rdi, r12
+    lea rsi, [rip + gone_name]
+    mov edx, gone_name_end - gone_name
+    mov r10d, 1
+    mov eax, 25
+    syscall
+    cmp rax, -7                 /* ENOENT */
+    jne fail14
+
+    /* A directory is not removable without a recursive policy. */
+    mov rdi, r12
+    lea rsi, [rip + keep_name]
+    mov edx, keep_name_end - keep_name
+    mov eax, 30
+    syscall
+    cmp rax, -4                 /* EACCES */
+    jne fail14
+
+    /* 15. a namespace resolves a name back to the same subtree, and the
      * resolved handle opens a file inside it. This is the mount view: names
      * live in a per-domain namespace object, never in the kernel. */
     mov eax, 11                 /* SYS_NAMESPACE_CREATE */
     syscall
     test rax, rax
-    jle fail14
+    jle fail15
     mov r13, rax
     mov rdi, r13
     lea rsi, [rip + mount_name]
@@ -277,7 +347,7 @@ _start:
     mov eax, 12                 /* SYS_BIND */
     syscall
     test rax, rax
-    jne fail14
+    jne fail15
 
     mov rdi, r13
     lea rsi, [rip + mount_name]
@@ -285,7 +355,7 @@ _start:
     mov eax, 13                 /* SYS_LOOKUP */
     syscall
     test rax, rax
-    jle fail14
+    jle fail15
     mov r13, rax
 
     mov rdi, r13
@@ -295,7 +365,7 @@ _start:
     mov eax, 25
     syscall
     test rax, rax
-    jle fail14
+    jle fail15
     mov r13, rax
 
     mov rdi, r13
@@ -304,12 +374,12 @@ _start:
     mov eax, 26
     syscall
     cmp rax, hello_text_end - hello_text
-    jne fail14
+    jne fail15
     lea rdi, [rsp]
     lea rsi, [rip + hello_text]
     mov ecx, hello_text_end - hello_text
     repe cmpsb
-    jne fail14
+    jne fail15
 
     lea rdi, [rip + ok_text]
     mov esi, ok_text_end - ok_text
@@ -360,6 +430,9 @@ fail13:
     jmp fail
 fail14:
     mov bl, 'e'
+    jmp fail
+fail15:
+    mov bl, 'f'
 fail:
     mov byte ptr [rsp + 56], bl
     mov byte ptr [rsp + 57], 10
@@ -403,6 +476,12 @@ new_name_end:
 mount_name:
     .ascii "mount"
 mount_name_end:
+gone_name:
+    .ascii "gone"
+gone_name_end:
+keep_name:
+    .ascii "keep"
+keep_name_end:
 hello_text:
     .ascii "hello from tmpfs\n"
 hello_text_end:
