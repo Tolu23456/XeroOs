@@ -12,6 +12,13 @@ pub const MAX_ENTRIES: usize = 4096;
 pub const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
+/// Worst-case bytes one record can add on top of its data: path length, mode,
+/// data length, and the stored hash.
+const MAX_RECORD_OVERHEAD: u64 = 4 + MAX_PATH_BYTES as u64 + 1 + 8 + 32;
+/// Upper bound on a bundle file, so decoding cannot be made to read an
+/// arbitrarily large input into memory before the record bounds apply.
+const MAX_BUNDLE_BYTES: u64 =
+    MAX_TOTAL_BYTES + MAX_ENTRIES as u64 * MAX_RECORD_OVERHEAD + MAX_MANIFEST_BYTES as u64 + 16;
 
 #[derive(Debug, Clone)]
 struct XpmError(String);
@@ -426,6 +433,12 @@ fn root_hash(records: &[Record]) -> Result<[u8; 32], XpmError> {
 }
 
 fn decode_bundle(path: &Path) -> Result<Bundle, XpmError> {
+    let metadata = fs::metadata(path)?;
+    if metadata.len() > MAX_BUNDLE_BYTES {
+        return Err(XpmError::new(format!(
+            "bundle exceeds size limit of {MAX_BUNDLE_BYTES} bytes"
+        )));
+    }
     let bytes = fs::read(path)?;
     let mut cursor = Cursor::new(&bytes);
     if cursor.take(4)? != MAGIC {
@@ -741,6 +754,22 @@ mod tests {
         fs::write(&out, &hash_corrupt).unwrap();
         let decoded = decode_bundle(&out).unwrap();
         assert!(verify_records(&decoded).is_err());
+        cleanup(&dir, &out);
+    }
+    #[test]
+    fn duplicate_record_refused() {
+        let (dir, out) = fixture("duplicate");
+        let mut bundle = collect_bundle(&dir).unwrap();
+        let file = bundle
+            .records
+            .iter()
+            .find(|record| record.mode == MODE_FILE)
+            .unwrap()
+            .clone();
+        bundle.records.push(file);
+        let bytes = encode_bundle(&bundle).unwrap();
+        fs::write(&out, &bytes).unwrap();
+        assert!(decode_bundle(&out).is_err());
         cleanup(&dir, &out);
     }
     #[test]
