@@ -75,6 +75,14 @@ handle. A ring-3 probe proves open, read, EOF, seek, short read, create,
 `EEXIST`, `ENOENT`, containment, the read-only rules, and `EBADF` after close,
 while a sibling subtree is unnameable. See ADR-0039.
 
+M10 has begun with a real ELF64 loader. `SYS_SPAWN_ELF` validates a static
+`ET_EXEC` image, maps each `PT_LOAD` segment with exactly its header rights,
+copies the file bytes, zeroes the `.bss` tail, and starts the child at
+`e_entry`. A writable-executable segment is refused with `EACCES` before any
+frame is allocated, and malformed headers are refused with `EINVAL`. The
+ring-3 probe runs a real linked binary, requires status 0 and a zeroed BSS, and
+proves both refusals. See ADR-0040.
+
 M8 is complete with interrupt routing: device vectors are delivered to an
 `IrqLine`, `SYS_IRQ_WAIT` blocks a driver on the line, and the I/O APIC is mapped
 and programmed. ACPI discovery parses the RSDP, RSDT/XSDT, and MADT, so SMP

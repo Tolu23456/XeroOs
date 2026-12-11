@@ -1,0 +1,310 @@
+//! A bounded ELF64 static-executable loader.
+//!
+//! The loader accepts only what it can check: a canonical ELF64, little-endian,
+//! `ET_EXEC`, `EM_X86_64` image with a small number of `PT_LOAD` segments. It
+//! rejects everything else with `EINVAL`, and it rejects a segment that asks
+//! to be writable and executable with `EACCES`. W^X is a kernel-enforced rule,
+//! so the refusal happens here, before a frame is mapped, not in a user-space
+//! policy layer that an image could ignore.
+//!
+//! There is no interpreter, no relocation, and no PIE support. The smallest
+//! useful ABI is a fixed entry point and `PT_LOAD`: the kernel maps each
+//! segment with exactly the rights the header requests (read, write, execute),
+//! copies `p_filesz` bytes, and zeroes the `p_memsz` tail. A later milestone
+//! can add `PT_INTERP`, `PT_GNU_STACK`, and relocations without changing this
+//! parser's shape.
+//!
+//! The parser works on a kernel copy of the image. It never dereferences a user
+//! pointer; `sys::spawn_elf` validates and copies the range first.
+
+use alloc::vec::Vec;
+
+use crate::cap::EACCES;
+use crate::domain::Domain;
+use crate::memory::{phys_to_virt, NX, WRITABLE};
+use crate::user::{EINVAL, USER_TOP};
+
+/// ELF identification indices.
+const EI_CLASS: usize = 4;
+const EI_DATA: usize = 5;
+const EI_VERSION: usize = 6;
+const EI_OSABI: usize = 7;
+
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const EV_CURRENT: u8 = 1;
+const ELFOSABI_SYSV: u8 = 0;
+
+const ET_EXEC: u16 = 2;
+const EM_X86_64: u16 = 62;
+const PT_LOAD: u32 = 1;
+
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+
+const EHDR_SIZE: usize = 64;
+const PHDR_SIZE: usize = 56;
+/// Program headers accepted in one image. A static executable needs a small
+/// handful; the cap keeps the parser's work bounded.
+const MAX_PHDRS: usize = 16;
+/// Segments accepted after ignoring non-`PT_LOAD` headers.
+const MAX_SEGMENTS: usize = 8;
+/// Pages one image may map, including its `.bss`. The file itself is capped at
+/// `sys::MAX_IMAGE_BYTES` (64 KiB), so this adds a bounded BSS allowance.
+const MAX_IMAGE_PAGES: usize = 64;
+
+/// The child's two-page, non-executable stack. It sits just below `USER_TOP`,
+/// out of the way of the usual `0x400000`-based static link address.
+pub const STACK_PAGES: usize = 2;
+pub const STACK_TOP: usize = USER_TOP - 0x1000;
+pub const STACK_BASE: usize = STACK_TOP - STACK_PAGES * 0x1000;
+
+/// One validated `PT_LOAD` segment.
+struct Segment {
+    vaddr: usize,
+    offset: usize,
+    filesz: usize,
+    memsz: usize,
+    flags: u32,
+    /// Page-aligned mapping range.
+    start: usize,
+    end: usize,
+}
+
+impl Segment {
+    fn pages(&self) -> usize {
+        (self.end - self.start) / 0x1000
+    }
+}
+
+/// A parsed image: an entry point and its loadable segments.
+pub struct Image {
+    pub entry: usize,
+    segments: Vec<Segment>,
+}
+
+fn read_u16(image: &[u8], at: usize) -> Option<u16> {
+    let bytes = image.get(at..at + 2)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_u32(image: &[u8], at: usize) -> Option<u32> {
+    let bytes = image.get(at..at + 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_u64(image: &[u8], at: usize) -> Option<u64> {
+    let mut word = [0u8; 8];
+    word.copy_from_slice(image.get(at..at + 8)?);
+    Some(u64::from_le_bytes(word))
+}
+
+fn to_usize(value: u64) -> Result<usize, u64> {
+    usize::try_from(value).map_err(|_| EINVAL)
+}
+
+/// Parse and validate an ELF64 image without touching a domain.
+///
+/// Rejection is total: no partially checked image leaves this function. `EACCES`
+/// is reserved for the one policy rule (a writable-executable segment); every
+/// malformed field is `EINVAL`.
+pub fn parse(image: &[u8]) -> Result<Image, u64> {
+    if image.len() < EHDR_SIZE || image.len() > crate::sys::MAX_IMAGE_BYTES {
+        return Err(EINVAL);
+    }
+    if image[0..4] != [0x7F, b'E', b'L', b'F'] {
+        return Err(EINVAL);
+    }
+    if image[EI_CLASS] != ELFCLASS64
+        || image[EI_DATA] != ELFDATA2LSB
+        || image[EI_VERSION] != EV_CURRENT
+        || image[EI_OSABI] != ELFOSABI_SYSV
+    {
+        return Err(EINVAL);
+    }
+    if read_u16(image, 16) != Some(ET_EXEC)
+        || read_u16(image, 18) != Some(EM_X86_64)
+        || read_u32(image, 20) != Some(1)
+        || read_u16(image, 52) != Some(EHDR_SIZE as u16)
+        || read_u16(image, 54) != Some(PHDR_SIZE as u16)
+    {
+        return Err(EINVAL);
+    }
+
+    let entry = to_usize(read_u64(image, 24).ok_or(EINVAL)?)?;
+    let phoff = to_usize(read_u64(image, 32).ok_or(EINVAL)?)?;
+    let phnum = read_u16(image, 56).ok_or(EINVAL)? as usize;
+    if phnum == 0 || phnum > MAX_PHDRS || phoff < EHDR_SIZE {
+        return Err(EINVAL);
+    }
+    let ph_end = phoff
+        .checked_add(phnum.checked_mul(PHDR_SIZE).ok_or(EINVAL)?)
+        .ok_or(EINVAL)?;
+    if ph_end > image.len() {
+        return Err(EINVAL);
+    }
+
+    let mut segments: Vec<Segment> = Vec::with_capacity(MAX_SEGMENTS);
+    let mut mapped_pages = 0usize;
+    for index in 0..phnum {
+        let header = phoff + index * PHDR_SIZE;
+        if read_u32(image, header) != Some(PT_LOAD) {
+            continue;
+        }
+        if segments.len() == MAX_SEGMENTS {
+            return Err(EINVAL);
+        }
+
+        let flags = read_u32(image, header + 4).ok_or(EINVAL)?;
+        let offset = to_usize(read_u64(image, header + 8).ok_or(EINVAL)?)?;
+        let vaddr = to_usize(read_u64(image, header + 16).ok_or(EINVAL)?)?;
+        let filesz = to_usize(read_u64(image, header + 32).ok_or(EINVAL)?)?;
+        let memsz = to_usize(read_u64(image, header + 40).ok_or(EINVAL)?)?;
+        let align = to_usize(read_u64(image, header + 48).ok_or(EINVAL)?)?;
+
+        // A LOAD segment is readable by definition; x86 has no per-page read
+        // bit, so requiring `PF_R` keeps the mapping honest.
+        if flags & PF_R == 0 {
+            return Err(EINVAL);
+        }
+        // W^X is policy, not a linker suggestion.
+        if flags & PF_W != 0 && flags & PF_X != 0 {
+            return Err(EACCES);
+        }
+        if memsz == 0 || filesz > memsz {
+            return Err(EINVAL);
+        }
+        if align > 1 && !align.is_power_of_two() {
+            return Err(EINVAL);
+        }
+        if align > 1 && vaddr % align != offset % align {
+            return Err(EINVAL);
+        }
+        // Congruence lets the loader copy file bytes at their in-page offset.
+        // Without it the virtual and file layouts disagree.
+        if vaddr & 0xFFF != offset & 0xFFF || offset < vaddr & 0xFFF {
+            return Err(EINVAL);
+        }
+        if offset.checked_add(filesz).ok_or(EINVAL)? > image.len() {
+            return Err(EINVAL);
+        }
+
+        let in_page = vaddr & 0xFFF;
+        let pages = in_page
+            .checked_add(memsz)
+            .ok_or(EINVAL)?
+            .div_ceil(0x1000);
+        if pages > MAX_IMAGE_PAGES {
+            return Err(EINVAL);
+        }
+        let start = vaddr & !0xFFF;
+        let end = start
+            .checked_add(pages.checked_mul(0x1000).ok_or(EINVAL)?)
+            .ok_or(EINVAL)?;
+        if start < 0x1000 || end > USER_TOP {
+            return Err(EINVAL);
+        }
+        if start < STACK_TOP && end > STACK_BASE {
+            return Err(EINVAL);
+        }
+        mapped_pages = mapped_pages.checked_add(pages).ok_or(EINVAL)?;
+        if mapped_pages > MAX_IMAGE_PAGES {
+            return Err(EINVAL);
+        }
+        // Two segments with different rights cannot share a page in a
+        // one-level loader. Refusing the overlap keeps every mapping exact.
+        if segments
+            .iter()
+            .any(|segment| start < segment.end && segment.start < end)
+        {
+            return Err(EINVAL);
+        }
+
+        segments.push(Segment {
+            vaddr,
+            offset,
+            filesz,
+            memsz,
+            flags,
+            start,
+            end,
+        });
+    }
+
+    if segments.is_empty() {
+        return Err(EINVAL);
+    }
+    let entry_ok = segments.iter().any(|segment| {
+        segment.flags & PF_X != 0
+            && entry >= segment.vaddr
+            && entry < segment.vaddr.saturating_add(segment.memsz)
+    });
+    if !entry_ok {
+        return Err(EINVAL);
+    }
+
+    Ok(Image { entry, segments })
+}
+
+/// Map a parsed image into `domain` with a fresh stack.
+///
+/// Returns false only when a frame or page table cannot be allocated. The image
+/// was validated by `parse`, so no malformed field can reach this function.
+pub fn map(domain: &Domain, image: &[u8], parsed: &Image) -> bool {
+    for segment in &parsed.segments {
+        let in_page = segment.vaddr & 0xFFF;
+        let mut flags = 0;
+        if segment.flags & PF_W != 0 {
+            flags |= WRITABLE;
+        }
+        if segment.flags & PF_X == 0 {
+            flags |= NX;
+        }
+        let Some(frames) = domain.map_region(segment.start, segment.pages(), flags, true) else {
+            return false;
+        };
+
+        let file_start = in_page;
+        let file_end = in_page + segment.filesz;
+        let mem_end = in_page + segment.memsz;
+        for (index, &frame) in frames.iter().enumerate() {
+            let page_start = index * 0x1000;
+            let page_end = page_start + 0x1000;
+            // SAFETY: `frame` belongs to this domain and is reachable through
+            // the direct map while the kernel runs on the full root.
+            let dst = phys_to_virt(frame) as *mut u8;
+            let copy_start = file_start.max(page_start);
+            let copy_end = file_end.min(page_end);
+            if copy_start < copy_end {
+                // SAFETY: `parse` proved the source range is inside `image`,
+                // and the destination lies inside this frame.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        image.as_ptr().add(segment.offset + copy_start - file_start),
+                        dst.add(copy_start - page_start),
+                        copy_end - copy_start,
+                    );
+                }
+            }
+            // The allocator zeroes frames, but zero the `.bss` tail explicitly:
+            // the loader's contract must not depend on that allocator detail.
+            let zero_start = file_end.max(page_start);
+            let zero_end = mem_end.min(page_end);
+            if zero_start < zero_end {
+                // SAFETY: the range is inside this frame and within `memsz`.
+                unsafe {
+                    core::ptr::write_bytes(
+                        dst.add(zero_start - page_start),
+                        0,
+                        zero_end - zero_start,
+                    );
+                }
+            }
+        }
+    }
+
+    domain
+        .map_region(STACK_BASE, STACK_PAGES, WRITABLE | NX, true)
+        .is_some()
+}

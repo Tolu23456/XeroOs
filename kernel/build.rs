@@ -26,6 +26,14 @@ fn main() {
     // handed to the assembler as an absolute path.
     build_user_image(&cc, &manifest, &out, "bomb", &[]);
     build_user_image(&cc, &manifest, &out, "exit", &[]);
+    // The ELF loader needs a real ELF64 executable, not a flat image. The probe
+    // embeds this one, plus a copy whose executable LOAD segment is also
+    // marked writable, to prove the kernel's W^X refusal.
+    let hello = link_user_elf(&cc, &manifest, &out, "hello_elf", &[]);
+    let wx = out.join("hello_elf_wx.elf");
+    let hello_bytes = fs::read(&hello).expect("read hello ELF");
+    fs::write(&wx, mark_segment_writable(&hello_bytes)).expect("failed to write the W^X ELF");
+
     for name in [
         "init",
         "ipc_server",
@@ -39,14 +47,18 @@ fn main() {
         "virtio_block",
         "jobs",
         "files",
+        "elfprobe",
     ] {
-        let extra = if name == "jobs" {
-            vec![
+        let extra = match name {
+            "jobs" => vec![
                 format!("-DBOMB_BIN=\"{}\"", out.join("bomb.bin").display()),
                 format!("-DEXIT_BIN=\"{}\"", out.join("exit.bin").display()),
-            ]
-        } else {
-            Vec::new()
+            ],
+            "elfprobe" => vec![
+                format!("-DELF_BIN=\"{}\"", hello.display()),
+                format!("-DWX_ELF_BIN=\"{}\"", wx.display()),
+            ],
+            _ => Vec::new(),
         };
         build_user_image(&cc, &manifest, &out, name, &extra);
     }
@@ -138,6 +150,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/exit.S");
     println!("cargo:rerun-if-changed=../user/jobs.S");
     println!("cargo:rerun-if-changed=../user/files.S");
+    println!("cargo:rerun-if-changed=../user/hello_elf.S");
+    println!("cargo:rerun-if-changed=../user/elfprobe.S");
     println!("cargo:rerun-if-changed=kernel.ld");
 }
 
@@ -150,9 +164,32 @@ fn build_user_image(
     name: &str,
     extra: &[String],
 ) {
+    let elf = link_user_elf(cc, manifest, out, name, extra);
+    let bin = out.join(format!("{name}.bin"));
+
+    let objcopy = env::var("OBJCOPY").unwrap_or_else(|_| "objcopy".into());
+    let status = Command::new(objcopy)
+        .args([
+            "-O",
+            "binary",
+            elf.to_str().unwrap(),
+            bin.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap_or_else(|_| panic!("failed to spawn objcopy for user/{name}.elf"));
+    assert!(status.success(), "objcopy failed for user/{name}.elf");
+}
+
+/// Link `user/<name>.S` as a static non-PIE ELF at 0x400000 and return its path.
+fn link_user_elf(
+    cc: &str,
+    manifest: &std::path::Path,
+    out: &std::path::Path,
+    name: &str,
+    extra: &[String],
+) -> PathBuf {
     let src = manifest.join(format!("../user/{name}.S"));
     let elf = out.join(format!("{name}.elf"));
-    let bin = out.join(format!("{name}.bin"));
 
     let status = Command::new(cc)
         .args([
@@ -170,18 +207,28 @@ fn build_user_image(
         .status()
         .unwrap_or_else(|_| panic!("failed to spawn linker for user/{name}.S"));
     assert!(status.success(), "gcc failed to link user/{name}.S");
+    elf
+}
 
-    let objcopy = env::var("OBJCOPY").unwrap_or_else(|_| "objcopy".into());
-    let status = Command::new(objcopy)
-        .args([
-            "-O",
-            "binary",
-            elf.to_str().unwrap(),
-            bin.to_str().unwrap(),
-        ])
-        .status()
-        .unwrap_or_else(|_| panic!("failed to spawn objcopy for user/{name}.elf"));
-    assert!(status.success(), "objcopy failed for user/{name}.elf");
+/// Mark the first executable `PT_LOAD` segment writable, producing an image
+/// that is structurally valid except for the W^X violation the loader must
+/// refuse.
+fn mark_segment_writable(elf: &[u8]) -> Vec<u8> {
+    let mut bytes = elf.to_vec();
+    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    let phoff = word(0x20) as usize;
+    let phentsize = u16::from_le_bytes(bytes[0x36..0x38].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(bytes[0x38..0x3A].try_into().unwrap()) as usize;
+    for index in 0..phnum {
+        let header = phoff + index * phentsize;
+        let p_type = u32::from_le_bytes(bytes[header..header + 4].try_into().unwrap());
+        let flags = u32::from_le_bytes(bytes[header + 4..header + 8].try_into().unwrap());
+        if p_type == 1 && flags & 1 != 0 {
+            bytes[header + 4..header + 8].copy_from_slice(&(flags | 2).to_le_bytes());
+            return bytes;
+        }
+    }
+    panic!("hello ELF has no executable segment to mark writable");
 }
 
 fn assemble(cc: &str, src: &std::path::Path, obj: &std::path::Path, label: &str) {

@@ -18,6 +18,7 @@ mod console;
 mod cpu;
 mod device;
 mod domain;
+mod elf;
 mod fs;
 mod ipc;
 mod iommu;
@@ -366,6 +367,14 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         domain::Domain::with_address_space(16, "files", 64, 128).expect("files: address space"),
     );
     thread::spawn_in(files_domain, "files", sys::files, 0);
+
+    // ELF64 loader: a ring-3 probe loads a real static executable, requires
+    // status 0, and proves the loader rejects a bad header and a W^X segment.
+    let elf_domain = Arc::new(
+        domain::Domain::with_address_space(17, "elfprobe", 64, 128)
+            .expect("elfprobe: address space"),
+    );
+    thread::spawn_in(elf_domain, "elfprobe", sys::elfprobe, 0);
 
     // Two domains share one endpoint through different capabilities: the
     // server gets RECV, the client gets SEND. Neither can do the other's job.

@@ -109,11 +109,16 @@ pub const SYS_CREATE: u64 = 29;
 /// length. An open description keeps the file alive.
 pub const SYS_UNLINK: u64 = 30;
 
+/// Load a static ELF64 executable: `rdi` image pointer, `rsi` byte length,
+/// `rdx` job handle (0 selects the caller's job; otherwise requires SPAWN).
+/// Returns a process handle carrying WAIT|GRANT|CONTROL.
+pub const SYS_SPAWN_ELF: u64 = 40;
+
 /// Largest memory object, in pages (4 MiB), so one request cannot exhaust the
 /// allocator.
 const MAX_MEMORY_PAGES: usize = 1024;
-/// Largest process image accepted by `SYS_SPAWN` (64 KiB).
-const MAX_IMAGE_BYTES: usize = 64 * 1024;
+/// Largest process image accepted by `SYS_SPAWN` and `SYS_SPAWN_ELF` (64 KiB).
+pub(crate) const MAX_IMAGE_BYTES: usize = 64 * 1024;
 /// Frames a spawned service may hold before it must free something.
 const CHILD_SOFT_FRAMES: usize = 64;
 const CHILD_HARD_FRAMES: usize = 256;
@@ -146,6 +151,9 @@ static BLOCK_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/virtio_blo
 static JOBS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/jobs.bin"));
 /// Ring-3 tmpfs and path-containment probe.
 static FILES_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/files.bin"));
+
+/// Ring-3 ELF loader probe (embeds a real ELF64 payload plus a W^X variant).
+static ELF_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elfprobe.bin"));
 
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
@@ -230,6 +238,9 @@ static JOBS_DONE: AtomicBool = AtomicBool::new(false);
 static JOBS_FAILED: AtomicBool = AtomicBool::new(false);
 static FILES_DONE: AtomicBool = AtomicBool::new(false);
 static FILES_FAILED: AtomicBool = AtomicBool::new(false);
+
+static ELF_DONE: AtomicBool = AtomicBool::new(false);
+static ELF_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Magic word that identifies the block driver's layout page.
 pub const BLOCK_MAGIC: u64 = 0x004b_4c42_5452_4956; // "VIRTBLK"
@@ -658,6 +669,16 @@ pub fn files_finished() -> bool {
 /// Whether the files probe exited cleanly.
 pub fn files_ok() -> bool {
     FILES_DONE.load(Ordering::Acquire) && !FILES_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the ELF probe has reported, successfully or not.
+pub fn elf_finished() -> bool {
+    ELF_DONE.load(Ordering::Acquire) || ELF_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the ELF probe exited cleanly.
+pub fn elf_ok() -> bool {
+    ELF_DONE.load(Ordering::Acquire) && !ELF_FAILED.load(Ordering::Acquire)
 }
 
 /// Failure code the block driver recorded in the layout page, or zero.
@@ -1193,6 +1214,34 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 }
             };
         }
+        SYS_SPAWN_ELF => {
+            let len = frame.rsi as usize;
+            frame.rax = if len == 0 || len > MAX_IMAGE_BYTES {
+                EINVAL
+            } else {
+                let job = if frame.rdx == 0 {
+                    Ok(crate::thread::current_job())
+                } else {
+                    match current_domain().cap(frame.rdx, Rights::SPAWN) {
+                        Ok(cap) => cap.object.job().cloned().ok_or(EBADF),
+                        Err(code) => Err(code),
+                    }
+                };
+                match job {
+                    Err(code) => code,
+                    Ok(job) => {
+                        let mut image = alloc::vec![0u8; len];
+                        match crate::user::copy_from_user(frame.rdi as usize, len, &mut image) {
+                            Ok(_) => match spawn_elf(&image, job) {
+                                Ok(handle) => handle,
+                                Err(code) => code,
+                            },
+                            Err(code) => code,
+                        }
+                    }
+                }
+            };
+        }
         SYS_JOB_CREATE => {
             const JOB_NAME: usize = crate::job::JOB_NAME_MAX;
             let len = frame.rsi as usize;
@@ -1695,6 +1744,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         FILES_FAILED.store(true, Ordering::Release);
                     }
                 }
+                "elfprobe" => {
+                    ELF_DONE.store(true, Ordering::Release);
+                    if !success {
+                        ELF_FAILED.store(true, Ordering::Release);
+                    }
+                }
                 _ => {}
             }
             // Return to ring 0 instead of back to user. CS=0x08 makes the ISR
@@ -2042,6 +2097,59 @@ fn spawn_image(image: &[u8], job: Arc<crate::job::Job>) -> Result<u64, u64> {
     Ok(handle)
 }
 
+/// Create a child domain from a static ELF image, install its process handle,
+/// then start it at the image's entry point in ring 3.
+fn spawn_elf(image: &[u8], job: Arc<crate::job::Job>) -> Result<u64, u64> {
+    if job.killed() {
+        return Err(crate::job::EKILLED);
+    }
+
+    let parsed = crate::elf::parse(image)?;
+    if job.killed() {
+        return Err(crate::job::EKILLED);
+    }
+
+    let parent = current_domain();
+    let id = crate::domain::next_id();
+    let child = Arc::new(
+        Domain::with_job(
+            id,
+            "service",
+            CHILD_SOFT_FRAMES,
+            CHILD_HARD_FRAMES,
+            job,
+        )
+        .ok_or(ENOMEM)?,
+    );
+    let process = crate::process::Process::new(&child);
+
+    // Reserve the handle before the child can run, exactly as the flat loader
+    // does: a full table must fail the spawn, not leave an unwaitable child.
+    let object = Object::try_arc(|| Object::Process(process.clone())).ok_or(ENOMEM)?;
+    let handle = parent
+        .install_cap(object, Rights::PROCESS)
+        .ok_or(ENOMEM)?;
+
+    if !crate::elf::map(&child, image, &parsed) {
+        parent.close_cap(handle);
+        return Err(ENOMEM);
+    }
+
+    if crate::thread::try_spawn_in_process(child, "service", elf_child_entry, parsed.entry, process)
+        .is_none()
+    {
+        parent.close_cap(handle);
+        return Err(ENOMEM);
+    }
+    Ok(handle)
+}
+
+/// Entry point for an ELF process. The loader mapped the segments and the
+/// stack before this thread was enqueued; `entry` is the image's `e_entry`.
+extern "C" fn elf_child_entry(entry: usize) -> ! {
+    enter_user(entry, crate::elf::STACK_TOP - 16, 0)
+}
+
 /// Entry point for a spawned process. The image was copied to `CODE_VIRT` and
 /// the stack mapped before this thread was enqueued.
 extern "C" fn child_entry(_arg: usize) -> ! {
@@ -2136,6 +2244,11 @@ pub extern "C" fn files(_arg: usize) -> ! {
     run_image2(FILES_IMAGE, base_handle as usize, tmp_handle as usize)
 }
 
+/// Run the ELF64 loader probe.
+pub extern "C" fn elfprobe(_arg: usize) -> ! {
+    run_image(ELF_PROBE_IMAGE, 0)
+}
+
 #[no_mangle]
 extern "C" fn ring3_done() -> ! {
     // The domain and its user pages are freed when this thread is reaped.
@@ -2163,6 +2276,7 @@ extern "C" fn ring3_done() -> ! {
         && name != "edu"
         && name != "virtio-console"
         && name != "virtio-block"
+        && name != "elfprobe"
         && !supervised
     {
         assert!(
