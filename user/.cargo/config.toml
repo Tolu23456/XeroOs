@@ -1,0 +1,21 @@
+[build]
+target = "../x86_64-xero-user.json"
+
+[unstable]
+json-target-spec = true
+# Only `core` and the compiler intrinsics are linked. There is no `std` and no
+# `alloc`; libxero's own mem* glue satisfies the bare-metal link.
+build-std = ["core", "compiler_builtins"]
+
+[target.x86_64-xero-user]
+linker = "gcc"
+rustflags = [
+    "-C", "link-arg=-nostartfiles",
+    "-C", "link-arg=-nostdlib",
+    "-C", "link-arg=-static",
+    "-C", "link-arg=-no-pie",
+    "-C", "link-arg=-Wl,-e,_start",
+    "-C", "link-arg=-Wl,-Ttext=0x400000",
+    "-C", "link-arg=-Wl,-z,max-page-size=0x1000",
+    "-C", "link-arg=-Wl,--build-id=none",
+]

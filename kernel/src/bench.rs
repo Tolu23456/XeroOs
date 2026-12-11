@@ -375,6 +375,21 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         );
     }
 
+    // A Rust program built against libxero must load as a static ELF and run
+    // its file stages through inherited handles.
+    let rust_start = time::ticks();
+    while !crate::sys::rust_finished() && time::ticks().wrapping_sub(rust_start) < 400 {
+        core::hint::spin_loop();
+    }
+    if crate::sys::rust_ok() {
+        println!("    rust   : ok (libxero, static ELF)");
+    } else {
+        println!(
+            "    rust   : FAIL (done={})",
+            crate::sys::rust_finished()
+        );
+    }
+
     // One user domain must be able to send to another through a capability.
     let ipc_start = time::ticks();
     while !crate::sys::ipc_done() && time::ticks().wrapping_sub(ipc_start) < 50 {

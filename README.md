@@ -15,17 +15,21 @@ Start here:
 ## Requirements
 
 - Rust nightly with `rust-src` (pinned by `rust-toolchain.toml`)
-- `gcc` (assembles the boot stub and the user init, and drives the linker)
-- `objcopy` (flattens the user init image)
+- `gcc` (assembles the boot stub and the user probes, and drives the linker)
+- `objcopy` (flattens user images and strips the embedded Rust ELF)
 - QEMU with KVM (`qemu-system-x86`)
 
 ## Build and run
 
 ```sh
-make build   # compile the kernel
+make build   # compile the kernel and the Rust userland
 make run     # boot it in QEMU (KVM if available)
 make test    # boot headless, assert on serial output
 ```
+
+The userland is a separate `no_std` cargo workspace under `user/`. The Makefile
+builds it before the kernel, using `-Zbuild-std=core` from the pinned
+`rust-src`; no target or crate is downloaded.
 
 ## Current state
 
@@ -89,6 +93,17 @@ rollback; `SYS_SPAWN_FDS` (42) passes an explicit, `GRANT`-checked list of
 descriptions to a child, which finds them in a bootstrap array on its initial
 stack. The ring-3 `execprobe` proves both, and `SYS_FORK` is deliberately
 absent so authority is never duplicated implicitly. See ADR-0040 and ADR-0041.
+
+M10 B4 adds a Rust userland. `user/libxero` is a `no_std`, allocation-free
+runtime with one syscall primitive and wrappers for the native ABI, plus
+`_start`, a panic handler, and the `mem*` glue a static link needs.
+`user/rust_hello` is the first Rust program: the flat `rustprobe` loader embeds
+its static ELF, loads it with `SYS_SPAWN_ELF` and again with `SYS_SPAWN_FDS`
+and a seeded directory handle, and the Rust program opens `hello`, reads,
+seeks, reads again, closes, prints `xero: rust userland ok`, and exits 0. The
+Makefile builds the user workspace before the kernel and passes the ELF path to
+`kernel/build.rs`, so no cargo is nested inside the kernel's workspace lock.
+The monitor reports `rust   : ok (libxero, static ELF)`. See ADR-0042.
 
 M8 is complete with interrupt routing: device vectors are delivered to an
 `IrqLine`, `SYS_IRQ_WAIT` blocks a driver on the line, and the I/O APIC is mapped

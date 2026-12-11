@@ -643,6 +643,41 @@ the console control/multiport queues.
   exec covers the shell use case. Also deferred: `argv`/`envp`, close-on-exec,
   and descriptor renumbering. See ADR-0041.
 
+## Rust userland (M10 B4, ADR-0042)
+
+- **Build:** `user/` is a separate cargo workspace with `libxero` and
+  `rust_hello`. The Makefile builds it before the kernel and passes the finished
+  ELF to `kernel/build.rs` as `XERO_RUST_HELLO_ELF`; build.rs copies the file
+  for `include_bytes!` and never invokes cargo, so the kernel's workspace lock
+  is never re-entered. `-Zbuild-std=core` builds `core` from the pinned
+  `rust-src`; no target or crate is downloaded.
+- **Target:** `x86_64-xero-user.json` is static, non-PIE, `code-model: small`,
+  panic-abort, and red-zone-disabled. GCC links with
+  `-nostdlib -static -no-pie -Wl,-e,_start -Wl,-Ttext=0x400000`, producing the
+  same `ET_EXEC` shape as the assembly user images: code at `0x400000`, no
+  interpreter, no relocations, no TLS.
+- **Library boundary:** `libxero` is `#![no_std]`, has no `alloc`, and exposes
+  one syscall primitive plus wrappers for `exit`, `write`, `open`, `read`,
+  `file_write`, `seek`, `create`, `unlink`, `close`, `spawn_elf`, `exec`,
+  `spawn_fds`, `wait`, `namespace_create`, `bind`, `lookup`, `map`, and `unmap`.
+  Wrappers return `Result<T, i64>` with the kernel's negative errno and never
+  panic on a bad handle or path. `_start`, the panic handler, and the `mem*`
+  glue live in the library; the demo contains no assembly.
+- **Entry:** `_start` reads the first word of the inherited-handle array at
+  `[rsp]`, aligns the stack, and calls the program's `xero_main(u64)`. A plain
+  `SYS_SPAWN_ELF` child sees zero because its fresh stack is zeroed; an
+  `SYS_SPAWN_FDS` child sees its first cloned handle.
+- **Ambient path:** `SYS_WRITE` is still an ambient console debug channel, not a
+  capability, and `libxero::write` documents that. Every other wrapper needs the
+  handle its operation requires; there is no global filesystem root or process
+  namespace.
+- **Proof:** the flat `rustprobe` assembly image embeds the stripped Rust ELF.
+  It loads it once with `SYS_SPAWN_ELF` (no handles) and once with
+  `SYS_SPAWN_FDS` (the seeded read-only directory). The second run opens
+  `hello`, reads, seeks, reads again, closes, prints `xero: rust userland ok`,
+  and exits 0. The monitor reports `rust   : ok (libxero, static ELF)` in
+  domain 19. See ADR-0042.
+
 ## Jobs, budgets, and kill (ADR-0038)
 
 - **Attribution:** every `Domain` is constructed with exactly one `Arc<Job>`,
@@ -893,7 +928,7 @@ rounds of 256 calls, so timer ticks are filtered out).
 ## Compatibility roadmap
 
 1. Native xero ABI (fastest).
-2. POSIX library layer (`libxero`).
+2. POSIX library layer (`libxero`, started in M10 B4 for the native subset).
 3. Linux syscall personality for real Linux ELF binaries.
 
 ## Non-goals (for now)
