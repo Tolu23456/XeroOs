@@ -60,12 +60,14 @@ impl Rights {
     pub const SPAWN: Self = Self(1 << 11);
     /// May freeze, thaw, or kill a `Job` and its descendants.
     pub const KILL: Self = Self(1 << 12);
+    /// May create a name in a `Dir`.
+    pub const CREATE: Self = Self(1 << 13);
 
     /// No rights. Useful for a liveness check on an existing handle.
     pub const NONE: Self = Self(0);
 
     /// Every right the kernel defines. A mask with any other bit is rejected.
-    pub const ALL: Self = Self((1 << 13) - 1);
+    pub const ALL: Self = Self((1 << 14) - 1);
 
     /// Everything an endpoint handle can carry.
     pub const ENDPOINT: Self = Self::SEND
@@ -111,8 +113,27 @@ impl Rights {
         .union(Self::GRANT)
         .union(Self::CONTROL);
 
+    /// Everything a directory handle can carry: resolve and create names, and
+    /// pass the subtree on. A read-only directory simply lacks `CREATE`.
+    pub const DIR: Self = Self::LOOKUP
+        .union(Self::CREATE)
+        .union(Self::GRANT)
+        .union(Self::CONTROL);
+
+    /// Everything an open file handle can carry. The open flags decide whether
+    /// `READ` or `WRITE` (or both) are installed.
+    pub const FILE: Self = Self::READ
+        .union(Self::WRITE)
+        .union(Self::GRANT)
+        .union(Self::CONTROL);
+
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    /// The rights present in both sets.
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
     }
 
     pub const fn contains(self, required: Self) -> bool {
@@ -182,6 +203,10 @@ pub enum Object {
     Device(Arc<crate::device::DeviceGrant>),
     /// The budget and lifecycle authority over a subtree of processes.
     Job(Arc<crate::job::Job>),
+    /// A directory subtree, reachable only through this handle.
+    Dir(Arc<crate::fs::Dir>),
+    /// An open file description: a shared node plus a private offset.
+    File(Arc<crate::fs::File>),
 }
 
 impl Object {
@@ -237,6 +262,22 @@ impl Object {
     pub fn job(&self) -> Option<&Arc<crate::job::Job>> {
         match self {
             Object::Job(job) => Some(job),
+            _ => None,
+        }
+    }
+
+    /// The directory behind this object, if it is one.
+    pub fn dir(&self) -> Option<&Arc<crate::fs::Dir>> {
+        match self {
+            Object::Dir(dir) => Some(dir),
+            _ => None,
+        }
+    }
+
+    /// The open file description behind this object, if it is one.
+    pub fn file(&self) -> Option<&Arc<crate::fs::File>> {
+        match self {
+            Object::File(file) => Some(file),
             _ => None,
         }
     }

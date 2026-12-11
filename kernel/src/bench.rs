@@ -321,6 +321,17 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         );
     }
 
+    // A capability-scoped tmpfs: open, read, seek, create, and containment.
+    let files_start = time::ticks();
+    while !crate::sys::files_finished() && time::ticks().wrapping_sub(files_start) < 400 {
+        core::hint::spin_loop();
+    }
+    if crate::sys::files_ok() {
+        println!("    files  : ok (tmpfs, containment, read-only)");
+    } else {
+        println!("    files  : FAIL");
+    }
+
     // One user domain must be able to send to another through a capability.
     let ipc_start = time::ticks();
     while !crate::sys::ipc_done() && time::ticks().wrapping_sub(ipc_start) < 50 {

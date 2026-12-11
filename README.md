@@ -65,6 +65,16 @@ does not run until the thaw, proves a killed frozen job reclaims parked work
 without running it, then proves the kill drops every child with `KILLED_STATUS`
 and refuses new work with `EKILLED`. See ADR-0038.
 
+Files are now capabilities, not a global namespace. A `Dir` handle names a
+subtree and a `File` handle is an open description with its own offset, so
+`SYS_OPEN`/`SYS_READ`/`SYS_FILE_WRITE`/`SYS_SEEK`/`SYS_CREATE` work only inside
+the subtree a domain was granted. `..` is refused rather than clamped, the open
+flags decide whether the handle carries `READ`, `WRITE`, or both, and a
+read-only node refuses a write open as well as a write through a read-only
+handle. A ring-3 probe proves open, read, EOF, seek, short read, create,
+`EEXIST`, `ENOENT`, containment, the read-only rules, and `EBADF` after close,
+while a sibling subtree is unnameable. See ADR-0039.
+
 M8 is complete with interrupt routing: device vectors are delivered to an
 `IrqLine`, `SYS_IRQ_WAIT` blocks a driver on the line, and the I/O APIC is mapped
 and programmed. ACPI discovery parses the RSDP, RSDT/XSDT, and MADT, so SMP

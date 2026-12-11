@@ -38,6 +38,7 @@ fn main() {
         "virtio_console",
         "virtio_block",
         "jobs",
+        "files",
     ] {
         let extra = if name == "jobs" {
             vec![
@@ -136,6 +137,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/bomb.S");
     println!("cargo:rerun-if-changed=../user/exit.S");
     println!("cargo:rerun-if-changed=../user/jobs.S");
+    println!("cargo:rerun-if-changed=../user/files.S");
     println!("cargo:rerun-if-changed=kernel.ld");
 }
 

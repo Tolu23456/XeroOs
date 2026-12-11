@@ -18,6 +18,7 @@ mod console;
 mod cpu;
 mod device;
 mod domain;
+mod fs;
 mod ipc;
 mod iommu;
 mod irq;
@@ -109,6 +110,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     domain::init();
     domain::self_test();
     cap::self_test();
+    fs::self_test();
     process::self_test();
     job::self_test();
     user::self_test();
@@ -357,6 +359,13 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         domain::Domain::with_address_space(15, "jobs", 64, 128).expect("jobs: address space"),
     );
     thread::spawn_in(jobs_domain, "jobs", sys::jobs, 0);
+
+    // Files: a tmpfs reached only through directory capabilities. The probe
+    // gets one read-only and one writable subtree, never the root.
+    let files_domain = Arc::new(
+        domain::Domain::with_address_space(16, "files", 64, 128).expect("files: address space"),
+    );
+    thread::spawn_in(files_domain, "files", sys::files, 0);
 
     // Two domains share one endpoint through different capabilities: the
     // server gets RECV, the client gets SEND. Neither can do the other's job.

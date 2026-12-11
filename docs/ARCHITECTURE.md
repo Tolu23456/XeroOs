@@ -82,7 +82,8 @@ user-space service.
 | `Channel` | Paired shared-memory rings for bulk data |
 | `Timer` | One-shot or periodic deadline |
 | `Device` | An MMIO/IRQ/DMA grant |
-| `File` | A handle to a file-server object |
+| `Dir` | A directory subtree; the unit of path authority |
+| `File` | An open file description: shared node, private offset |
 | `Job` | A budget tree: frame/thread/child ceilings, freeze and kill scope |
 | `Domain` | An isolated component: address space + handles + namespace |
 
@@ -778,6 +779,18 @@ shutdown hook.
 - **User data is reversible:** the filesystem is copy-on-write, versioned, and
   snapshotted. Deleting a name does not destroy content until garbage
   collection.
+
+The first increment of this design is implemented (ADR-0039). A `Dir` handle
+names a subtree, not a global root, and a `File` handle is an open file
+description that shares its node but owns its offset. `SYS_OPEN` resolves a
+relative path one component at a time; `..` returns `EACCES` rather than
+climbing, so a domain that holds one subtree cannot name a sibling. The installed
+handle carries exactly the directions the open flags asked for, `SYS_READ`
+validates its destination before it moves the offset, and both the directory
+size and the file size are bounded so a ring-3 loop cannot grow the kernel heap
+without limit. The storage is still in the kernel; the server split, `unlink`,
+`mmap`, descriptor inheritance, and a block-backed filesystem are the rest of
+M9.
 
 ## Efficiency targets
 

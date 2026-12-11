@@ -91,6 +91,20 @@ pub const SYS_JOB_CONTROL: u64 = 23;
 /// Spawn into a job: `rdi` image pointer, `rsi` length, `rdx` job handle.
 /// Requires SPAWN on the job.
 pub const SYS_SPAWN_IN: u64 = 24;
+/// Open a file: `rdi` directory handle, `rsi` path pointer, `rdx` path length,
+/// `r10` flags (bit 0 read, bit 1 write). Returns a file handle, or a
+/// directory handle when the path names a directory.
+pub const SYS_OPEN: u64 = 25;
+/// Read a file: `rdi` file handle, `rsi` destination, `rdx` length.
+pub const SYS_READ: u64 = 26;
+/// Write a file: `rdi` file handle, `rsi` source, `rdx` length.
+pub const SYS_FILE_WRITE: u64 = 27;
+/// Seek a file: `rdi` file handle, `rsi` signed offset, `rdx` whence
+/// (0 set, 1 current, 2 end). Returns the new offset.
+pub const SYS_SEEK: u64 = 28;
+/// Create a file: `rdi` directory handle, `rsi` name pointer, `rdx` length.
+/// Returns a read-write file handle.
+pub const SYS_CREATE: u64 = 29;
 
 /// Largest memory object, in pages (4 MiB), so one request cannot exhaust the
 /// allocator.
@@ -100,6 +114,9 @@ const MAX_IMAGE_BYTES: usize = 64 * 1024;
 /// Frames a spawned service may hold before it must free something.
 const CHILD_SOFT_FRAMES: usize = 64;
 const CHILD_HARD_FRAMES: usize = 256;
+/// Largest single file read or write, in bytes. Keeps the kernel-side bounce
+/// buffer small; a caller loops for more, and POSIX short reads are legal.
+const MAX_FILE_IO: usize = 1024;
 
 const CODE_VIRT: usize = 0x40_0000;
 const STACK_VIRT: usize = 0x80_0000;
@@ -124,6 +141,8 @@ static CONSOLE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/virtio_c
 static BLOCK_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/virtio_block.bin"));
 /// Ring-3 job budget and kill probe.
 static JOBS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/jobs.bin"));
+/// Ring-3 tmpfs and path-containment probe.
+static FILES_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/files.bin"));
 
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
@@ -206,6 +225,8 @@ static BLOCK_DONE: AtomicBool = AtomicBool::new(false);
 static BLOCK_FAILED: AtomicBool = AtomicBool::new(false);
 static JOBS_DONE: AtomicBool = AtomicBool::new(false);
 static JOBS_FAILED: AtomicBool = AtomicBool::new(false);
+static FILES_DONE: AtomicBool = AtomicBool::new(false);
+static FILES_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Magic word that identifies the block driver's layout page.
 pub const BLOCK_MAGIC: u64 = 0x004b_4c42_5452_4956; // "VIRTBLK"
@@ -626,6 +647,16 @@ pub fn jobs_ok() -> bool {
     JOBS_DONE.load(Ordering::Acquire) && !JOBS_FAILED.load(Ordering::Acquire)
 }
 
+/// Whether the files probe has reported, successfully or not.
+pub fn files_finished() -> bool {
+    FILES_DONE.load(Ordering::Acquire) || FILES_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the files probe exited cleanly.
+pub fn files_ok() -> bool {
+    FILES_DONE.load(Ordering::Acquire) && !FILES_FAILED.load(Ordering::Acquire)
+}
+
 /// Failure code the block driver recorded in the layout page, or zero.
 ///
 /// The driver stores a stage-specific code at word 9 before it exits nonzero,
@@ -699,6 +730,48 @@ pub fn ipc_done() -> bool {
 fn current_domain() -> &'static Domain {
     // SAFETY: the thread holds its domain's `Arc` for its whole lifetime.
     unsafe { &*crate::thread::current_domain_ptr() }
+}
+
+/// Install a resolved node as a handle: a directory keeps the rights its parent
+/// granted (minus `CREATE` if the parent had none), while a file gets exactly
+/// the directions the open flags asked for.
+fn open_node(
+    domain: &Domain,
+    node: Arc<crate::fs::Node>,
+    read: bool,
+    write: bool,
+    parent: Rights,
+) -> u64 {
+    if node.is_dir() {
+        let Some(dir) = crate::fs::Dir::new(node) else {
+            return EINVAL;
+        };
+        // A subdirectory is the same subtree authority narrowed to the rights
+        // the parent handle actually had. Without this, opening a read-only
+        // directory would mint a handle that can create names in it.
+        let rights = Rights::DIR.intersection(parent);
+        return match Object::try_arc(|| Object::Dir(Arc::new(dir))) {
+            Some(object) => domain.install_cap(object, rights).unwrap_or(ENOMEM),
+            None => ENOMEM,
+        };
+    }
+
+    match crate::fs::File::open(node, write) {
+        Ok(file) => {
+            let mut rights = Rights::GRANT | Rights::CONTROL;
+            if read {
+                rights = rights.union(Rights::READ);
+            }
+            if write {
+                rights = rights.union(Rights::WRITE);
+            }
+            match Object::try_arc(|| Object::File(Arc::new(file))) {
+                Some(object) => domain.install_cap(object, rights).unwrap_or(ENOMEM),
+                None => ENOMEM,
+            }
+        }
+        Err(code) => code,
+    }
 }
 
 /// Flatten a message into the little-endian byte layout `copy_to_user` expects.
@@ -1392,6 +1465,132 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 EBADF
             };
         }
+        SYS_OPEN => {
+            let domain = current_domain();
+            let mut path = [0u8; crate::fs::PATH_MAX];
+            frame.rax = match domain.cap(frame.rdi, Rights::LOOKUP) {
+                Ok(cap) => match cap.object.dir() {
+                    Some(dir) => {
+                        let parent = cap.rights;
+                        match crate::user::copy_from_user(
+                            frame.rsi as usize,
+                            frame.rdx as usize,
+                            &mut path,
+                        ) {
+                            Ok(len) => {
+                                let flags = frame.r10 as u32;
+                                let read = flags & 1 != 0;
+                                let write = flags & 2 != 0;
+                                if !read && !write {
+                                    EINVAL
+                                } else {
+                                    match dir.resolve(&path[..len]) {
+                                        Ok(node) => open_node(&domain, node, read, write, parent),
+                                        Err(code) => code,
+                                    }
+                                }
+                            }
+                            Err(code) => code,
+                        }
+                    }
+                    None => EBADF,
+                },
+                Err(code) => code,
+            };
+        }
+        SYS_READ => {
+            let domain = current_domain();
+            let len = frame.rdx as usize;
+            if len > MAX_FILE_IO {
+                frame.rax = EINVAL;
+                return;
+            }
+            // Validate before the read moves the offset: a bad destination must
+            // not consume bytes the caller never receives.
+            if let Err(code) = crate::user::validate_in(&domain, frame.rsi as usize, len, true) {
+                frame.rax = code;
+                return;
+            }
+            frame.rax = match domain.cap(frame.rdi, Rights::READ) {
+                Ok(cap) => match cap.object.file() {
+                    Some(file) => {
+                        let mut buf = [0u8; MAX_FILE_IO];
+                        let count = file.read(&mut buf[..len]);
+                        match crate::user::copy_to_user(frame.rsi as usize, &buf[..count]) {
+                            Ok(()) => count as u64,
+                            Err(code) => code,
+                        }
+                    }
+                    None => EBADF,
+                },
+                Err(code) => code,
+            };
+        }
+        SYS_FILE_WRITE => {
+            let mut buf = [0u8; MAX_FILE_IO];
+            frame.rax = match crate::user::copy_from_user(
+                frame.rsi as usize,
+                frame.rdx as usize,
+                &mut buf,
+            ) {
+                Ok(len) => match current_domain().cap(frame.rdi, Rights::WRITE) {
+                    Ok(cap) => match cap.object.file() {
+                        Some(file) => match file.write(&buf[..len]) {
+                            Ok(count) => count as u64,
+                            Err(code) => code,
+                        },
+                        None => EBADF,
+                    },
+                    Err(code) => code,
+                },
+                Err(code) => code,
+            };
+        }
+        SYS_SEEK => {
+            // A handle opened for either direction may seek; the object, not
+            // the handle rights, owns the offset.
+            frame.rax = match current_domain().cap(frame.rdi, Rights::NONE) {
+                Ok(cap) => match cap.object.file() {
+                    Some(file) => match file.seek(frame.rsi as i64, frame.rdx as u8) {
+                        Ok(offset) => offset,
+                        Err(code) => code,
+                    },
+                    None => EBADF,
+                },
+                Err(code) => code,
+            };
+        }
+        SYS_CREATE => {
+            let domain = current_domain();
+            let mut name = [0u8; crate::fs::NAME_MAX];
+            frame.rax = match domain.cap(frame.rdi, Rights::CREATE) {
+                Ok(cap) => match cap.object.dir() {
+                    Some(dir) => match crate::user::copy_from_user(
+                        frame.rsi as usize,
+                        frame.rdx as usize,
+                        &mut name,
+                    ) {
+                        Ok(len) => match dir.create(&name[..len]) {
+                            Ok(node) => match crate::fs::File::open(node, true) {
+                                Ok(file) => {
+                                    match Object::try_arc(|| Object::File(Arc::new(file))) {
+                                        Some(object) => domain
+                                            .install_cap(object, Rights::FILE)
+                                            .unwrap_or(ENOMEM),
+                                        None => ENOMEM,
+                                    }
+                                }
+                                Err(code) => code,
+                            },
+                            Err(code) => code,
+                        },
+                        Err(code) => code,
+                    },
+                    None => EBADF,
+                },
+                Err(code) => code,
+            };
+        }
         SYS_EXIT => {
             RING3_OK.store(true, Ordering::Release);
             // rdi is the exit status: zero is success. A supervised child
@@ -1464,6 +1663,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     JOBS_DONE.store(true, Ordering::Release);
                     if !success {
                         JOBS_FAILED.store(true, Ordering::Release);
+                    }
+                }
+                "files" => {
+                    FILES_DONE.store(true, Ordering::Release);
+                    if !success {
+                        FILES_FAILED.store(true, Ordering::Release);
                     }
                 }
                 _ => {}
@@ -1884,6 +2089,27 @@ pub extern "C" fn block(_arg: usize) -> ! {
 /// Run the job budget and fork-bomb kill probe.
 pub extern "C" fn jobs(_arg: usize) -> ! {
     run_image(JOBS_IMAGE, 0)
+}
+
+/// Run the files probe with a read-only and a writable subtree handle.
+///
+/// The two handles are separate capabilities into the same tmpfs, but neither
+/// names the root, so the probe cannot reach a sibling subtree. That is the
+/// containment property the probe proves from ring 3.
+pub extern "C" fn files(_arg: usize) -> ! {
+    let (base, tmp) = crate::fs::seed();
+    let domain = current_domain();
+    let base = crate::fs::Dir::new(base).expect("files: base directory");
+    let tmp = crate::fs::Dir::new(tmp).expect("files: tmp directory");
+    let base = Object::try_arc(|| Object::Dir(Arc::new(base))).expect("files: base object");
+    let tmp = Object::try_arc(|| Object::Dir(Arc::new(tmp))).expect("files: tmp object");
+    let base_handle = domain
+        .install_cap(base, Rights::LOOKUP | Rights::GRANT | Rights::CONTROL)
+        .expect("files: base handle");
+    let tmp_handle = domain
+        .install_cap(tmp, Rights::DIR)
+        .expect("files: tmp handle");
+    run_image2(FILES_IMAGE, base_handle as usize, tmp_handle as usize)
 }
 
 #[no_mangle]

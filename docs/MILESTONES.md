@@ -25,6 +25,17 @@ deadlines, and a user-space ring over a shared page carries bulk records with
 only a small notification through the kernel. A kernel `Channel` object and
 page-fault demand mapping are deferred until a service needs them.
 
+M9 is in progress: the kernel now has open file descriptions and a bounded
+tmpfs addressed through directory capabilities. `SYS_OPEN`, `SYS_READ`,
+`SYS_FILE_WRITE`, `SYS_SEEK`, and `SYS_CREATE` work on relative paths inside a
+granted subtree, `..` is refused rather than clamped, and a read-only file or a
+read-only handle cannot be written. The ring-3 `files` probe proves open, read,
+EOF, seek, short read, create, `EEXIST`, `ENOENT`, containment, the read-only
+rules, and `EBADF` after close, while a sibling subtree is unnameable. Still
+open for M9: the filesystem as a restarted ring-3 server, the RPC wire protocol,
+`unlink`/`rename`, a per-domain mount view, `mmap` of files, descriptor
+inheritance across `SYS_SPAWN_IN`, and a block-backed filesystem.
+
 M8 is complete: device vectors `0x50..=0x5F` route through an `IrqLine`
 capability, `SYS_IRQ_WAIT` blocks a driver on the line with deadline semantics,
 and the I/O APIC is mapped and programmed (probe plus a masked read-back). The
