@@ -83,3 +83,54 @@ file list without silently accepting malformed records.
 There are no signatures in version 1. The reserved header field and the
 content-addressed root leave room for a future authenticated extension without
 inventing cryptography or making an installer run package code.
+
+## Host store prototype
+
+`xpm` also contains a host-side content-addressed store prototype for the
+future M9 package-store filesystem server. It is not an in-system install and
+grants no authority: the kernel remains the capability enforcement boundary,
+and this tool only manipulates ordinary host files.
+
+The store layout is:
+
+```text
+<store>/
+  xero.store                 # exact marker: xero-store = 1\n
+  objects/<64 hex>           # immutable file bytes named by SHA-256
+  bundles/<64 hex>.xpm       # immutable verified bundle record
+  names/<name>/<version>     # imported version -> bundle root
+  active/<name>              # active generation root
+  active/<name>.prev         # rollback generation root
+```
+
+The commands are:
+
+```text
+xpm store init --store <dir>
+xpm store import <bundle.xpm> --store <dir>
+xpm store list --store <dir>
+xpm store info <name> --store <dir>
+xpm store activate <name> <version> --store <dir>
+xpm store rollback <name> --store <dir>
+xpm store export <name> <dir> --store <dir>
+xpm store gc --store <dir>
+xpm store verify --store <dir>
+```
+
+For example, a host-only round trip is:
+
+```sh
+xpm pack demo -o /tmp/demo.xpm
+xpm store init --store /tmp/xpm-store
+xpm store import /tmp/demo.xpm --store /tmp/xpm-store
+xpm store activate demo 1.0 --store /tmp/xpm-store
+xpm store export demo /tmp/demo-export --store /tmp/xpm-store
+xpm store verify --store /tmp/xpm-store
+```
+
+Import verifies the complete bundle before publishing content objects and the
+name/version mapping. Activation and rollback publish generation pointers using
+same-directory temporary files, `sync_all`, and rename. `gc` validates all
+reachable imported, active, and rollback generations before removing anything
+unreachable. Names and versions are single validated path components; exports
+revalidate bundle paths and write only regular files and directories.
