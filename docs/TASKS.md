@@ -20,15 +20,14 @@ Rules:
 | T1 | `xpm` bundle format and host CLI | M9/M10 packaging | `tools/xpm/**`, `docs/adr/0044-package-bundles.md`, `docs/packaging.md` | merged in `c15e0d6` |
 | T2 | Filesystem server RPC protocol | M9 | `docs/adr/0050-fs-server-rpc.md`, `docs/rpc/fs.md` | merged in `33bc826` |
 | T3 | Linux ABI coverage map | M10/M11 | `docs/linux-abi.md`, `docs/adr/0051-linux-personality.md` | deferred by owner (M11 out of scope for now) |
-| T4 | `xpm` content-addressed store and generations | M9 packaging | `tools/xpm/**`, `docs/adr/0052-xpm-store.md`, `docs/packaging.md` | `cd tools/xpm && cargo test --offline` |
+| T4 | `xpm` content-addressed store and generations | M9 packaging | `tools/xpm/**`, `docs/adr/0052-xpm-store.md`, `docs/packaging.md` | merged in `3e3224b`, hardened in `74dabb8` |
 
-T1 and T2 are complete; see the merged commits. T3 is deferred by the owner
-because M11 is out of scope for now. T4 is the recommended next handoff: the
-T2 protocol now defines the identity, atomic rename, enumeration, and
-reachability rules the store needs, and the work stays entirely on the host.
+T1, T2, and T4 are complete; see the merged commits. T3 is deferred by the
+owner because M11 is out of scope for now. There is no open handoff: the next
+step is the owner's serialized kernel work (M10 B6).
 
-The tasks do not overlap each other or the kernel. T1 and T2 are complete; T4
-is the open handoff, and T3 stays deferred until M11 is scheduled.
+The tasks do not overlap each other or the kernel. T3 stays deferred until M11
+is scheduled.
 
 ## T1 — `xpm` bundle format and host CLI
 
