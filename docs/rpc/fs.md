@@ -1,0 +1,448 @@
+# xero filesystem server RPC
+
+This document specifies the protocol for moving the M9 filesystem storage out of
+the kernel and into a restarted ring-3 server. It is a design for a future
+implementation; it does not claim that the current `SYS_OPEN` through
+`SYS_UNLINK` ABI already speaks RPC. Today `kernel/src/fs.rs` contains the
+bounded tmpfs and `kernel/src/sys.rs` resolves `Dir` and `File` directly.
+
+The protocol preserves the existing object model: a `Dir` capability names a
+subtree, a `File` capability names an open file description, and no client or
+server receives a global filesystem root.
+
+## 1. Deployment and authority
+
+There is **one filesystem server per mount**, not one server for the whole
+machine and not one server per namespace. A mount is a server-owned root plus a
+server epoch. A supervisor starts the server and gives it a control endpoint,
+then gives each client a separate RPC endpoint and a per-client shared-memory
+ring. A `Dir` capability for the mount is a kernel proxy capability whose
+lineage identifies the granted subtree and whose server token identifies the
+same subtree inside that mount.
+
+A namespace may bind a mount or a subtree under several names. Those names are
+only names-to-capabilities, matching the current `Namespace` implementation;
+the server does not implement a global name lookup. Rebinding a namespace name
+uses the existing revocation rule: the old lineage, including handles already
+resolved from the name, is revoked. A namespace rebind therefore cannot leave a
+client proxy live by accident.
+
+Per-mount servers make failure and revocation local. Restarting a package-store
+server invalidates that mount's handles without invalidating unrelated mounts.
+A system-wide server would make a single crash and epoch rollover affect every
+filesystem capability; per-namespace servers would duplicate storage authority
+and make shared open descriptions ambiguous.
+
+The server never receives a stronger capability than the supervisor or client
+transfers. `GRANT` is only used by the kernel capability-transfer path to pass
+an endpoint or memory object; it is not a filesystem operation and is never
+converted into a filesystem right by the server.
+
+## 2. Wire transport and fixed records
+
+### Transport choice
+
+Each client has:
+
+1. a kernel endpoint for notifications and lifecycle control; and
+2. a bidirectional shared `MemoryObject` containing a request ring and a reply
+   ring, transferred with `SYS_SEND_CAP` and mapped by both parties.
+
+The existing endpoint is a bounded queue of eight messages, each containing four
+`u64` words. It is the right control and wakeup primitive, but not a file-data
+transport. The existing M6 design already uses a shared page for a user-space
+ring and sends only a small endpoint notification through the kernel. This
+protocol uses that same pattern rather than expanding the endpoint ABI or
+pretending that a four-word message is a bulk channel.
+
+A notification contains four little-endian words:
+
+```text
+word 0: ring direction (0=request available, 1=reply available, 2=cancel)
+word 1: slot index
+word 2: request_id low 64 bits
+word 3: epoch low 64 bits
+```
+
+The full identifiers in the slot are authoritative; the notification is only a
+wake hint and may be coalesced. A client must scan the indicated ring after a
+wake, and a server may send one notification for several completed slots.
+
+### Shared-memory layout and bounds
+
+The initial negotiated ring is one `MemoryObject` of 16 pages (64 KiB): a
+32-byte ring control area followed by two eight-slot rings. Every slot is 4096
+bytes and starts at an 8-byte boundary. There are eight request slots and eight
+reply slots; a slot is not reused until its owner observes the matching reply
+or cancellation. The maximum single message, including its header, is 4096
+bytes. A future negotiation may choose a larger object, but it must not exceed
+64 slots or 256 KiB per client without a new protocol version.
+
+The control area contains little-endian `u32` producer and consumer cursors for
+each ring, a negotiated slot count, and the mount epoch. Cursors use monotonic
+sequence numbers, not wrapping slot indexes, so full and empty are
+unambiguous. Producer ownership is single-writer per ring: the client produces
+requests and the server produces replies. A release-store of the complete slot
+precedes the cursor update; the consumer acquire-loads the cursor before
+reading the slot. Slots and fields are naturally 8-byte aligned. There are no
+pointers in the wire format.
+
+### 64-byte request/reply header
+
+Every slot begins with this fixed little-endian header. Integer fields are
+encoded at the stated byte offsets; the remaining bytes after the header are
+payload.
+
+| Offset | Size | Request/reply field |
+|---:|---:|---|
+| 0 | 4 | magic `XFS1` |
+| 4 | 2 | protocol version, currently `1` |
+| 6 | 1 | kind: `0` request, `1` reply |
+| 7 | 1 | operation code |
+| 8 | 4 | flags |
+| 12 | 4 | status: zero in a request; signed status in a reply |
+| 16 | 8 | mount epoch |
+| 24 | 8 | request ID |
+| 32 | 8 | client object/handle token |
+| 40 | 8 | argument 0 |
+| 48 | 8 | argument 1 |
+| 56 | 4 | payload length |
+| 60 | 2 | path length |
+| 62 | 2 | reserved, must be zero |
+
+`request_id` is unique for the client epoch and never zero. The client token is
+opaque to the server except for the operation-specific token it was given in a
+reply. Arguments are operation-specific and are documented below. `path_len`
+is a byte count into the payload; a path occupies the first `path_len` bytes.
+The remaining payload is operation data or a descriptor list. A request with an
+inconsistent length, unknown flags, nonzero reserved field, wrong epoch, or
+wrong kind is rejected without changing filesystem state.
+
+Replies use the same header and request ID. `status` is a signed 32-bit error
+value widened to the field; zero means success. Negative values are stable
+protocol errors, including `-EBADF`, `-EACCES`, `-EINVAL`, `-ENOENT`, `-ENOMEM`,
+`-EEXIST`, `-ETIMEDOUT`, `-ECANCELED`, `-ESTALE`, and `-EIO`. The kernel proxy
+translates these to the current syscall ABI's `u64` error values where an old
+syscall exposes one. The current kernel constants are sentinel `u64` values,
+not this wire encoding; the translation is a required implementation detail.
+
+Reply `arg0` is an operation result (byte count, new offset, or returned token),
+`arg1` is a secondary result such as a sequence or stat size, and the payload
+contains returned bytes. A reply never contains a raw pointer. A path is a raw
+byte string, not NUL-terminated or implicitly UTF-8, because the current
+filesystem accepts byte paths. It contains no NUL, is at most `PATH_MAX = 128`
+bytes, and each component is at most `NAME_MAX = 32` bytes. Empty components
+and `.` are ignored for lookup as in `Dir::resolve`; `..` is always refused
+with `EACCES`. Create, unlink, and rename names are single components and do
+not accept `/`, `.` or `..`.
+
+## 3. Operations and capability rights
+
+The kernel proxy authenticates the client token and capability lineage before a
+request reaches the server. The server checks the token's operation rights and
+its own node policy as well. The server is not trusted to manufacture a wider
+capability: the proxy masks requested rights against the rights in the kernel
+`Dir`/`File` capability and rejects a widening request first.
+
+| Operation | Required capability/right | Kernel proxy check | Server check |
+|---|---|---|---|
+| `LOOKUP` | `LOOKUP` on a `Dir` | live lineage, mount/epoch, subtree token, path bounds, `..` refusal | token is a directory, path stays below token, name exists |
+| `OPEN` | `LOOKUP` on parent `Dir`; requested `READ`/`WRITE` on resulting `File` | parent lineage and requested rights; install a narrowed `File` proxy | node type, read/write policy, open-description creation |
+| `READ` | `READ` on `File` | live file lineage, buffer/ring bounds | open description and read permission; offset update |
+| `WRITE` | `WRITE` on `File` | live file lineage, source/ring bounds | node writable, quota, write and offset semantics |
+| `SEEK` | any live `File` handle (`Rights::NONE` liveness check today) | file token and offset bounds | offset/whence validity |
+| `CREATE` | `CREATE` on parent `Dir` | parent lineage, name bounds, handle availability | parent directory, duplicate and quota checks |
+| `UNLINK` | `CREATE` on parent `Dir` in the current ABI | parent lineage, name bounds | file-only removal, name existence, open-node lifetime |
+| `RENAME` | `CREATE` on source and destination `Dir` | both live subtree lineages and same-mount policy | atomic namespace change, collision/type policy |
+| `STAT` | `LOOKUP` on parent or `READ`/lookup token | token and output bounds | metadata visibility and node identity |
+| `ENUMERATE` | `LOOKUP` on `Dir` | token and output bounds | directory token and stable enumeration cursor |
+| `SYNC` | `CONTROL` on the mount or writable `Dir` by policy | control lineage and mount identity | flush/commit semantics for the storage backend |
+| `CLOSE` | the `File`/`Dir` capability itself | generation and lineage; second close is `EBADF` | release server token; duplicate close is harmless internally |
+
+The current `SYS_OPEN` checks `LOOKUP` on the directory, validates the path,
+and creates file rights from the requested flags. The proxy replacement must
+also ensure that a server reply cannot turn a read-only proxy into a writable
+one. The current `SYS_FILE_WRITE` requires `WRITE`; `SYS_READ` requires `READ`;
+`SYS_SEEK` only checks that the handle is a live file; and `SYS_UNLINK` currently
+uses `CREATE`. The table intentionally records those current facts rather than
+pretending that a future `RENAME`, `STAT`, `ENUMERATE`, or `SYNC` syscall exists.
+
+`LOOKUP` is an internal operation used by the proxy and is not necessarily a
+new user-visible syscall. `OPEN` may combine lookup and open-description
+creation in one round trip. A successful directory open returns a narrowed
+`Dir` proxy; a successful regular-file open returns a `File` proxy.
+
+## 4. Identity, cloning, exec, unlink, and revocation
+
+There are three distinct identities:
+
+- **Client handle:** a generation-tagged kernel handle in one domain's 64-entry
+  table. Reuse of a slot changes its 47-bit generation; a stale handle is
+  `EBADF`.
+- **Server node ID:** a mount-local identifier for a directory or file node. It
+  is not a global pathname and is valid only in the current epoch.
+- **Open-description ID:** a mount-local identifier for a shared node plus one
+  offset. A `File` proxy points at this ID.
+
+Cloning a `File` capability or transferring it with `GRANT` creates another
+client handle pointing at the same open-description ID, so reads, writes, and
+seeks share one cursor, exactly as current `fs::File` does. A fresh `OPEN`
+creates a fresh open-description ID and an independent offset. `SYS_EXEC`
+keeps the domain's handle table and revocation lineage, so an inherited file
+proxy continues to point at the same open description after the image changes.
+
+`UNLINK` removes the name-to-node edge but does not destroy the node while an
+open-description ID or server reference remains. A later `OPEN` cannot find
+the removed name; an existing `READ` or `WRITE` can continue subject to its
+rights. The current kernel tmpfs already keeps the `Arc<Node>` alive for this
+case.
+
+A kernel `SYS_REVOKE` or namespace rebind marks the proxy lineage revoked. The
+proxy removes or invalidates its server token and rejects queued and new calls
+without contacting the server. A server must treat a revoked token as
+unauthorized even if a stale request was already in a ring slot. Revocation
+therefore cannot be undone by restart or by replaying a client handle.
+
+A restart increments the mount epoch. Server node and open-description IDs are
+opaque values that include or are checked against that epoch. An old request,
+old token, or old reply returns `-ESTALE` (translated to a proxy-level stale
+mount error), never a newly allocated object. A revoked lineage remains
+revoked across an epoch change; restart is not a capability regrant.
+
+## 5. Operation payloads and bulk data
+
+For small operations, path bytes and metadata fit directly after the 64-byte
+header. The following arguments are normative:
+
+- `LOOKUP`: `client_token` is a directory token; path is relative; reply
+  `arg0` is a node token and `arg1` is node kind.
+- `OPEN`: directory token and relative path; `flags` bit 0 is read and bit 1 is
+  write; reply `arg0` is an open-description token and `arg1` is granted rights.
+- `READ`: file token, `arg0` requested byte count, and either inline output or
+  a shared-ring data descriptor; reply `arg0` is bytes read.
+- `WRITE`: file token and input bytes or descriptor; reply `arg0` is bytes
+  committed. A short write is explicit and never silently retried.
+- `SEEK`: `arg0` is a signed offset and `arg1` is whence 0/1/2; reply `arg0` is
+  the new offset.
+- `CREATE` and `UNLINK`: parent directory token plus one name component;
+  `CREATE` returns a new open-description token.
+- `RENAME`: source directory token, destination directory token, and two
+  component names in the payload. Both parents must be on the same mount.
+- `STAT`: token plus a fixed metadata reply containing kind, size, mode,
+  generation, and link/name state. It does not expose host inode numbers.
+- `ENUMERATE`: directory token and an opaque cursor in `arg0`; reply payload is
+  a bounded sequence of `(name length, name, kind, node generation)` entries and
+  the next cursor in `arg0`.
+- `SYNC`: mount token or control token and a requested durability level in
+  `arg0`; reply reports the committed sequence.
+- `CLOSE`: token in `client_token`; no payload; success releases the server
+  reference.
+
+The maximum inline data is 4032 bytes. Larger reads and writes use a shared
+memory descriptor in the slot payload: offset, length, and direction. The
+proxy validates that the descriptor lies in the client's granted `MemoryObject`
+and that the server has the matching mapping. Each ring has eight credits;
+there is no unbounded queue. A client must not reuse a data range until the
+reply releases that slot, and the server must not retain it after replying.
+
+This is zero-copy only between the client and server mappings of the granted
+memory object. The kernel does not copy file bytes through a syscall bounce
+buffer, but the storage backend may still copy from RAM to a block device or
+cache. Metadata, control headers, and short operations still use ordinary
+copies. A future file `mmap` would be a separate ABI decision and is not implied
+by this protocol.
+
+## 6. Blocking, cancellation, and failure
+
+Every request carries a client-selected absolute deadline in `flags`/the
+negotiated control area; the implementation must convert it to the existing
+millisecond deadline mechanism. A deadline expiry produces `-ETIMEDOUT` if the
+server has not committed the operation. A cancel notification names the
+request ID. Cancellation is best-effort until the server's commit point; after
+commit it returns the committed result rather than pretending to undo a write.
+
+The server keeps at most 32 in-flight requests per client and a global bound
+of 256. A client with a full request ring receives `-ENOMEM` or must wait for a
+credit. The server must schedule across clients, not drain one client's ring
+forever. A stuck client consumes only its own credits and endpoint waiters.
+
+A client death closes its endpoint and revokes its transferred ring capability.
+The proxy marks its requests canceled; the server drains queued requests for
+that client without executing them and releases tokens and open descriptions.
+An operation already at its commit point may complete internally, but no reply
+is delivered to the dead client. A server must not retain a client memory
+mapping after endpoint teardown.
+
+Reads, lookup, stat, enumerate, and sync-status queries are retryable when the
+same request ID is replayed in the same epoch. `CLOSE` is logically idempotent
+inside the server, although a second client syscall still returns `EBADF` from
+the kernel handle table. `CREATE`, `UNLINK`, and `RENAME` are not safe to repeat
+by path: the request ID plus a bounded completion cache makes a retry of the
+same request return the original result without repeating it. A new request ID
+may legitimately observe `EEXIST` or `ENOENT`.
+
+For writes, the server defines a commit point. Before it, a timeout or crash
+means no bytes are visible. After it, the reply reports the committed byte
+count. If a client loses the reply, it retries the same request ID, not a new
+write. A volatile tmpfs server cannot promise recovery of committed bytes over
+a process crash; after restart the epoch changes and the client receives
+`ESTALE`/`EIO` and must reopen or recover from its source. A block-backed server
+must journal the commit before acknowledging `SYNC`; recovery replays or rolls
+back the whole operation.
+
+The supervisor restarts the server with a new epoch and rebinds a fresh mount
+capability only after storage recovery. Existing namespace entries are not
+silently changed: the supervisor explicitly rebinds them, which revokes old
+resolved handles under the current namespace semantics. Clients receive a
+lifecycle event and must reopen from a newly granted `Dir` capability.
+
+## 7. Storage and package-store use case
+
+The first backend is an in-memory tmpfs with the current bounds as a starting
+policy: 16 children per directory, 16 KiB per file, 128 KiB aggregate data,
+and 1024-byte current kernel I/O chunks. Those are implementation limits, not
+wire-format permissions; a server may negotiate larger ring transfers while
+retaining a job budget. A block-backed backend is later work and must provide a
+journaled commit point, recovery, and `SYNC` durability semantics.
+
+The native xero package store is an important mount. An `xpm` bundle is verified
+before import; its manifest and content-addressed files are installed as
+immutable nodes. Package activation creates a complete versioned directory,
+then performs one atomic `RENAME` into the active name. Readers holding old
+open descriptions continue to see their old node, while new lookups see the
+new version. `ENUMERATE` lists package versions and `STAT` exposes size and
+immutability without host paths or host inode numbers.
+
+Garbage collection is server policy, not a client unlink loop. The server marks
+nodes reachable from the package-store root, active names, retained rollback
+names, and live open descriptions; it can unlink only unmarked immutable names.
+A later block-backed implementation may compact unreferenced content-addressed
+blobs after `SYNC`. It must not collect a node still held by a client open
+-description or a capability lineage.
+
+## 8. Concurrency and ordering
+
+The reference implementation should use one serialized metadata executor per
+mount, with bounded worker threads for data I/O. Metadata operations affecting
+one directory are ordered by the executor. Requests from one client preserve
+request-ID order only where they target the same open description; independent
+requests may complete out of order, and the request ID pairs each reply.
+`RENAME` takes the mount metadata lock and is atomic with respect to lookup,
+open, enumerate, and stat.
+
+A worker pool must use fair round-robin admission across client queues and
+charge queued work to the client's job. No request may hold a metadata lock
+while waiting for a client endpoint or copying client memory. A deadline or
+cancellation releases a queued request; a server crash releases all requests
+with the epoch rather than blocking the supervisor.
+
+The server must serialize offset updates for one open-description ID. This
+matches the current `File::seek`/`read`/`write` locking requirement and prevents
+two cloned handles from duplicating or skipping bytes. Separate descriptions
+may read the same node concurrently. Directory enumeration uses a cursor tied
+to a directory generation; a mutation invalidates or restarts that cursor
+rather than returning a silently inconsistent list.
+
+## 9. ABI gaps and proposed future additions
+
+The current syscall set has `SYS_OPEN` 25, `SYS_READ` 26,
+`SYS_FILE_WRITE` 27, `SYS_SEEK` 28, `SYS_CREATE` 29, and `SYS_UNLINK` 30.
+There is no current kernel syscall for the following operations:
+
+- **`RENAME`:** proposed `SYS_RENAME` 31. Takes source and destination `Dir`
+  handles plus two bounded component names. Requires `CREATE` on both; same
+  mount only; atomically replaces a name according to a documented
+  file-versus-directory policy. Not implemented by this task.
+- **`STAT`:** proposed `SYS_STAT` 32. Takes a `Dir` handle and relative path or
+  a live file/dir handle and writes a bounded fixed metadata struct. Requires
+  `LOOKUP` for a path or liveness of the object handle. Not implemented.
+- **`ENUMERATE`:** proposed `SYS_ENUMERATE` 33. Takes a `Dir` handle and cursor,
+  writes a bounded list, and returns a new cursor plus directory generation.
+  Requires `LOOKUP`. Not implemented.
+- **`SYNC`:** proposed `SYS_SYNC` 34. Takes a mount/control handle and a
+  durability level; returns the committed sequence. Requires `CONTROL`.
+  Not implemented.
+- **Server bootstrap/mount:** no current syscall creates a server-backed `Dir`
+  proxy, installs an epoch, or attaches a per-client ring. This needs a
+  supervisor-facing mount/attach ABI or an explicit privileged service protocol;
+  it must not be hidden in `SYS_OPEN`.
+- **File bulk mapping:** no current syscall maps a file range into a client.
+  The shared-memory ring described here is explicit I/O bulk transport, not
+  file `mmap`; file-backed mappings remain an open M9 item.
+- **Atomic transaction/recovery:** no current syscall exposes a transaction or
+  journal. Atomic rename and block recovery are server protocol guarantees and
+  need no user-visible transaction syscall for the initial slice.
+
+Numbers 31–34 follow the existing filesystem numbering scheme, but reserving
+them here does not change the fixed ABI. The owner must approve and implement
+any new syscall; this task adds no kernel code or number.
+
+## 10. Worked traces
+
+### Trace A: open, read, close
+
+Assume the client holds a live `Dir` proxy for `base`, with `LOOKUP`, and the
+mount is epoch 7.
+
+1. The client reserves request slot 3 and writes `OPEN` request ID 41:
+   `epoch=7`, `client_token=base-token`, flags `READ`, path `hello`.
+2. It publishes slot 3 and sends endpoint notification `(request, 3, 41, 7)`.
+3. The server consumes the slot, resolves `hello` below `base-token`, creates
+   open-description ID `od-900`, and replies in reply slot 2 with status 0,
+   `arg0=od-900`, rights `READ|GRANT|CONTROL`.
+4. The client receives the reply and the kernel proxy installs a generation-tagged
+   `File` handle `h=0x...` tied to `od-900` and the original lineage.
+5. The client sends `READ` request ID 42 with `client_token=od-900` and
+   `arg0=17`. The request has no path and uses an inline or ring data result.
+6. The server reads at offset 0, copies `hello from tmpfs\n` into the reply
+   data area, advances the shared description offset to 17, and replies
+   `status=0, arg0=17`.
+7. The client copies or maps the result and returns 17 to its caller.
+8. The client invokes `SYS_CLOSE(h)`. The kernel first invalidates the local
+   generation and sends `CLOSE` request ID 43 for `od-900`.
+9. The server drops its open-description reference and replies status 0. If an
+   unlink had removed the name before step 8, the node is freed only now.
+10. A second `SYS_READ(h, ...)` returns `EBADF` in the kernel proxy and sends no
+    RPC. A replay of request 42 is answered from the same-epoch completion
+    cache, not performed a second time.
+
+### Trace B: rename with a crash between internal steps
+
+Assume source parent `versions`, destination parent `active`, and file `v2`.
+The client has `CREATE` on both directory proxies. It sends request ID 88:
+`RENAME`, source token, destination token, names `v2` and `current`, epoch 7.
+
+1. The server validates both tokens, same mount and epoch, and locks metadata.
+2. It records a rename transaction `(88, source, v2, destination, current)` in
+   its in-memory undo record (and in the block-backed journal before mutating
+   durable state).
+3. It removes the `current` destination name if the documented replacement
+   policy allows it, marks the transaction `prepared`, and is about to add the
+   source node under `active/current`.
+4. The server crashes at this point. No reply is sent.
+5. The supervisor restarts the server as epoch 8. For tmpfs, volatile state is
+   rebuilt from its configured seed and the transaction is lost; for a
+   block-backed backend, journal recovery rolls back or completes the whole
+   transaction, never exposes a half-renamed directory, and then acknowledges
+   `SYNC` only after recovery.
+6. The client's request ID 88 and tokens carry epoch 7, so the restarted server
+   returns no result for them. The proxy reports `ESTALE` and does not retry a
+   rename under a new request ID.
+7. The supervisor explicitly rebinds the mount name to a new epoch-8 `Dir`
+   capability. That rebind revokes old namespace-derived capabilities.
+8. The client reopens the mount and enumerates `active`. It observes either the
+   pre-rename state (rollback) or the complete post-rename state (commit), never
+   a state in which `current` is absent because the operation crashed halfway.
+
+This trace deliberately distinguishes atomic namespace mutation from durable
+survival: tmpfs can be atomic while the server is alive but cannot preserve
+state across a process crash; block backing adds journal recovery.
+
+## 11. Non-goals
+
+This protocol does not add signatures, package signing, compression, network
+filesystems, network fetch, Linux `.deb` or `.rpm` translation, distro
+rootfs/jails, install hooks, or scripts. It does not execute package contents.
+It does not create a global root, grant ambient authority, implement `fork`,
+implement file `mmap`, or pretend that the current kernel ABI already has
+rename, stat, enumerate, sync, mount, epoch, or server restart support.
