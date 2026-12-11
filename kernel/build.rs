@@ -22,6 +22,10 @@ fn main() {
     );
 
     // User programs: flat images linked at the domain's code base.
+    // The bomb image is embedded in the jobs probe, so it is built first and
+    // handed to the assembler as an absolute path.
+    build_user_image(&cc, &manifest, &out, "bomb", &[]);
+    build_user_image(&cc, &manifest, &out, "exit", &[]);
     for name in [
         "init",
         "ipc_server",
@@ -33,8 +37,17 @@ fn main() {
         "edu",
         "virtio_console",
         "virtio_block",
+        "jobs",
     ] {
-        build_user_image(&cc, &manifest, &out, name);
+        let extra = if name == "jobs" {
+            vec![
+                format!("-DBOMB_BIN=\"{}\"", out.join("bomb.bin").display()),
+                format!("-DEXIT_BIN=\"{}\"", out.join("exit.bin").display()),
+            ]
+        } else {
+            Vec::new()
+        };
+        build_user_image(&cc, &manifest, &out, name, &extra);
     }
 
     // Generate one interrupt stub per vector. Vectors that push an error code
@@ -120,12 +133,21 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/edu.S");
     println!("cargo:rerun-if-changed=../user/virtio_console.S");
     println!("cargo:rerun-if-changed=../user/virtio_block.S");
+    println!("cargo:rerun-if-changed=../user/bomb.S");
+    println!("cargo:rerun-if-changed=../user/exit.S");
+    println!("cargo:rerun-if-changed=../user/jobs.S");
     println!("cargo:rerun-if-changed=kernel.ld");
 }
 
 /// Assemble and link `user/<name>.S` into a flat binary at 0x400000, then copy
 /// the loadable bytes into `OUT_DIR` for `include_bytes!`.
-fn build_user_image(cc: &str, manifest: &std::path::Path, out: &std::path::Path, name: &str) {
+fn build_user_image(
+    cc: &str,
+    manifest: &std::path::Path,
+    out: &std::path::Path,
+    name: &str,
+    extra: &[String],
+) {
     let src = manifest.join(format!("../user/{name}.S"));
     let elf = out.join(format!("{name}.elf"));
     let bin = out.join(format!("{name}.bin"));
@@ -142,6 +164,7 @@ fn build_user_image(cc: &str, manifest: &std::path::Path, out: &std::path::Path,
             elf.to_str().unwrap(),
             src.to_str().unwrap(),
         ])
+        .args(extra)
         .status()
         .unwrap_or_else(|_| panic!("failed to spawn linker for user/{name}.S"));
     assert!(status.success(), "gcc failed to link user/{name}.S");

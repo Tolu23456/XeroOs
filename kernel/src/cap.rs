@@ -56,12 +56,16 @@ impl Rights {
     pub const LOOKUP: Self = Self(1 << 9);
     /// May wait for a `Process` to exit and read its status.
     pub const WAIT: Self = Self(1 << 10);
+    /// May start a child process charged to a `Job`.
+    pub const SPAWN: Self = Self(1 << 11);
+    /// May freeze, thaw, or kill a `Job` and its descendants.
+    pub const KILL: Self = Self(1 << 12);
 
     /// No rights. Useful for a liveness check on an existing handle.
     pub const NONE: Self = Self(0);
 
     /// Every right the kernel defines. A mask with any other bit is rejected.
-    pub const ALL: Self = Self((1 << 11) - 1);
+    pub const ALL: Self = Self((1 << 13) - 1);
 
     /// Everything an endpoint handle can carry.
     pub const ENDPOINT: Self = Self::SEND
@@ -99,6 +103,13 @@ impl Rights {
     /// Everything an IRQ line handle can carry. Device discovery installs these.
     #[allow(dead_code)]
     pub const IRQ: Self = Self::WAIT.union(Self::GRANT).union(Self::CONTROL);
+
+    /// Everything a job handle can carry: start children in it, control it, and
+    /// pass it on.
+    pub const JOB: Self = Self::SPAWN
+        .union(Self::KILL)
+        .union(Self::GRANT)
+        .union(Self::CONTROL);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -169,6 +180,8 @@ pub enum Object {
     /// The authority to map a PCI function's memory BARs. The grant holds only
     /// decoded geometry; no physical page is mapped until `SYS_MMIO_MAP`.
     Device(Arc<crate::device::DeviceGrant>),
+    /// The budget and lifecycle authority over a subtree of processes.
+    Job(Arc<crate::job::Job>),
 }
 
 impl Object {
@@ -216,6 +229,14 @@ impl Object {
     pub fn device(&self) -> Option<&Arc<crate::device::DeviceGrant>> {
         match self {
             Object::Device(grant) => Some(grant),
+            _ => None,
+        }
+    }
+
+    /// The job behind this object, if it is one.
+    pub fn job(&self) -> Option<&Arc<crate::job::Job>> {
+        match self {
+            Object::Job(job) => Some(job),
             _ => None,
         }
     }

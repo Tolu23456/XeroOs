@@ -28,9 +28,10 @@ They are load-bearing for each other:
 
 1. **Bounded kill:** any process terminates within `T_kill = 250 ms`,
    regardless of what it is doing. Waits accept an explicit millisecond
-   deadline and return `ETIMEDOUT`; a zero deadline currently means "no
-   deadline" until the job-control kill path lands (ADR-0029), so a blocked
-   thread parks only itself and never stops the scheduler.
+   deadline and return `ETIMEDOUT`; a zero deadline is bounded to 60 s, so a
+   blocked thread parks only itself and never stops the scheduler. Job control
+   (ADR-0038) makes the kill a tree operation: kill a job, and its descendants
+   die with it.
 2. **Bounded detach:** the window close action is a control-plane operation
    handled by the supervisor. It works even when the application's event loop
    is frozen.
@@ -82,7 +83,7 @@ user-space service.
 | `Timer` | One-shot or periodic deadline |
 | `Device` | An MMIO/IRQ/DMA grant |
 | `File` | A handle to a file-server object |
-| `Job` | A budget tree: quotas, accounting, kill scope |
+| `Job` | A budget tree: frame/thread/child ceilings, freeze and kill scope |
 | `Domain` | An isolated component: address space + handles + namespace |
 
 Objects are referenced only through **handles** in a per-domain table. A handle
@@ -565,6 +566,39 @@ the console control/multiport queues.
   self-test routes a vector and uses a self-IPI to wake a blocked waiter; the
   ring-3 `mmio` probe does the same through its device grant.
 
+## Jobs, budgets, and kill (ADR-0038)
+
+- **Attribution:** every `Domain` is constructed with exactly one `Arc<Job>`,
+  and every `Thread` inherits it. Boot domains and the kernel live in the
+  unlimited root job; `SYS_SPAWN` keeps a child in the caller's job, and
+  `SYS_SPAWN_IN` moves it into an explicit job handle.
+- **Budgets:** a job counts frames, thread records, and child jobs. Charges are
+  CAS admissions taken before the resource and released when it is freed; a
+  child's requested ceilings are clamped to what the parent has left. A domain
+  under its own hard cap still fails when the job has spent everything.
+- **Tree:** a job holds its children weakly and a child holds its parent weakly,
+  so handles and domains own lifetime, not the tree. `MAX_JOBS` (64) caps
+  admission. `kill`, `freeze`, and `thaw` walk the live children.
+- **Lifecycle:** `kill` is terminal. `freeze` holds CPU work without releasing
+  memory; the scheduler parks the running thread and any ready candidate from a
+  frozen job in a distinct `Parked` state, and `thaw` unparks those threads.
+  A global frozen-job counter reduces the selection check to one relaxed load
+  while nothing is frozen.
+- **Enforcement:** frame allocation and thread admission check the job ceiling;
+  `block_until` returns `EKILLED` for a killed job; the scheduler reaps a killed
+  running thread with `KILLED_STATUS` and reclaims a killed ready thread before
+  it runs; the syscall fast path stops a thread woken by a kill before it
+  returns to ring 3. `send`, `recv`, `irq::wait`, and `Process::wait` remove
+  their own wait-list entry after a kill wake, so a reaped record cannot be
+  woken later.
+- **Syscalls:** `SYS_JOB_CREATE` (22), `SYS_JOB_CONTROL` (23), and
+  `SYS_SPAWN_IN` (24); rights `SPAWN` (1 << 11) and `KILL` (1 << 12).
+- **Proof:** the ring-3 `jobs` probe fills a six-thread job with a
+  self-spawning bomb until `ENOMEM` while it keeps running, proves a child
+  spawned into a frozen job does not exit until the thaw, and proves a killed
+  job drops every child with `KILLED_STATUS` and refuses new work with
+  `EKILLED`. The monitor also requires the scheduler's killed-thread counter.
+
 ## Memory objects and zero-copy (M6)
 
 - **Object:** a `MemoryObject` owns a list of zeroed physical frames and a
@@ -657,13 +691,16 @@ the console control/multiport queues.
 - **Admission:** `MAX_THREADS` (40) bounds live thread records. A CAS on the
   live counter reserves a slot before the stack is allocated, so concurrent
   spawns cannot overshoot, and 40 stacks fit the 1 MiB heap with room for
-  metadata. `SYS_SPAWN` uses a fallible spawn and returns `ENOMEM` at the cap;
+  metadata. A second CAS charges the thread to its job, which has its own
+  ceiling, so a fork bomb stops at its job's budget rather than at the global
+  one. `SYS_SPAWN` uses a fallible spawn and returns `ENOMEM` at either limit;
   a ring-3 fork bomb can no longer exhaust the heap and panic the kernel
-  (ADR-0029).
+  (ADR-0029, ADR-0038).
 - **Scheduling:** each CPU has its own run queue and idle thread. The timer
   handler calls `schedule`, which requeues the running thread, pops the next
   ready one, and switches. A thread can also call `yield_now`. Threads are
-  pinned to the CPU that created them in M3.
+  pinned to the CPU that created them in M3. A killed running thread is reaped
+  with `KILLED_STATUS`; a frozen one is parked until a thaw (ADR-0038).
 - **Preemption:** `schedule` runs inside the timer interrupt. The preempted
   thread's entire interrupt frame stays on its kernel stack; switching back
   resumes inside the handler and `iretq` returns to the interrupted code.

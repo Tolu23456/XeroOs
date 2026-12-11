@@ -82,6 +82,15 @@ pub const SYS_DMA_MAP: u64 = 20;
 /// Remove a DMA mapping: `rdi` device handle, `rsi` device address, `rdx`
 /// page count. The range must exactly match one installed by `SYS_DMA_MAP`.
 pub const SYS_DMA_UNMAP: u64 = 21;
+/// Create a child job: `rdi` name pointer, `rsi` length, `rdx` frame ceiling,
+/// `r10` thread ceiling, `r8` child-job ceiling. Returns a handle carrying
+/// SPAWN|KILL.
+pub const SYS_JOB_CREATE: u64 = 22;
+/// Control a job: `rdi` job handle, `rsi` action (0 freeze, 1 thaw, 2 kill).
+pub const SYS_JOB_CONTROL: u64 = 23;
+/// Spawn into a job: `rdi` image pointer, `rsi` length, `rdx` job handle.
+/// Requires SPAWN on the job.
+pub const SYS_SPAWN_IN: u64 = 24;
 
 /// Largest memory object, in pages (4 MiB), so one request cannot exhaust the
 /// allocator.
@@ -113,6 +122,8 @@ static EDU_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/edu.bin"));
 static CONSOLE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/virtio_console.bin"));
 /// Ring-3 virtio block read driver.
 static BLOCK_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/virtio_block.bin"));
+/// Ring-3 job budget and kill probe.
+static JOBS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/jobs.bin"));
 
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
@@ -193,6 +204,8 @@ static BLOCK_DEVICE_HANDLE: AtomicU64 = AtomicU64::new(0);
 static BLOCK_MEMORY_HANDLE: AtomicU64 = AtomicU64::new(0);
 static BLOCK_DONE: AtomicBool = AtomicBool::new(false);
 static BLOCK_FAILED: AtomicBool = AtomicBool::new(false);
+static JOBS_DONE: AtomicBool = AtomicBool::new(false);
+static JOBS_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Magic word that identifies the block driver's layout page.
 pub const BLOCK_MAGIC: u64 = 0x004b_4c42_5452_4956; // "VIRTBLK"
@@ -601,6 +614,16 @@ pub fn block_prepared() -> bool {
 /// Whether the block driver finished, successfully or not.
 pub fn block_finished() -> bool {
     BLOCK_DONE.load(Ordering::Acquire) || BLOCK_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the job probe has reported, successfully or not.
+pub fn jobs_finished() -> bool {
+    JOBS_DONE.load(Ordering::Acquire) || JOBS_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the job probe exited cleanly.
+pub fn jobs_ok() -> bool {
+    JOBS_DONE.load(Ordering::Acquire) && !JOBS_FAILED.load(Ordering::Acquire)
 }
 
 /// Failure code the block driver recorded in the layout page, or zero.
@@ -1063,12 +1086,89 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             } else {
                 let mut image = alloc::vec![0u8; len];
                 match crate::user::copy_from_user(frame.rdi as usize, len, &mut image) {
-                    Ok(_) => match spawn_image(&image) {
+                    Ok(_) => match spawn_image(&image, crate::thread::current_job()) {
                         Ok(handle) => handle,
                         Err(code) => code,
                     },
                     Err(code) => code,
                 }
+            };
+        }
+        SYS_SPAWN_IN => {
+            let len = frame.rsi as usize;
+            frame.rax = if len == 0 || len > MAX_IMAGE_BYTES {
+                EINVAL
+            } else {
+                match current_domain().cap(frame.rdx, Rights::SPAWN) {
+                    Ok(cap) => match cap.object.job() {
+                        Some(job) => {
+                            let mut image = alloc::vec![0u8; len];
+                            match crate::user::copy_from_user(frame.rdi as usize, len, &mut image) {
+                                Ok(_) => match spawn_image(&image, job.clone()) {
+                                    Ok(handle) => handle,
+                                    Err(code) => code,
+                                },
+                                Err(code) => code,
+                            }
+                        }
+                        None => EBADF,
+                    },
+                    Err(code) => code,
+                }
+            };
+        }
+        SYS_JOB_CREATE => {
+            const JOB_NAME: usize = crate::job::JOB_NAME_MAX;
+            let len = frame.rsi as usize;
+            frame.rax = if len == 0 || len > JOB_NAME {
+                EINVAL
+            } else {
+                let mut name = [0u8; JOB_NAME];
+                match crate::user::copy_from_user(frame.rdi as usize, len, &mut name) {
+                    Ok(_) => {
+                        let limits = crate::job::Limits {
+                            frames: frame.rdx as usize,
+                            threads: frame.r10 as usize,
+                            children: frame.r8 as usize,
+                        };
+                        match crate::thread::current_job().child(&name[..len], limits) {
+                            Some(job) => match Object::try_arc(|| Object::Job(job)) {
+                                Some(object) => {
+                                    match current_domain().install_cap(object, Rights::JOB) {
+                                        Some(handle) => handle,
+                                        None => ENOMEM,
+                                    }
+                                }
+                                None => ENOMEM,
+                            },
+                            None => ENOMEM,
+                        }
+                    }
+                    Err(code) => code,
+                }
+            };
+        }
+        SYS_JOB_CONTROL => {
+            frame.rax = match current_domain().cap(frame.rdi, Rights::KILL) {
+                Ok(cap) => match cap.object.job() {
+                    Some(job) => match frame.rsi {
+                        0 => {
+                            job.freeze();
+                            0
+                        }
+                        1 => {
+                            job.thaw();
+                            0
+                        }
+                        2 => {
+                            job.kill();
+                            0
+                        }
+                        _ => EINVAL,
+                    },
+                    None => EBADF,
+                },
+                Err(code) => code,
             };
         }
         SYS_WAIT => {
@@ -1360,6 +1460,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         BLOCK_FAILED.store(true, Ordering::Release);
                     }
                 }
+                "jobs" => {
+                    JOBS_DONE.store(true, Ordering::Release);
+                    if !success {
+                        JOBS_FAILED.store(true, Ordering::Release);
+                    }
+                }
                 _ => {}
             }
             // Return to ring 0 instead of back to user. CS=0x08 makes the ISR
@@ -1390,6 +1496,18 @@ pub fn dispatch(frame: &mut InterruptFrame) {
 /// layout-identical to the ISR frame.
 #[no_mangle]
 pub extern "C" fn syscall_dispatch(frame: *mut InterruptFrame) {
+    // A killed job stops even if it returns from a blocking syscall before the
+    // next timer tick. The scheduler handles a thread that is still running;
+    // this handles one that was just woken and is about to return to user mode.
+    // Only the fast path is checked: the legacy `int 0x80` self-test runs before
+    // the first thread exists, so it must not touch per-CPU thread state.
+    let current = crate::thread::current();
+    if !current.is_null() && unsafe { (*current).job.killed() } {
+        crate::process::exit_current(crate::process::KILLED_STATUS);
+        crate::job::note_killed_thread();
+        crate::thread::exit();
+    }
+
     // SAFETY: `syscall_entry` passes a complete frame on the kernel stack.
     unsafe {
         // The return RIP was written by the CPU from its own instruction
@@ -1654,16 +1772,25 @@ fn prepare_child(domain: &Domain, image: &[u8]) -> bool {
 
 /// Create a child domain, install its process handle in the caller, then start
 /// the child at `CODE_VIRT` in ring 3.
-fn spawn_image(image: &[u8]) -> Result<u64, u64> {
+fn spawn_image(image: &[u8], job: Arc<crate::job::Job>) -> Result<u64, u64> {
     if image.is_empty() || image.len() > MAX_IMAGE_BYTES {
         return Err(EINVAL);
+    }
+    if job.killed() {
+        return Err(crate::job::EKILLED);
     }
 
     let parent = current_domain();
     let id = crate::domain::next_id();
     let child = Arc::new(
-        Domain::with_address_space(id, "service", CHILD_SOFT_FRAMES, CHILD_HARD_FRAMES)
-            .ok_or(ENOMEM)?,
+        Domain::with_job(
+            id,
+            "service",
+            CHILD_SOFT_FRAMES,
+            CHILD_HARD_FRAMES,
+            job,
+        )
+        .ok_or(ENOMEM)?,
     );
     let process = crate::process::Process::new(&child);
 
@@ -1752,6 +1879,11 @@ pub extern "C" fn block(_arg: usize) -> ! {
     let device = BLOCK_DEVICE_HANDLE.load(Ordering::Acquire) as usize;
     let memory = BLOCK_MEMORY_HANDLE.load(Ordering::Acquire) as usize;
     run_image2(BLOCK_IMAGE, device, memory)
+}
+
+/// Run the job budget and fork-bomb kill probe.
+pub extern "C" fn jobs(_arg: usize) -> ! {
+    run_image(JOBS_IMAGE, 0)
 }
 
 #[no_mangle]

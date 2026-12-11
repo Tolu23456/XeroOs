@@ -23,6 +23,8 @@ use crate::thread::{self, Thread};
 /// Exit status encoded for a ring-3 fault. The low bits carry the vector, so a
 /// supervisor can tell a crash from a deliberate nonzero exit.
 pub const FAULT_STATUS_BASE: u64 = 0xFA17_0000;
+/// Exit status recorded when a job kill stops a process.
+pub const KILLED_STATUS: u64 = 0x4B11_0000;
 
 struct State {
     status: Option<u64>,
@@ -92,10 +94,22 @@ impl Process {
             }
 
             // SAFETY: `current` is the calling thread, which is running now.
-            unsafe { thread::block_until(current, deadline) };
+            if !unsafe { thread::block_until(current, deadline) } {
+                return Err(crate::job::EKILLED);
+            }
             state.waiters.push(current);
             drop(state);
             thread::yield_now();
+
+            // A kill wake can arrive from the job, not this process. Remove the
+            // entry so a later exit never wakes a reaped record.
+            if thread::killed_current() {
+                let mut state = self.state.lock();
+                if let Some(index) = state.waiters.iter().position(|&thread| thread == current) {
+                    state.waiters.swap_remove(index);
+                }
+                return Err(crate::job::EKILLED);
+            }
 
             if thread::take_timeout() {
                 let mut state = self.state.lock();

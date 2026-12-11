@@ -301,6 +301,26 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         println!("    virtio : not present (block)");
     }
 
+    // A ring-3 fork bomb must be bounded by its job and then killable. The
+    // probe creates the job, fills it with self-spawning children, kills it,
+    // and checks that every child reports the kill status.
+    let jobs_start = time::ticks();
+    while !crate::sys::jobs_finished() && time::ticks().wrapping_sub(jobs_start) < 400 {
+        core::hint::spin_loop();
+    }
+    if crate::sys::jobs_ok() && crate::job::killed_threads() > 0 {
+        println!(
+            "    jobs   : ok (fork bomb killed, {} threads)",
+            crate::job::killed_threads()
+        );
+    } else {
+        println!(
+            "    jobs   : FAIL (done={} killed={})",
+            crate::sys::jobs_finished(),
+            crate::job::killed_threads()
+        );
+    }
+
     // One user domain must be able to send to another through a capability.
     let ipc_start = time::ticks();
     while !crate::sys::ipc_done() && time::ticks().wrapping_sub(ipc_start) < 50 {

@@ -40,6 +40,12 @@ pub enum State {
     Running = 1,
     Blocked = 2,
     Dead = 3,
+    /// Runnable work stopped by a job freeze.
+    ///
+    /// Distinct from `Blocked` because a thaw resumes a parked thread directly,
+    /// while a blocked thread must still be woken by its primitive. A killed
+    /// job takes a parked thread too, so a kill never leaves one behind.
+    Parked = 4,
 }
 
 #[allow(dead_code)]
@@ -68,6 +74,14 @@ pub struct Thread {
     /// The supervised process this thread belongs to, if any. `SYS_EXIT` and
     /// the fault path record the status through it.
     pub process: SpinLock<Option<Arc<crate::process::Process>>>,
+    /// Set when a kill moved this thread out of `Blocked`.
+    ///
+    /// Such a thread may still be in a primitive's wait list, so the scheduler
+    /// must let it run once to remove itself instead of reaping it.
+    woken_by_kill: AtomicBool,
+    /// The job this thread is charged to. Read by the scheduler on every
+    /// preemption to decide whether the thread may keep the CPU.
+    pub job: Arc<crate::job::Job>,
 }
 
 // SAFETY: a `Thread` is owned by exactly one CPU at a time. The scheduler
@@ -111,12 +125,22 @@ fn create_capped(
     process: Option<Arc<crate::process::Process>>,
     limit: u64,
 ) -> Option<*mut Thread> {
+    let job = domain.job().clone();
+
+    // Admission is charged to the job first, then to the global arena. A job
+    // that has spent its thread budget fails here without allocating anything,
+    // so a fork bomb stops at its own ceiling rather than at the global one.
+    if !job.budget().reserve_thread() {
+        return None;
+    }
+
     // Reserve a slot before touching the heap. The CAS loop is the single
     // admission point for thread creation, so concurrent spawns on different
     // CPUs cannot overshoot the cap.
     let mut live = LIVE.load(Ordering::Acquire);
     loop {
         if live >= limit {
+            job.budget().release_thread();
             return None;
         }
         match LIVE.compare_exchange_weak(
@@ -135,6 +159,7 @@ fn create_capped(
     let stack = unsafe { alloc(layout) };
     if stack.is_null() {
         LIVE.fetch_sub(1, Ordering::AcqRel);
+        job.budget().release_thread();
         return None;
     }
 
@@ -152,13 +177,17 @@ fn create_capped(
         cpu: AtomicU32::new(cpu_id as u32),
         switches: AtomicU64::new(0),
         domain,
+        job: job.clone(),
         ipc: SpinLock::new(None),
         deadline: AtomicU64::new(0),
         timed_out: AtomicBool::new(false),
+        woken_by_kill: AtomicBool::new(false),
         process: SpinLock::new(process),
     });
 
-    Some(Box::into_raw(thread))
+    let thread = Box::into_raw(thread);
+    job.budget().attach_thread(thread as usize);
+    Some(thread)
 }
 
 /// Free a dead thread's stack and record.
@@ -171,11 +200,15 @@ unsafe fn reap(thread: *mut Thread) {
     }
     // SAFETY: the caller guarantees the thread is dead and unreferenced.
     unsafe {
-        let thread = Box::from_raw(thread);
-        if let Some(layout) = thread.stack_layout {
-            dealloc(thread.stack as *mut u8, layout);
+        let thread_box = Box::from_raw(thread);
+        // Leave the job before the record is freed: a kill holds this list
+        // while it wakes members, so the pointer cannot be used after this.
+        thread_box.job.budget().detach_thread(thread as usize);
+        thread_box.job.budget().release_thread();
+        if let Some(layout) = thread_box.stack_layout {
+            dealloc(thread_box.stack as *mut u8, layout);
         }
-        // `thread` drops here, releasing the record.
+        // `thread_box` drops here, releasing the record (and its job reference).
     }
     LIVE.fetch_sub(1, Ordering::Relaxed);
 }
@@ -252,12 +285,19 @@ pub fn init() {
         cpu: AtomicU32::new(0),
         switches: AtomicU64::new(0),
         domain: domain::kernel(),
+        job: crate::job::Job::root(),
         ipc: SpinLock::new(None),
         deadline: AtomicU64::new(0),
         timed_out: AtomicBool::new(false),
+        woken_by_kill: AtomicBool::new(false),
         process: SpinLock::new(None),
     });
     LIVE.fetch_add(1, Ordering::Relaxed);
+    // The boot thread is reaped like any other, so it must be charged and
+    // attached the same way `create` does; otherwise its reap would release a
+    // thread slot it never took.
+    boot.job.budget().reserve_thread();
+    boot.job.budget().attach_thread(core::ptr::addr_of!(*boot) as usize);
     cpu.current.store(Box::into_raw(boot), Ordering::Relaxed);
 
     let idle = create(0, domain::kernel(), "idle", idle_entry, 0, None)
@@ -383,12 +423,19 @@ static BLOCKED: SpinLock<Vec<usize>> = SpinLock::new(Vec::new());
 /// The caller must have arranged a wakeup first, under the same lock that the
 /// waker will use.
 ///
+/// Returns `false` without blocking when the thread's job is already killed;
+/// the caller then reports `EKILLED`. A frozen job still blocks, because a
+/// freeze is meant to pause work until it is thawed.
+///
 /// # Safety
 /// `thread` must be the running thread and must not be woken before it is
 /// registered with the primitive that will wake it.
-pub unsafe fn block_until(thread: *mut Thread, deadline: u64) {
+pub unsafe fn block_until(thread: *mut Thread, deadline: u64) -> bool {
     // SAFETY: guaranteed by the caller.
     unsafe {
+        if (*thread).job.killed() {
+            return false;
+        }
         (*thread).deadline.store(deadline, Ordering::Relaxed);
         (*thread).timed_out.store(false, Ordering::Relaxed);
         // Publish the deadline before the state flips, so the timer either
@@ -396,6 +443,7 @@ pub unsafe fn block_until(thread: *mut Thread, deadline: u64) {
         // valid deadline.
         BLOCKED.lock().push(thread as usize);
         (*thread).state.store(State::Blocked as u8, Ordering::Release);
+        true
     }
 }
 
@@ -413,7 +461,12 @@ pub fn check_timeouts(now: u64) {
             // SAFETY: entries are live thread records; a dead or ready one is
             // stale and can be dropped from the list.
             let state = unsafe { (*thread).state.load(Ordering::Acquire) };
-            if state == State::Dead as u8 || state == State::Ready as u8 {
+            // Only a genuinely blocked thread has a deadline to enforce. A
+            // ready, dead, or parked thread is a stale entry and is dropped.
+            if state == State::Dead as u8
+                || state == State::Ready as u8
+                || state == State::Parked as u8
+            {
                 blocked.swap_remove(index);
                 continue;
             }
@@ -526,6 +579,11 @@ fn request_resched(cpu: usize) {
 
 /// Make a blocked thread runnable again.
 ///
+/// A frozen job turns the wake into a park: the primitive that woke the thread
+/// has already removed it from its own wait list, so the thread is runnable in
+/// principle but must not run until a thaw. A killed job always wins over a
+/// freeze, so a kill takes parked threads as well as blocked ones.
+///
 /// # Safety
 /// `thread` must be a live thread that is either blocked or already runnable.
 /// A thread that is running on another CPU must not be woken.
@@ -535,20 +593,67 @@ pub unsafe fn wake(thread: *mut Thread) {
     }
     // SAFETY: guaranteed by the caller.
     unsafe {
+        let killed = (*thread).job.killed();
+        let target = if !killed && (*thread).job.frozen() {
+            State::Parked as u8
+        } else {
+            State::Ready as u8
+        };
+
+        loop {
+            let state = (*thread).state.load(Ordering::Acquire);
+            let wakable = state == State::Blocked as u8
+                || (killed && state == State::Parked as u8);
+            if !wakable {
+                return;
+            }
+            // Mark before the transition so a scheduler that observes Ready
+            // also observes that the wait list may still name this thread.
+            if killed && state == State::Blocked as u8 {
+                (*thread).woken_by_kill.store(true, Ordering::Relaxed);
+            }
+            if (*thread)
+                .state
+                .compare_exchange(state, target, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                BLOCKED.lock().retain(|&entry| entry != thread as usize);
+                if target == State::Ready as u8 {
+                    // The thread may have been parked on another CPU. If that
+                    // CPU is idle or busy with something long, an IPI makes it
+                    // pick up the ready thread now instead of at the next tick.
+                    enqueue_ready(thread);
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// Resume a thread that a freeze parked.
+///
+/// A thaw calls this for every member. Threads blocked on a primitive are left
+/// alone: they are not parked and will wake through their own path, at which
+/// point a still-frozen job parks them again.
+///
+/// # Safety
+/// `thread` must be a live member of the job being thawed.
+pub unsafe fn unpark(thread: *mut Thread) {
+    if thread.is_null() {
+        return;
+    }
+    // SAFETY: guaranteed by the caller.
+    unsafe {
         if (*thread)
             .state
             .compare_exchange(
-                State::Blocked as u8,
+                State::Parked as u8,
                 State::Ready as u8,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
             .is_ok()
         {
-            BLOCKED.lock().retain(|&entry| entry != thread as usize);
-            // The thread may have been parked on another CPU. If that CPU is
-            // idle or busy with something long, an IPI makes it pick up the
-            // ready thread now instead of at the next timer tick.
             enqueue_ready(thread);
         }
     }
@@ -598,6 +703,26 @@ pub fn current_domain_arc() -> Arc<Domain> {
     unsafe { (*current).domain.clone() }
 }
 
+    /// The calling thread's job, or the root job from a kernel context.
+    pub fn current_job() -> Arc<crate::job::Job> {
+        let current = cpu::current().current.load(Ordering::Relaxed);
+        if current.is_null() {
+            return crate::job::Job::root();
+        }
+        // SAFETY: `current` is the live thread on this CPU.
+        unsafe { (*current).job.clone() }
+    }
+
+/// Whether the calling thread's job has been killed.
+///
+/// Blocking primitives use this after a wake to remove themselves from their
+/// own wait lists before returning `EKILLED`; a kill wake does not know which
+/// primitive a thread was waiting on.
+pub fn killed_current() -> bool {
+    let current = current();
+    !current.is_null() && unsafe { (*current).job.killed() }
+}
+
 /// Top of the calling thread's kernel stack, for a ring-0 return from ring 3.
 pub fn current_stack_top() -> usize {
     let current = cpu::current().current.load(Ordering::Relaxed);
@@ -632,19 +757,100 @@ pub fn schedule() {
     let prev_state = unsafe { (*prev).state.load(Ordering::Relaxed) };
     let idle = cpu.idle.load(Ordering::Relaxed);
 
-    let next = {
+    // A stopped job must not keep the CPU. Handle the death or the park before
+    // taking the run-queue lock, because recording an exit wakes waiters and a
+    // wake enqueues on this same queue.
+    let mut requeue = prev_state == State::Running as u8 && prev != idle;
+    if requeue {
+        // SAFETY: `prev` is live and running on this CPU.
+        let killed = unsafe { (*prev).job.killed() };
+        let frozen = unsafe { (*prev).job.frozen() };
+        if killed {
+            // SAFETY: this CPU owns `prev`; the reap slot was drained above, so
+            // parking here cannot lose an earlier dead thread.
+            unsafe {
+                if let Some(process) = (*prev).process.lock().clone() {
+                    process.exit(crate::process::KILLED_STATUS);
+                }
+                (*prev).state.store(State::Dead as u8, Ordering::Relaxed);
+                cpu.reap.store(prev, Ordering::Release);
+            }
+            crate::job::note_killed_thread();
+            requeue = false;
+        } else if frozen {
+            // Frozen is not dead: the thread keeps its stack and its pages and
+            // is resumed in place by a thaw.
+            // SAFETY: as above.
+            unsafe { (*prev).state.store(State::Parked as u8, Ordering::Relaxed) };
+            requeue = false;
+        }
+    }
+
+    let check_frozen = crate::job::any_frozen();
+    let mut popped = {
         // `schedule` already disabled interrupts on this CPU.
         let mut queue = cpu.run_queue.lock_no_irq();
-        if prev_state == State::Running as u8 && prev != idle {
+        if requeue {
             // SAFETY: as above.
             unsafe { (*prev).state.store(State::Ready as u8, Ordering::Relaxed) };
             queue.push_back(prev as usize);
         }
         queue.pop_front()
     };
+    let next = loop {
+        let Some(addr) = popped else {
+            break None;
+        };
+        let candidate = addr as *mut Thread;
+
+        // A killed thread that is only ready must not execute even one slice.
+        // A thread that the kill woke out of `Blocked` may still be named by a
+        // primitive's wait list, so it must run once to remove itself; the
+        // syscall gate or the next tick then stops it. A thread that was
+        // already ready (a fresh spawn, or work queued before the kill) has no
+        // such list, so it can be reclaimed here. `prev` is still running on
+        // this CPU's stack and is handled by the top-of-schedule check.
+        // SAFETY: run-queue entries are live threads.
+        if candidate != prev && unsafe { (*candidate).job.killed() } {
+            // SAFETY: as above.
+            if unsafe {
+                !(*candidate)
+                    .woken_by_kill
+                    .load(Ordering::Relaxed)
+            } {
+                // SAFETY: the candidate was removed from its run queue and is
+                // not running, so neither its stack nor its record is
+                // referenced, and no wait list can name it.
+                unsafe {
+                    (*candidate).state.store(State::Dead as u8, Ordering::Relaxed);
+                    if let Some(process) = (*candidate).process.lock().clone() {
+                        process.exit(crate::process::KILLED_STATUS);
+                    }
+                    reap(candidate);
+                }
+                crate::job::note_killed_thread();
+                popped = cpu.run_queue.lock_no_irq().pop_front();
+                continue;
+            }
+        }
+
+        // A frozen job's threads do not run, even if they were made ready
+        // before the freeze (a wake, a fresh spawn, or a task that was already
+        // queued). Parking them here is what makes freeze hold from the moment
+        // it is requested, not just at the next preemption.
+        let park =
+            check_frozen && unsafe { (*candidate).job.frozen() && !(*candidate).job.killed() };
+        if park {
+            // SAFETY: as above. A thaw unparks it; a kill still takes it.
+            unsafe { (*candidate).state.store(State::Parked as u8, Ordering::Relaxed) };
+            popped = cpu.run_queue.lock_no_irq().pop_front();
+            continue;
+        }
+        break Some(candidate);
+    };
 
     let next = match next {
-        Some(addr) => addr as *mut Thread,
+        Some(thread) => thread,
         None => idle,
     };
     if next.is_null() {

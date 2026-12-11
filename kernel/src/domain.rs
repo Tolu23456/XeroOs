@@ -127,6 +127,11 @@ impl HandleSlot {
 pub struct Domain {
     pub id: u64,
     pub name: &'static str,
+    /// The budget and lifecycle this domain is charged to.
+    ///
+    /// Immutable after construction: a domain never changes job, so the frame
+    /// and scheduler hot paths read this without a lock.
+    job: Arc<crate::job::Job>,
     /// Fair share, in 4 KiB frames.
     pub soft_limit: usize,
     /// Absolute cap, in 4 KiB frames.
@@ -158,6 +163,7 @@ impl Domain {
         Self {
             id,
             name,
+            job: crate::job::Job::root(),
             soft_limit,
             hard_limit,
             charged: AtomicUsize::new(0),
@@ -179,6 +185,7 @@ impl Domain {
         Self {
             id: 0,
             name: "kernel",
+            job: crate::job::Job::root(),
             soft_limit: usize::MAX,
             hard_limit: usize::MAX,
             charged: AtomicUsize::new(0),
@@ -197,6 +204,11 @@ impl Domain {
     /// Frames currently charged to this domain.
     pub fn charged(&self) -> usize {
         self.charged.load(Ordering::Acquire)
+    }
+
+    /// The job this domain spends from.
+    pub fn job(&self) -> &Arc<crate::job::Job> {
+        &self.job
     }
 
     /// Frames returned to the allocator by soft-quota reclaim.
@@ -345,7 +357,19 @@ impl Domain {
         soft_limit: usize,
         hard_limit: usize,
     ) -> Option<Self> {
-        let domain = Self::new(id, name, soft_limit, hard_limit);
+        Self::with_job(id, name, soft_limit, hard_limit, crate::job::Job::root())
+    }
+
+    /// As `with_address_space`, charged to `job` instead of the root job.
+    pub fn with_job(
+        id: u64,
+        name: &'static str,
+        soft_limit: usize,
+        hard_limit: usize,
+        job: Arc<crate::job::Job>,
+    ) -> Option<Self> {
+        let mut domain = Self::new(id, name, soft_limit, hard_limit);
+        domain.job = job;
 
         let root = create_root(&domain)?;
         domain.root.store(root, Ordering::Release);
@@ -679,10 +703,18 @@ impl Domain {
             }
         }
 
+        // The job's ceiling is a second, aggregate bound: a domain under its
+        // own hard cap still fails when its job has spent everything.
+        if !self.job.budget().reserve_frame() {
+            self.charged.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+
         match alloc_frame() {
             Some(addr) => Some(addr),
             None => {
                 self.charged.fetch_sub(1, Ordering::AcqRel);
+                self.job.budget().release_frames(1);
                 None
             }
         }
@@ -693,6 +725,7 @@ impl Domain {
         free_frame(addr);
         if !self.kernel {
             self.charged.fetch_sub(1, Ordering::AcqRel);
+            self.job.budget().release_frames(1);
         }
     }
 
@@ -774,6 +807,7 @@ impl Domain {
             free_frame(addr);
         }
         self.charged.fetch_sub(freed, Ordering::AcqRel);
+        self.job.budget().release_frames(freed);
         self.reclaimed.fetch_add(freed, Ordering::Relaxed);
         freed
     }
@@ -841,6 +875,7 @@ impl Domain {
         }
         if freed > 0 {
             self.charged.fetch_sub(freed, Ordering::AcqRel);
+            self.job.budget().release_frames(freed);
         }
     }
 }

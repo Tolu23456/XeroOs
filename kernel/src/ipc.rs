@@ -116,7 +116,9 @@ pub fn send(endpoint: &Endpoint, message: Message, deadline: u64) -> Result<(), 
 
         let current = thread::current();
         // SAFETY: `current` is the calling thread, which is running right now.
-        unsafe { thread::block_until(current, deadline) };
+        if !unsafe { thread::block_until(current, deadline) } {
+            return Err(crate::job::EKILLED);
+        }
         state.senders.push_back(current);
         drop(state);
         SEND_BLOCKS.fetch_add(1, Ordering::Relaxed);
@@ -124,6 +126,17 @@ pub fn send(endpoint: &Endpoint, message: Message, deadline: u64) -> Result<(), 
         // the switch. Calling `schedule` directly would leave a kernel thread
         // with interrupts disabled forever, freezing its timer and IPIs.
         thread::yield_now();
+
+        // A kill wake does not know which primitive parked us, so the wait list
+        // still holds this pointer until we remove ourselves. Doing it before
+        // returning keeps a freed record out of the endpoint's queue.
+        if thread::killed_current() {
+            let mut state = endpoint.state.lock();
+            if let Some(index) = state.senders.iter().position(|&thread| thread == current) {
+                state.senders.remove(index);
+            }
+            return Err(crate::job::EKILLED);
+        }
 
         if thread::take_timeout() {
             let mut state = endpoint.state.lock();
@@ -157,10 +170,20 @@ pub fn recv(endpoint: &Endpoint, deadline: u64) -> Result<Message, u64> {
 
         let current = thread::current();
         // SAFETY: `current` is the calling thread, which is running right now.
-        unsafe { thread::block_until(current, deadline) };
+        if !unsafe { thread::block_until(current, deadline) } {
+            return Err(crate::job::EKILLED);
+        }
         state.receivers.push_back(current);
         drop(state);
         thread::yield_now();
+
+        if thread::killed_current() {
+            let mut state = endpoint.state.lock();
+            if let Some(index) = state.receivers.iter().position(|&thread| thread == current) {
+                state.receivers.remove(index);
+            }
+            return Err(crate::job::EKILLED);
+        }
 
         if thread::take_timeout() {
             let mut state = endpoint.state.lock();

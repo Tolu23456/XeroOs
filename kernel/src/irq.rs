@@ -220,10 +220,20 @@ pub fn wait(line: &IrqLine, deadline: u64) -> Result<u64, u64> {
         // the counter differ when we look again.
         let start = line.fired.load(Ordering::Acquire);
         // SAFETY: `current` is the calling thread, which is running now.
-        unsafe { thread::block_until(current, deadline) };
+        if !unsafe { thread::block_until(current, deadline) } {
+            return Err(crate::job::EKILLED);
+        }
         waiters.push(current);
         drop(waiters);
         thread::yield_now();
+
+        if thread::killed_current() {
+            let mut waiters = line.waiters.lock();
+            if let Some(index) = waiters.iter().position(|&thread| thread == current) {
+                waiters.swap_remove(index);
+            }
+            return Err(crate::job::EKILLED);
+        }
 
         let now = line.fired.load(Ordering::Acquire);
         if now != start {
@@ -304,7 +314,7 @@ extern "C" fn grant_firer(_arg: usize) -> ! {
         apic::send_self(GRANT_TEST_VECTOR as u32);
         let current = thread::current();
         // SAFETY: `current` is the running thread and the timer is the waker.
-        unsafe { thread::block_until(current, thread::deadline_after_ms(1)) };
+        let _ = unsafe { thread::block_until(current, thread::deadline_after_ms(1)) };
         thread::yield_now();
     }
     thread::exit()

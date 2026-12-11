@@ -21,6 +21,7 @@ mod domain;
 mod ipc;
 mod iommu;
 mod irq;
+mod job;
 mod memory;
 mod pci;
 mod process;
@@ -109,6 +110,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     domain::self_test();
     cap::self_test();
     process::self_test();
+    job::self_test();
     user::self_test();
 
     // Turn on WP, NX, and (where available) SMEP/SMAP before any user mapping
@@ -347,6 +349,14 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
             }
         }
     }
+
+    // Job budgets and kill: a ring-3 fork bomb is admitted only up to its job's
+    // ceiling, cannot stop the probe that created it, and dies when the job is
+    // killed.
+    let jobs_domain = Arc::new(
+        domain::Domain::with_address_space(15, "jobs", 64, 128).expect("jobs: address space"),
+    );
+    thread::spawn_in(jobs_domain, "jobs", sys::jobs, 0);
 
     // Two domains share one endpoint through different capabilities: the
     // server gets RECV, the client gets SEND. Neither can do the other's job.

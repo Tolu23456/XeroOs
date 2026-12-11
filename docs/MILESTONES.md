@@ -108,6 +108,26 @@ ring 3. The next device increments are tracked separately: MSI/MSI-X and
 interrupt remapping, ACPI `_PRT` polarity/trigger parsing, a concurrent block
 service with reset recovery, and the console control/multiport queues.
 
+Job budgets and kill are now the containment layer above domains. Every domain
+belongs to exactly one job, and every thread inherits it: frames, thread
+records, and child jobs are charged against per-job ceilings, and a child's
+ceiling is clamped to what its parent has left. A job is a tree, so killing it
+kills its descendant jobs without the supervisor knowing what the application
+spawned. Kill is terminal and enforced in four places — frame allocation,
+thread admission, blocking syscalls (`EKILLED`), and the scheduler, which reaps
+a killed running thread with `KILLED_STATUS` within one round. Freeze is the
+reversible step: a distinct `Parked` thread state holds ready work off the CPU
+until a thaw, including a child spawned after the freeze. The ring-3 `jobs`
+probe fills a six-thread job with a self-spawning bomb until the kernel refuses
+with `ENOMEM` while the probe keeps running, then proves a frozen child does not
+exit during a one-tick wait and does exit after the thaw, proves killing a
+frozen job reclaims a parked child with the kill status instead of letting it
+run, and finally proves the kill drops every child with the kill status and
+refuses new work with `EKILLED`.
+The monitor also requires the scheduler's killed-thread counter, so the proof
+does not rest on syscall return codes alone. See
+[`docs/adr/0038-jobs-budgets-and-kill.md`](docs/adr/0038-jobs-budgets-and-kill.md).
+
 An adversarial audit then attacked the capability model from ring 3 and found
 two real holes. A process could build an endpoint/namespace reference cycle that
 was unreachable from any handle table and therefore never collected; repeating
@@ -176,9 +196,10 @@ cannot resurrect a stale handle. A process object
 now carries a child domain and an exit status: `SYS_SPAWN` loads a flat image
 into a fresh domain, `SYS_WAIT` blocks for the status, and a ring-3 fault is
 reported as a nonzero status. `init` proves the supervisor loop by starting a
-worker that crashes, observing the failure, and restarting it. Still open for
-M7: a service registry with restart policy limits, kill/job control, and
-mounting the first long-running service in the namespace.
+worker that crashes, observing the failure, and restarting it. Job control now
+closes the kill path (ADR-0038). Still open for M7: a service registry with
+restart policy limits, and mounting the first long-running service in the
+namespace.
 
 After M12: SMP scaling, interrupt remapping, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.

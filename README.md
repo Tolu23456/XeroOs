@@ -52,6 +52,19 @@ a ring-3 fault is reported as a nonzero status instead of only killing a
 thread. `init` uses this to start a worker that crashes, observe the failure,
 and restart it.
 
+Containment is now budgeted per job. Every domain belongs to one job and every
+thread inherits it; frames, thread records, and child jobs are charged against
+per-job ceilings, and a child cannot be granted more than its parent has left.
+A job is a tree, so `SYS_JOB_CONTROL` can freeze, thaw, or kill an application
+and everything it started. Kill is terminal and enforced in frame allocation,
+thread admission, blocking syscalls (`EKILLED`), and the scheduler; freeze parks
+ready work in a distinct thread state until a thaw. A ring-3 probe fills a
+six-thread job with a self-spawning fork bomb until the kernel refuses with
+`ENOMEM` while the probe keeps running, proves a child spawned into a frozen job
+does not run until the thaw, proves a killed frozen job reclaims parked work
+without running it, then proves the kill drops every child with `KILLED_STATUS`
+and refuses new work with `EKILLED`. See ADR-0038.
+
 M8 is complete with interrupt routing: device vectors are delivered to an
 `IrqLine`, `SYS_IRQ_WAIT` blocks a driver on the line, and the I/O APIC is mapped
 and programmed. ACPI discovery parses the RSDP, RSDT/XSDT, and MADT, so SMP
