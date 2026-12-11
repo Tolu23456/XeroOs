@@ -26,9 +26,18 @@ first handoff because it is real code and needs no QEMU.
 
 ## T1 — `xpm` bundle format and host CLI
 
-Build the host-side half of the package model described in `README.md` and the
-M9 notes: a signed-unit-shaped, content-addressed bundle that can be packed,
-inspected, and verified without a running xero system.
+Paste-ready prompt: [`prompts/T1-xpm.md`](prompts/T1-xpm.md).
+
+Build the host-side half of the native xero package model: a content-addressed,
+immutable bundle that can be packed, inspected, and verified without a running
+xero system.
+
+**Scope decision:** xero packages are the only package format. There is no
+Linux compatibility layer in xpm — no `.deb`/`.rpm` import, no distro rootfs or
+jail, no package-manager translation, and no install-time scripts or hooks.
+A Linux binary, if one is ever distributed, is wrapped as an ordinary xero
+bundle with its own manifest; the bundle format does not know or care where the
+payload came from. Do not design for foreign package formats.
 
 **Constraints**
 
@@ -57,8 +66,11 @@ inspected, and verified without a running xero system.
   comments, repeated `requires = ...` lines). Parse it strictly; unknown keys
   are an error. Document the grammar in `docs/packaging.md`.
 - Required keys: `name`, `version`, `abi`, `entry`, and `hash` (ignored by
-  `pack` when it computes the real one).
+  `pack` when it computes the real one). `abi` must name a xero ABI
+  (`xero-1`); any other value, including a Linux ABI, is refused.
 - `requires` lines are capability requests, not grants. Keep the value opaque.
+- A package is data plus a manifest. It never carries a script that the
+  installer runs.
 
 **CLI**
 
@@ -81,7 +93,9 @@ root hash, and the file list.
 - Manifest: missing key, unknown key, bad entry path.
 
 **Out of scope:** signatures, compression, network fetch, install into a live
-namespace, and anything that runs a package.
+namespace, anything that runs a package, and every foreign package format
+(`.deb`, `.rpm`, distro rootfs/jails, install hooks). A foreign payload, if one
+is ever shipped, is just another file tree inside a native bundle.
 
 ## T2 — Filesystem server RPC protocol
 
