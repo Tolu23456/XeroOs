@@ -17,9 +17,13 @@ Rules:
 
 | ID | Slice | Milestone | Owned paths | Verification |
 |----|-------|-----------|-------------|--------------|
-| T1 | `xpm` bundle format and host CLI | M9/M10 packaging | `tools/xpm/**`, `docs/adr/0044-package-bundles.md`, `docs/packaging.md` | `cd tools/xpm && cargo test` (offline) |
-| T2 | Filesystem server RPC protocol | M9 | `docs/adr/0045-fs-server-rpc.md`, `docs/rpc/fs.md` | docs only |
-| T3 | Linux ABI coverage map | M10/M11 | `docs/linux-abi.md`, `docs/adr/0046-linux-personality.md` | docs only |
+| T1 | `xpm` bundle format and host CLI | M9/M10 packaging | `tools/xpm/**`, `docs/adr/0044-package-bundles.md`, `docs/packaging.md` | merged in `c15e0d6` |
+| T2 | Filesystem server RPC protocol | M9 | `docs/adr/0050-fs-server-rpc.md`, `docs/rpc/fs.md` | docs only |
+| T3 | Linux ABI coverage map | M10/M11 | `docs/linux-abi.md`, `docs/adr/0051-linux-personality.md` | docs only |
+
+T1 is complete; see the merged commit. T2 is the recommended next handoff: the
+M9 server split needs a protocol before any code, and the design paths cannot
+conflict with the kernel work.
 
 The three tasks do not overlap each other or the kernel. T1 is the recommended
 first handoff because it is real code and needs no QEMU.
@@ -99,10 +103,12 @@ is ever shipped, is just another file tree inside a native bundle.
 
 ## T2 — Filesystem server RPC protocol
 
+Paste-ready prompt: [`prompts/T2-fs-rpc.md`](prompts/T2-fs-rpc.md).
+
 Design, not code. Write the protocol a ring-3 filesystem server would speak,
 consistent with the capability model already implemented.
 
-**Owned paths:** `docs/adr/0045-fs-server-rpc.md`, `docs/rpc/fs.md`.
+**Owned paths:** `docs/adr/0050-fs-server-rpc.md`, `docs/rpc/fs.md`.
 
 **Must specify**
 
@@ -132,7 +138,7 @@ existing ABI already supports it.
 Design, not code. A concrete map from Linux x86_64 syscalls to xero primitives,
 so M11 has a scope instead of a surprise.
 
-**Owned paths:** `docs/linux-abi.md`, `docs/adr/0046-linux-personality.md`.
+**Owned paths:** `docs/linux-abi.md`, `docs/adr/0051-linux-personality.md`.
 
 **Must specify**
 
