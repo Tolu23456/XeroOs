@@ -44,6 +44,12 @@ object. Garbage collection first validates all roots reachable from imported
 versions, active pointers, and rollback pointers; only then does it remove
 unreachable objects and bundle records.
 
+Every read is bounded before allocation: bundle inputs and object bytes by
+`MAX_BUNDLE_BYTES`, and pointer or mapping files by a small metadata limit, so a
+planted file cannot force unbounded allocation ahead of validation. Store
+initialization accepts an existing empty directory, but refuses a directory
+that already holds unrelated entries; it never sweeps them.
+
 Object bytes are content-addressed so identical file contents are stored once,
 corruption is detectable independently of a bundle, and reachability can be
 computed without trusting host inode or timestamp metadata. Bundle roots remain

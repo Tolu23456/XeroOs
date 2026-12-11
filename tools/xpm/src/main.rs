@@ -193,38 +193,483 @@ fn store_command(args: &[String]) -> Result<(), XpmError> {
         _ => Err(XpmError::new(usage())),
     }
 }
-fn store_arg(args: &[String]) -> Result<PathBuf,XpmError> {
-    let i=args.iter().position(|a| a=="--store").ok_or_else(|| XpmError::new("missing --store"))?;
-    args.get(i+1).map(PathBuf::from).ok_or_else(|| XpmError::new("missing store directory"))
+fn store_arg(args: &[String]) -> Result<PathBuf, XpmError> {
+    let index = args
+        .iter()
+        .position(|arg| arg == "--store")
+        .ok_or_else(|| XpmError::new("missing --store"))?;
+    args.get(index + 1)
+        .map(PathBuf::from)
+        .ok_or_else(|| XpmError::new("missing store directory"))
 }
-fn store_init(root:&Path)->Result<(),XpmError>{
-    if root.exists() { let m=fs::symlink_metadata(root)?; if m.file_type().is_symlink()||!m.is_dir(){return Err(XpmError::new("store is not a directory"));} let marker=root.join("xero.store"); if fs::read(&marker).ok().as_deref()!=Some(STORE_MARKER){return Err(XpmError::new("store marker missing or incorrect"));} for e in fs::read_dir(root)? { let n=e?.file_name(); let ok=n=="xero.store"||n=="objects"||n=="bundles"||n=="names"||n=="active"; if !ok{return Err(XpmError::new("store contains unrelated entries"));} } } else { fs::create_dir_all(root)?; atomic_write(&root.join("xero.store"),STORE_MARKER)?; }
-    for d in ["objects","bundles","names","active"] { fs::create_dir_all(root.join(d))?; } println!("initialized {}",root.display()); Ok(())
+
+fn store_init(root: &Path) -> Result<(), XpmError> {
+    if root.exists() {
+        let meta = fs::symlink_metadata(root)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(XpmError::new("store is not a directory"));
+        }
+        let marker = root.join("xero.store");
+        match read_meta(&marker) {
+            Ok(bytes) if bytes == STORE_MARKER => {
+                for entry in fs::read_dir(root)? {
+                    let name = entry?.file_name();
+                    let known = name == "xero.store"
+                        || name == "objects"
+                        || name == "bundles"
+                        || name == "names"
+                        || name == "active";
+                    if !known {
+                        return Err(XpmError::new("store contains unrelated entries"));
+                    }
+                }
+            }
+            Ok(_) => return Err(XpmError::new("store marker is incorrect")),
+            Err(_) if fs::read_dir(root)?.next().is_none() => {
+                atomic_write(&marker, STORE_MARKER)?;
+            }
+            Err(_) => return Err(XpmError::new("store marker missing or incorrect")),
+        }
+    } else {
+        fs::create_dir_all(root)?;
+        atomic_write(&root.join("xero.store"), STORE_MARKER)?;
+    }
+    for dir in ["objects", "bundles", "names", "active"] {
+        fs::create_dir_all(root.join(dir))?;
+    }
+    println!("initialized {}", root.display());
+    Ok(())
 }
-fn ensure_store(root:&Path)->Result<(),XpmError>{ if !root.join("xero.store").is_file(){return Err(XpmError::new("store is not initialized"));} if fs::read(root.join("xero.store"))?.as_slice()!=STORE_MARKER{return Err(XpmError::new("invalid store marker"));} Ok(()) }
-fn atomic_write(path:&Path,data:&[u8])->Result<(),XpmError>{ let parent=path.parent().ok_or_else(||XpmError::new("path has no parent"))?; fs::create_dir_all(parent)?; let stamp=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(); let tmp=parent.join(format!(".{}.tmp-{}-{}",path.file_name().unwrap().to_string_lossy(),std::process::id(),stamp)); let mut f=OpenOptions::new().write(true).create_new(true).open(&tmp)?; f.write_all(data)?; f.sync_all()?; fs::rename(&tmp,path)?; Ok(()) }
-fn read_bounded(path:&Path)->Result<Vec<u8>,XpmError>{ let m=fs::metadata(path)?; if m.len()>MAX_BUNDLE_BYTES{return Err(XpmError::new("file exceeds size limit"));} let mut f=File::open(path)?; let mut v=Vec::with_capacity(m.len() as usize); f.read_to_end(&mut v)?; Ok(v) }
-fn checked_object(root:&Path, hash:&[u8;32])->Result<Vec<u8>,XpmError>{ let p=root.join("objects").join(hex(hash)); let d=read_bounded(&p)?; if sha256(&d)!=*hash{return Err(XpmError::new(format!("corrupt object {}",hex(hash))))} Ok(d) }
-fn verify_bundle(bundle:&Bundle)->Result<(),XpmError>{ for r in &bundle.records { if sha256(&r.data)!=r.hash{return Err(XpmError::new(format!("data hash mismatch: {}",r.path)));} } if root_hash(&bundle.records)?!=bundle.manifest.hash{return Err(XpmError::new("root hash mismatch"));} Ok(()) }
-fn stored_bundle(root:&Path, hash:&[u8;32])->Result<Bundle,XpmError>{ let p=root.join("bundles").join(format!("{}.xpm",hex(hash))); let b=decode_bundle(&p)?; if b.manifest.hash!=*hash{return Err(XpmError::new("bundle filename/root mismatch"));} verify_bundle(&b)?; for r in &b.records { if r.mode==MODE_FILE { checked_object(root,&r.hash)?; } } Ok(b) }
-fn store_import(bundle_path:&Path,root:&Path)->Result<(),XpmError>{ ensure_store(root)?; let bytes=read_bounded(bundle_path)?; let bundle=decode_bundle(bundle_path)?; verify_bundle(&bundle)?; let h=hex(&bundle.manifest.hash); for r in &bundle.records { if r.mode==MODE_FILE { let p=root.join("objects").join(hex(&r.hash)); if p.exists(){ if checked_object(root,&r.hash)?!=r.data{return Err(XpmError::new("existing object has wrong bytes"));} } else { atomic_write(&p,&r.data)?; } } } let bp=root.join("bundles").join(format!("{h}.xpm")); if bp.exists(){ if read_bounded(&bp)?!=bytes{return Err(XpmError::new("existing bundle differs"));} } else { atomic_write(&bp,&bytes)?; } let np=root.join("names").join(&bundle.manifest.name).join(&bundle.manifest.version); if np.exists(){let old=fs::read(&np)?; if old!=h.as_bytes(){return Err(XpmError::new("same version has a different root"));}} else {atomic_write(&np,h.as_bytes())?;} println!("imported {} {} {}",bundle.manifest.name,bundle.manifest.version,h); Ok(()) }
-fn read_ptr(p:&Path)->Result<Option<[u8;32]>,XpmError>{ if !p.exists(){return Ok(None)} let s=String::from_utf8(fs::read(p)?).map_err(|_|XpmError::new("pointer is not UTF-8"))?; let h=parse_hash(s.trim())?; Ok(Some(h)) }
-fn store_list(root:&Path)->Result<(),XpmError>{ensure_store(root)?; for e in fs::read_dir(root.join("names"))? {let e=e?; if !e.file_type()?.is_dir(){continue} let n=e.file_name().to_string_lossy().into_owned(); for v in fs::read_dir(e.path())? {let v=v?; let ver=v.file_name().to_string_lossy().into_owned(); let h=String::from_utf8(fs::read(v.path())?).map_err(|_|XpmError::new("mapping is not UTF-8"))?; let active=read_ptr(&root.join("active").join(&n))?.map(|x|hex(&x)==h.trim()).unwrap_or(false); println!("{} {} {} {}",n,ver,h.trim(),if active{"active"}else{"inactive"});}} Ok(())}
-fn store_info(name:&str,root:&Path)->Result<(),XpmError>{ensure_store(root)?; println!("package: {name}"); let mut roots=Vec::new(); let d=root.join("names").join(name); if d.exists(){for e in fs::read_dir(d)?{let e=e?;let v=e.file_name().to_string_lossy().into_owned();let h=String::from_utf8(fs::read(e.path())?).unwrap_or_default();println!("version: {} root: {}",v,h.trim());roots.push(parse_hash(h.trim())?);}} println!("active: {}",read_ptr(&root.join("active").join(name))?.map(|x|hex(&x)).unwrap_or_else(||"none".into())); println!("rollback: {}",read_ptr(&root.join("active").join(format!("{name}.prev")))?.map(|x|hex(&x)).unwrap_or_else(||"none".into())); for h in roots {let b=stored_bundle(root,&h)?;println!("bundle {} entry {}",hex(&h),b.manifest.entry);for q in b.manifest.requires{println!("requires: {q}");}} Ok(())}
-fn resolve(root:&Path,name:&str,version:&str)->Result<[u8;32],XpmError>{validate_component(name,"package name")?;validate_component(version,"package version")?;let s=String::from_utf8(fs::read(root.join("names").join(name).join(version))?).map_err(|_|XpmError::new("mapping is not UTF-8"))?;parse_hash(s.trim())}
-fn store_activate(name:&str,version:&str,root:&Path)->Result<(),XpmError>{ensure_store(root)?;let h=resolve(root,name,version)?;stored_bundle(root,&h)?;let active=root.join("active").join(name);if read_ptr(&active)?==Some(h){println!("already active");return Ok(())} if let Some(old)=read_ptr(&active)?{atomic_write(&root.join("active").join(format!("{name}.prev")),hex(&old).as_bytes())?;} atomic_write(&active,hex(&h).as_bytes())?;println!("activated {name} {version}");Ok(())}
-fn store_rollback(name:&str,root:&Path)->Result<(),XpmError>{ensure_store(root)?;let a=root.join("active").join(name);let p=root.join("active").join(format!("{name}.prev"));let old=read_ptr(&a)?.ok_or_else(||XpmError::new("no active root"))?;let prev=read_ptr(&p)?.ok_or_else(||XpmError::new("no rollback root"))?;stored_bundle(root,&prev)?;atomic_write(&a,hex(&prev).as_bytes())?;atomic_write(&p,hex(&old).as_bytes())?;println!("rolled back {name}");Ok(())}
-fn safe_export_path(root:&Path,rel:&str)->Result<PathBuf,XpmError>{validate_rel_path(rel,"record path")?;let mut p=root.to_path_buf();for c in rel.split('/') {p.push(c);if let Ok(m)=fs::symlink_metadata(&p){if m.file_type().is_symlink(){return Err(XpmError::new("symlink in export path"));}}}Ok(p)}
-fn store_export(name:&str,dest:&Path,root:&Path)->Result<(),XpmError>{ensure_store(root)?;let h=read_ptr(&root.join("active").join(name))?.ok_or_else(||XpmError::new("package is not active"))?;let b=stored_bundle(root,&h)?;if dest.exists(){let m=fs::symlink_metadata(dest)?;if m.file_type().is_symlink()||!m.is_dir(){return Err(XpmError::new("export destination is not a directory"));}if fs::read_dir(dest)?.next().is_some(){return Err(XpmError::new("export destination is not empty"));}}else{fs::create_dir_all(dest)?;}for r in &b.records{let p=safe_export_path(dest,&r.path)?;if r.mode==MODE_DIR{fs::create_dir_all(&p)?;}else{if let Some(parent)=p.parent(){fs::create_dir_all(parent)?;}let d=checked_object(root,&r.hash)?;atomic_write(&p,&d)?;}}println!("exported {name}");Ok(())}
-fn collect_reachable(root:&Path)->Result<(std::collections::HashSet<String>,std::collections::HashSet<String>),XpmError>{
- let mut objs=std::collections::HashSet::new(); let mut buns=std::collections::HashSet::new();
- let mut visit=|h:[u8;32]|->Result<(),XpmError>{let b=stored_bundle(root,&h)?; buns.insert(hex(&h)); for r in b.records {if r.mode==MODE_FILE {checked_object(root,&r.hash)?; objs.insert(hex(&r.hash));}} Ok(())};
- for e in fs::read_dir(root.join("names"))? {let e=e?; if !e.file_type()?.is_dir(){continue;} for v in fs::read_dir(e.path())? {let v=v?; visit(parse_hash(String::from_utf8(fs::read(v.path())?).map_err(|_|XpmError::new("bad mapping"))?.trim())?)?;}}
- for e in fs::read_dir(root.join("active"))? {let e=e?; if let Some(h)=read_ptr(&e.path())? {visit(h)?;}}
- Ok((objs,buns))
+
+fn ensure_store(root: &Path) -> Result<(), XpmError> {
+    if !root.join("xero.store").is_file() {
+        return Err(XpmError::new("store is not initialized"));
+    }
+    if read_meta(&root.join("xero.store"))? != STORE_MARKER {
+        return Err(XpmError::new("invalid store marker"));
+    }
+    Ok(())
 }
-fn store_gc(root:&Path)->Result<(),XpmError>{ensure_store(root)?;let (objs,buns)=collect_reachable(root)?;let mut ro=0;for e in fs::read_dir(root.join("objects"))?{let e=e?;if e.file_type()?.is_file()&&!objs.contains(&e.file_name().to_string_lossy().into_owned()){fs::remove_file(e.path())?;ro+=1;}}let mut rb=0;for e in fs::read_dir(root.join("bundles"))?{let e=e?;let n=e.file_name().to_string_lossy().trim_end_matches(".xpm").to_string();if !buns.contains(&n){fs::remove_file(e.path())?;rb+=1;}}println!("removed {ro} objects and {rb} bundles");Ok(())}
-fn store_verify(root:&Path)->Result<(),XpmError>{ensure_store(root)?;let mut bundles=0;for e in fs::read_dir(root.join("bundles"))?{let e=e?;let n=e.file_name().to_string_lossy().to_string();if !n.ends_with(".xpm") || n.len()!=68{return Err(XpmError::new("invalid bundle filename"));}let h=parse_hash(&n[..64])?;stored_bundle(root,&h)?;bundles+=1;}let mut mappings=0;for e in fs::read_dir(root.join("names"))?{let e=e?;if !e.file_type()?.is_dir(){return Err(XpmError::new("invalid names entry"));}let name=e.file_name().to_string_lossy().into_owned();validate_component(&name,"package name")?;for v in fs::read_dir(e.path())?{let v=v?;let version=v.file_name().to_string_lossy().into_owned();validate_component(&version,"package version")?;let h=parse_hash(String::from_utf8(fs::read(v.path())?).map_err(|_|XpmError::new("bad mapping"))?.trim())?;let b=stored_bundle(root,&h)?;if b.manifest.name!=name||b.manifest.version!=version{return Err(XpmError::new("name mapping does not match bundle manifest"));}mappings+=1;}}for e in fs::read_dir(root.join("active"))?{let n=e?.file_name().to_string_lossy().into_owned();let base=n.strip_suffix(".prev").unwrap_or(&n);validate_component(base,"active name")?;if let Some(h)=read_ptr(&root.join("active").join(&n))?{stored_bundle(root,&h)?;}}let objects=fs::read_dir(root.join("objects"))?.count();println!("verified {bundles} bundles, {mappings} mappings, {objects} objects");Ok(())}
+
+fn atomic_write(path: &Path, data: &[u8]) -> Result<(), XpmError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| XpmError::new("path has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}-{}",
+        path.file_name().unwrap().to_string_lossy(),
+        std::process::id(),
+        stamp
+    ));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>, XpmError> {
+    let mut file = File::open(path)?;
+    let mut bytes = Vec::new();
+    // Cap the read itself, so a file that grows after any size check still
+    // cannot make the tool allocate without limit.
+    (&mut file)
+        .take(MAX_BUNDLE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BUNDLE_BYTES {
+        return Err(XpmError::new("file exceeds size limit"));
+    }
+    Ok(bytes)
+}
+
+/// A pointer or name mapping is one hash. Bound its read so a planted file
+/// cannot make the tool allocate without limit.
+const MAX_METADATA_BYTES: u64 = 256;
+
+fn read_meta(path: &Path) -> Result<Vec<u8>, XpmError> {
+    let mut file = File::open(path)?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(MAX_METADATA_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_METADATA_BYTES {
+        return Err(XpmError::new(format!(
+            "metadata file is too large: {}",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn checked_object(root: &Path, hash: &[u8; 32]) -> Result<Vec<u8>, XpmError> {
+    let path = root.join("objects").join(hex(hash));
+    let data = read_bounded(&path)?;
+    if sha256(&data) != *hash {
+        return Err(XpmError::new(format!("corrupt object {}", hex(hash))));
+    }
+    Ok(data)
+}
+
+fn verify_bundle(bundle: &Bundle) -> Result<(), XpmError> {
+    for record in &bundle.records {
+        if sha256(&record.data) != record.hash {
+            return Err(XpmError::new(format!(
+                "data hash mismatch: {}",
+                record.path
+            )));
+        }
+    }
+    if root_hash(&bundle.records)? != bundle.manifest.hash {
+        return Err(XpmError::new("root hash mismatch"));
+    }
+    Ok(())
+}
+
+fn stored_bundle(root: &Path, hash: &[u8; 32]) -> Result<Bundle, XpmError> {
+    let path = root.join("bundles").join(format!("{}.xpm", hex(hash)));
+    let bundle = decode_bundle(&path)?;
+    if bundle.manifest.hash != *hash {
+        return Err(XpmError::new("bundle filename/root mismatch"));
+    }
+    verify_bundle(&bundle)?;
+    for record in &bundle.records {
+        if record.mode == MODE_FILE {
+            checked_object(root, &record.hash)?;
+        }
+    }
+    Ok(bundle)
+}
+
+fn store_import(bundle_path: &Path, root: &Path) -> Result<(), XpmError> {
+    ensure_store(root)?;
+    let bytes = read_bounded(bundle_path)?;
+    let bundle = decode_bundle(bundle_path)?;
+    verify_bundle(&bundle)?;
+    let hash = hex(&bundle.manifest.hash);
+
+    for record in &bundle.records {
+        if record.mode != MODE_FILE {
+            continue;
+        }
+        let path = root.join("objects").join(hex(&record.hash));
+        if path.exists() {
+            if checked_object(root, &record.hash)? != record.data {
+                return Err(XpmError::new("existing object has wrong bytes"));
+            }
+        } else {
+            atomic_write(&path, &record.data)?;
+        }
+    }
+
+    let bundle_dest = root.join("bundles").join(format!("{hash}.xpm"));
+    if bundle_dest.exists() {
+        if read_bounded(&bundle_dest)? != bytes {
+            return Err(XpmError::new("existing bundle differs"));
+        }
+    } else {
+        atomic_write(&bundle_dest, &bytes)?;
+    }
+
+    let mapping = root
+        .join("names")
+        .join(&bundle.manifest.name)
+        .join(&bundle.manifest.version);
+    if mapping.exists() {
+        if read_meta(&mapping)? != hash.as_bytes() {
+            return Err(XpmError::new("same version has a different root"));
+        }
+    } else {
+        atomic_write(&mapping, hash.as_bytes())?;
+    }
+    println!(
+        "imported {} {} {}",
+        bundle.manifest.name, bundle.manifest.version, hash
+    );
+    Ok(())
+}
+
+fn read_ptr(path: &Path) -> Result<Option<[u8; 32]>, XpmError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text =
+        String::from_utf8(read_meta(path)?).map_err(|_| XpmError::new("pointer is not UTF-8"))?;
+    Ok(Some(parse_hash(text.trim())?))
+}
+
+fn store_list(root: &Path) -> Result<(), XpmError> {
+    ensure_store(root)?;
+    for entry in fs::read_dir(root.join("names"))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        for version_entry in fs::read_dir(entry.path())? {
+            let version_entry = version_entry?;
+            let version = version_entry.file_name().to_string_lossy().into_owned();
+            let text = String::from_utf8(read_meta(&version_entry.path())?)
+                .map_err(|_| XpmError::new("mapping is not UTF-8"))?;
+            let active = read_ptr(&root.join("active").join(&name))?
+                .map(|hash| hex(&hash) == text.trim())
+                .unwrap_or(false);
+            println!(
+                "{} {} {} {}",
+                name,
+                version,
+                text.trim(),
+                if active { "active" } else { "inactive" }
+            );
+        }
+    }
+    Ok(())
+}
+
+fn store_info(name: &str, root: &Path) -> Result<(), XpmError> {
+    ensure_store(root)?;
+    println!("package: {name}");
+    let mut roots = Vec::new();
+    let dir = root.join("names").join(name);
+    if dir.exists() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let version = entry.file_name().to_string_lossy().into_owned();
+            let text = String::from_utf8(read_meta(&entry.path())?)
+                .map_err(|_| XpmError::new("mapping is not UTF-8"))?;
+            println!("version: {} root: {}", version, text.trim());
+            roots.push(parse_hash(text.trim())?);
+        }
+    }
+    println!(
+        "active: {}",
+        read_ptr(&root.join("active").join(name))?
+            .map(|hash| hex(&hash))
+            .unwrap_or_else(|| "none".into())
+    );
+    println!(
+        "rollback: {}",
+        read_ptr(&root.join("active").join(format!("{name}.prev")))?
+            .map(|hash| hex(&hash))
+            .unwrap_or_else(|| "none".into())
+    );
+    for hash in roots {
+        let bundle = stored_bundle(root, &hash)?;
+        println!("bundle {} entry {}", hex(&hash), bundle.manifest.entry);
+        for requirement in bundle.manifest.requires {
+            println!("requires: {requirement}");
+        }
+    }
+    Ok(())
+}
+
+fn resolve(root: &Path, name: &str, version: &str) -> Result<[u8; 32], XpmError> {
+    validate_component(name, "package name")?;
+    validate_component(version, "package version")?;
+    let text = String::from_utf8(read_meta(&root.join("names").join(name).join(version))?)
+        .map_err(|_| XpmError::new("mapping is not UTF-8"))?;
+    parse_hash(text.trim())
+}
+
+fn store_activate(name: &str, version: &str, root: &Path) -> Result<(), XpmError> {
+    ensure_store(root)?;
+    let hash = resolve(root, name, version)?;
+    stored_bundle(root, &hash)?;
+    let active = root.join("active").join(name);
+    if read_ptr(&active)? == Some(hash) {
+        println!("already active");
+        return Ok(());
+    }
+    if let Some(old) = read_ptr(&active)? {
+        atomic_write(
+            &root.join("active").join(format!("{name}.prev")),
+            hex(&old).as_bytes(),
+        )?;
+    }
+    atomic_write(&active, hex(&hash).as_bytes())?;
+    println!("activated {name} {version}");
+    Ok(())
+}
+
+fn store_rollback(name: &str, root: &Path) -> Result<(), XpmError> {
+    ensure_store(root)?;
+    let active = root.join("active").join(name);
+    let previous = root.join("active").join(format!("{name}.prev"));
+    let old = read_ptr(&active)?.ok_or_else(|| XpmError::new("no active root"))?;
+    let prev = read_ptr(&previous)?.ok_or_else(|| XpmError::new("no rollback root"))?;
+    stored_bundle(root, &prev)?;
+    atomic_write(&active, hex(&prev).as_bytes())?;
+    atomic_write(&previous, hex(&old).as_bytes())?;
+    println!("rolled back {name}");
+    Ok(())
+}
+
+fn safe_export_path(root: &Path, relative: &str) -> Result<PathBuf, XpmError> {
+    validate_rel_path(relative, "record path")?;
+    let mut path = root.to_path_buf();
+    for component in relative.split('/') {
+        path.push(component);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Err(XpmError::new("symlink in export path"));
+            }
+        }
+    }
+    Ok(path)
+}
+
+fn store_export(name: &str, dest: &Path, root: &Path) -> Result<(), XpmError> {
+    ensure_store(root)?;
+    let hash = read_ptr(&root.join("active").join(name))?
+        .ok_or_else(|| XpmError::new("package is not active"))?;
+    let bundle = stored_bundle(root, &hash)?;
+    if dest.exists() {
+        let meta = fs::symlink_metadata(dest)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(XpmError::new("export destination is not a directory"));
+        }
+        if fs::read_dir(dest)?.next().is_some() {
+            return Err(XpmError::new("export destination is not empty"));
+        }
+    } else {
+        fs::create_dir_all(dest)?;
+    }
+    for record in &bundle.records {
+        let path = safe_export_path(dest, &record.path)?;
+        if record.mode == MODE_DIR {
+            fs::create_dir_all(&path)?;
+        } else {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let data = checked_object(root, &record.hash)?;
+            atomic_write(&path, &data)?;
+        }
+    }
+    println!("exported {name}");
+    Ok(())
+}
+
+fn collect_reachable(
+    root: &Path,
+) -> Result<(std::collections::HashSet<String>, std::collections::HashSet<String>), XpmError> {
+    let mut objects = std::collections::HashSet::new();
+    let mut bundles = std::collections::HashSet::new();
+    let mut visit = |hash: [u8; 32]| -> Result<(), XpmError> {
+        let bundle = stored_bundle(root, &hash)?;
+        bundles.insert(hex(&hash));
+        for record in bundle.records {
+            if record.mode == MODE_FILE {
+                checked_object(root, &record.hash)?;
+                objects.insert(hex(&record.hash));
+            }
+        }
+        Ok(())
+    };
+    for entry in fs::read_dir(root.join("names"))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        for version in fs::read_dir(entry.path())? {
+            let version = version?;
+            let text = String::from_utf8(read_meta(&version.path())?)
+                .map_err(|_| XpmError::new("bad mapping"))?;
+            visit(parse_hash(text.trim())?)?;
+        }
+    }
+    for entry in fs::read_dir(root.join("active"))? {
+        let entry = entry?;
+        if let Some(hash) = read_ptr(&entry.path())? {
+            visit(hash)?;
+        }
+    }
+    Ok((objects, bundles))
+}
+
+fn store_gc(root: &Path) -> Result<(), XpmError> {
+    ensure_store(root)?;
+    let (objects, bundles) = collect_reachable(root)?;
+    let mut removed_objects = 0;
+    for entry in fs::read_dir(root.join("objects"))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && !objects.contains(&entry.file_name().to_string_lossy().into_owned())
+        {
+            fs::remove_file(entry.path())?;
+            removed_objects += 1;
+        }
+    }
+    let mut removed_bundles = 0;
+    for entry in fs::read_dir(root.join("bundles"))? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .to_string_lossy()
+            .trim_end_matches(".xpm")
+            .to_string();
+        if !bundles.contains(&name) {
+            fs::remove_file(entry.path())?;
+            removed_bundles += 1;
+        }
+    }
+    println!("removed {removed_objects} objects and {removed_bundles} bundles");
+    Ok(())
+}
+
+fn store_verify(root: &Path) -> Result<(), XpmError> {
+    ensure_store(root)?;
+    let mut bundles = 0;
+    for entry in fs::read_dir(root.join("bundles"))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".xpm") || name.len() != 68 {
+            return Err(XpmError::new("invalid bundle filename"));
+        }
+        let hash = parse_hash(&name[..64])?;
+        stored_bundle(root, &hash)?;
+        bundles += 1;
+    }
+    let mut mappings = 0;
+    for entry in fs::read_dir(root.join("names"))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            return Err(XpmError::new("invalid names entry"));
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        validate_component(&name, "package name")?;
+        for version in fs::read_dir(entry.path())? {
+            let version = version?;
+            let label = version.file_name().to_string_lossy().into_owned();
+            validate_component(&label, "package version")?;
+            let text = String::from_utf8(read_meta(&version.path())?)
+                .map_err(|_| XpmError::new("bad mapping"))?;
+            let hash = parse_hash(text.trim())?;
+            let bundle = stored_bundle(root, &hash)?;
+            if bundle.manifest.name != name || bundle.manifest.version != label {
+                return Err(XpmError::new(
+                    "name mapping does not match bundle manifest",
+                ));
+            }
+            mappings += 1;
+        }
+    }
+    for entry in fs::read_dir(root.join("active"))? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let base = name.strip_suffix(".prev").unwrap_or(&name);
+        validate_component(base, "active name")?;
+        if let Some(hash) = read_ptr(&root.join("active").join(&name))? {
+            stored_bundle(root, &hash)?;
+        }
+    }
+    let objects = fs::read_dir(root.join("objects"))?.count();
+    println!("verified {bundles} bundles, {mappings} mappings, {objects} objects");
+    Ok(())
+}
 
 fn collect_bundle(source: &Path) -> Result<Bundle, XpmError> {
     let metadata = fs::symlink_metadata(source)?;
@@ -497,13 +942,7 @@ fn root_hash(records: &[Record]) -> Result<[u8; 32], XpmError> {
 }
 
 fn decode_bundle(path: &Path) -> Result<Bundle, XpmError> {
-    let metadata = fs::metadata(path)?;
-    if metadata.len() > MAX_BUNDLE_BYTES {
-        return Err(XpmError::new(format!(
-            "bundle exceeds size limit of {MAX_BUNDLE_BYTES} bytes"
-        )));
-    }
-    let bytes = fs::read(path)?;
+    let bytes = read_bounded(path)?;
     let mut cursor = Cursor::new(&bytes);
     if cursor.take(4)? != MAGIC {
         return Err(XpmError::new("invalid xpm magic"));
@@ -868,6 +1307,36 @@ mod store_tests {
     #[test] fn store_gc_and_corruption_refusal(){let d=td("gc");let store=d.join("store");store_init(&store).unwrap();let b=bundle_file(&d,"1",b"bytes");store_import(&b,&store).unwrap();let orphan=store.join("objects").join(hex(&sha256(b"orphan")));fs::write(&orphan,b"orphan").unwrap();store_activate("demo","1",&store).unwrap();store_gc(&store).unwrap();assert!(!orphan.exists());let h=sha256(b"bytes");fs::write(store.join("objects").join(hex(&h)),b"bad").unwrap();assert!(store_verify(&store).is_err());assert!(store_gc(&store).is_err());let _=fs::remove_dir_all(d);}
     #[test] fn store_rejects_unsafe_components_and_nonempty_export(){for bad in ["../x","a/b",".",""]{assert!(validate_component(bad,"component").is_err());}let d=td("safety");let store=d.join("store");store_init(&store).unwrap();let b=bundle_file(&d,"1",b"x");store_import(&b,&store).unwrap();store_activate("demo","1",&store).unwrap();let out=d.join("out");fs::create_dir(&out).unwrap();fs::write(out.join("occupied"),b"x").unwrap();assert!(store_export("demo",&out,&store).is_err());let _=fs::remove_dir_all(d);}
     #[test] fn store_rejects_conflicting_version_and_wrong_object(){let d=td("conflict");let store=d.join("store");store_init(&store).unwrap();let b1=bundle_file(&d,"1",b"one");let b2=bundle_file(&d,"1",b"two");store_import(&b1,&store).unwrap();assert!(store_import(&b2,&store).is_err());let h=sha256(b"one");fs::write(store.join("objects").join(hex(&h)),b"tampered").unwrap();assert!(store_import(&b1,&store).is_err());assert!(store_verify(&store).is_err());let _=fs::remove_dir_all(d);}
+
+    #[test]
+    fn store_init_accepts_an_empty_existing_directory() {
+        let root = td("init");
+        let store = root.join("store");
+        fs::create_dir_all(&store).unwrap();
+        store_init(&store).unwrap();
+        assert_eq!(fs::read(store.join("xero.store")).unwrap(), STORE_MARKER);
+        fs::write(store.join("junk"), b"x").unwrap();
+        assert!(store_init(&store).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn store_refuses_oversized_metadata_without_sweeping() {
+        let root = td("metadata");
+        let store = root.join("store");
+        store_init(&store).unwrap();
+        let bundle = bundle_file(&root, "1", b"bytes");
+        store_import(&bundle, &store).unwrap();
+        store_activate("demo", "1", &store).unwrap();
+        fs::write(
+            store.join("active/demo"),
+            vec![b'0'; MAX_METADATA_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(store_verify(&store).is_err());
+        assert!(store_gc(&store).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
 }
 
 #[cfg(test)]
