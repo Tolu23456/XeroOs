@@ -703,13 +703,13 @@ the console control/multiport queues.
   detach, so a refused exec leaves the caller with its old `argv` and image.
 - **Library:** `BootInfo`, `ArgBlock`, `spawn_elf_args`, `spawn_fds_args`, and
   `exec_args`. The no-argument wrappers call the same paths with an empty list.
-- **Shell:** `user/rsh` runs a script file because there is no ring-3 console
+- **Shell:** `user/xsh` runs a script file because there is no ring-3 console
   input. Built-ins are `echo`, `cat`, and `run`; `run` maps a granted
   `MemoryObject`, reads a static ELF in 1 KiB chunks (the kernel's
   `MAX_FILE_IO`), spawns it with the directory handle and `argv`, waits, and
-  reports the status. Domain 20's `shellprobe` passes `["rsh", "script",
+  reports the status. Domain 20's `shellprobe` passes `["xsh", "script",
   "boot.sh"]`, the script executes `echo`, `cat hello`, and `run child alpha
-  beta`, and the child prints `rsh-child: argc=3 argv: child alpha beta`.
+  beta`, and the child prints `xsh-child: argc=3 argv: child alpha beta`.
   Monitor line: `shell  : ok (argv, exec child)`.
 - **Still absent:** `SYS_FORK`, an environment, quoting/pipes/redirection, and
   interactive input. Arguments carry data, not authority; `spawn_fds` remains

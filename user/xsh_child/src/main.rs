@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! A tiny child used by the `rsh` `run` built-in.
+//! A tiny child used by the `xsh` `run` built-in.
 //!
 //! It prints its `argc` and every argument from the bootstrap ABI on one line,
 //! then exits 0. One `SYS_WRITE` carries the whole line, so other domains
@@ -10,7 +10,7 @@
 
 use libxero::{write, BootInfo};
 
-const PREFIX: &[u8] = b"rsh-child: argc=";
+const PREFIX: &[u8] = b"xsh-child: argc=";
 const ARGV: &[u8] = b" argv:";
 
 #[no_mangle]

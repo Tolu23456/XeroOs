@@ -394,7 +394,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     );
     thread::spawn_in(rust_domain, "rustprobe", sys::rustprobe, 0);
 
-    // Scripted shell: a Rust `rsh` runs a seeded script, spawns a child with
+    // Scripted shell: a Rust `xsh` runs a seeded script, spawns a child with
     // arguments, waits, and reports its exit. There is no console input yet,
     // so the script stands in for typed commands.
     let shell_domain = Arc::new(

@@ -2,8 +2,8 @@
  * Shell probe.
  *
  * This flat program receives one read-only directory handle. It spawns the
- * embedded `rsh` ELF through SYS_SPAWN_FDS with the directory handle and the
- * arguments `["rsh", "script"]`, waits for status 0, then prints
+ * embedded `xsh` ELF through SYS_SPAWN_FDS with the directory handle and the
+ * arguments `["xsh", "script", "boot.sh"]`, waits for status 0, then prints
  * `xero: shell ok`.
  *
  * The Rust shell reads the seeded script, executes `echo`, `cat`, and `run`,
@@ -22,9 +22,9 @@ _start:
     sub rsp, 128
     mov rbx, rdi                /* seeded read-only directory handle */
 
-    /* Argument block: 3 entries, "rsh", "script", and "boot.sh". */
+    /* Argument block: 3 entries, "xsh", "script", and "boot.sh". */
     mov qword ptr [rsp + 64], 3
-    lea rax, [rip + arg_rsh]
+    lea rax, [rip + arg_xsh]
     mov qword ptr [rsp + 72], rax
     mov qword ptr [rsp + 80], 3
     lea rax, [rip + arg_script]
@@ -37,8 +37,8 @@ _start:
     mov qword ptr [rsp], rbx    /* inherited handle */
     mov qword ptr [rsp + 16], 0 /* wait status */
 
-    lea rdi, [rip + rsh_image]
-    mov esi, rsh_image_end - rsh_image
+    lea rdi, [rip + xsh_image]
+    mov esi, xsh_image_end - xsh_image
     xor edx, edx                /* caller's job */
     lea r10, [rsp]              /* one inherited handle */
     mov r8d, 1
@@ -96,8 +96,8 @@ fail:
     syscall
 
 .section .rodata
-arg_rsh:
-    .ascii "rsh"
+arg_xsh:
+    .ascii "xsh"
 arg_script:
     .ascii "script"
 arg_file:
@@ -110,6 +110,6 @@ bad:
 bad_end:
 
 .balign 16
-rsh_image:
-.incbin RSH_ELF
-rsh_image_end:
+xsh_image:
+.incbin XSH_ELF
+xsh_image_end:

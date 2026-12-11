@@ -174,11 +174,11 @@ static EXEC_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/execp
 /// Ring-3 Rust userland probe. It embeds the ELF from `user/rust_hello`.
 static RUST_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustprobe.bin"));
 
-/// Ring-3 shell probe. It embeds `user/rsh`, which reads the seeded script.
+/// Ring-3 shell probe. It embeds `user/xsh`, which reads the seeded script.
 static SHELL_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shellprobe.bin"));
 
 /// The child ELF the shell's `run` built-in loads from the seeded tmpfs.
-static RSH_CHILD_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rsh_child.elf"));
+static XSH_CHILD_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/xsh_child.elf"));
 
 /// Script the shell probe executes. `run child ...` proves that the child got
 /// three arguments through the new bootstrap ABI.
@@ -2695,7 +2695,7 @@ pub extern "C" fn rustprobe(_arg: usize) -> ! {
 pub extern "C" fn shell(_arg: usize) -> ! {
     let (base, _tmp) = crate::fs::seed();
     base.add_file(b"boot.sh", SHELL_SCRIPT, false);
-    base.add_file(b"child", RSH_CHILD_IMAGE, false);
+    base.add_file(b"child", XSH_CHILD_IMAGE, false);
 
     let domain = current_domain();
     let base = crate::fs::Dir::new(base).expect("shell: base directory");

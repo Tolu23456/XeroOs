@@ -3,7 +3,7 @@
 
 //! A small script shell for the first Rust userland.
 //!
-//! There is no ring-3 console input yet, so `rsh` takes a script file name or
+//! There is no ring-3 console input yet, so `xsh` takes a script file name or
 //! one command from `argv`. Built-ins:
 //!
 //! ```text
@@ -36,7 +36,7 @@ const SCRIPT: &[u8] = b"script";
 #[no_mangle]
 pub extern "C" fn xero_main(boot: &BootInfo) -> i32 {
     let Some(dir) = boot.handle(0) else {
-        let _ = write(b"rsh: no directory handle\n");
+        let _ = write(b"xsh: no directory handle\n");
         return 2;
     };
     if boot.argc() < 2 {
@@ -56,7 +56,7 @@ pub extern "C" fn xero_main(boot: &BootInfo) -> i32 {
     let mut count = 0;
     for arg in boot.args().skip(1) {
         if count == MAX_ARGS {
-            let _ = write(b"rsh: too many arguments\n");
+            let _ = write(b"xsh: too many arguments\n");
             return 2;
         }
         tokens[count] = arg;
@@ -77,7 +77,7 @@ fn dispatch(dir: u64, tokens: &[&[u8]]) -> i32 {
     } else if *command == b"run" {
         run(dir, &tokens[1..])
     } else {
-        let _ = write(b"rsh: unknown command ");
+        let _ = write(b"xsh: unknown command ");
         let _ = write(command);
         let _ = write(b"\n");
         127
@@ -120,7 +120,7 @@ fn cat(dir: u64, args: &[&[u8]]) -> i32 {
         let file = match open(dir, name, O_READ) {
             Ok(file) => file,
             Err(_) => {
-                let _ = write(b"rsh: cat: open failed\n");
+                let _ = write(b"xsh: cat: open failed\n");
                 return 1;
             }
         };
@@ -154,13 +154,13 @@ fn run(dir: u64, args: &[&[u8]]) -> i32 {
     let memory = match memory_create(IMAGE_PAGES) {
         Ok(memory) => memory,
         Err(_) => {
-            let _ = write(b"rsh: run: memory\n");
+            let _ = write(b"xsh: run: memory\n");
             return 1;
         }
     };
     if map(memory, IMAGE_ADDR, true, false).is_err() {
         let _ = close(memory);
-        let _ = write(b"rsh: run: map\n");
+        let _ = write(b"xsh: run: map\n");
         return 1;
     }
 
@@ -174,7 +174,7 @@ fn run(dir: u64, args: &[&[u8]]) -> i32 {
         Err(_) => {
             let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
             let _ = close(memory);
-            let _ = write(b"rsh: run: open failed\n");
+            let _ = write(b"xsh: run: open failed\n");
             return 1;
         }
     };
@@ -200,7 +200,7 @@ fn run(dir: u64, args: &[&[u8]]) -> i32 {
     if len == 0 {
         let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
         let _ = close(memory);
-        let _ = write(b"rsh: run: empty image\n");
+        let _ = write(b"xsh: run: empty image\n");
         return 1;
     }
 
@@ -209,7 +209,7 @@ fn run(dir: u64, args: &[&[u8]]) -> i32 {
         Err(code) => {
             let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
             let _ = close(memory);
-            print!("rsh: run: spawn failed ({})\n", code);
+            print!("xsh: run: spawn failed ({})\n", code);
             return 1;
         }
     };
@@ -219,7 +219,7 @@ fn run(dir: u64, args: &[&[u8]]) -> i32 {
     let _ = close(memory);
     match status {
         Ok(code) => {
-            println!("rsh: child exit {}", code);
+            println!("xsh: child exit {}", code);
             if code == 0 {
                 0
             } else {
@@ -227,7 +227,7 @@ fn run(dir: u64, args: &[&[u8]]) -> i32 {
             }
         }
         Err(code) => {
-            print!("rsh: wait failed ({})\n", code);
+            print!("xsh: wait failed ({})\n", code);
             1
         }
     }
@@ -238,7 +238,7 @@ fn run_script(dir: u64, name: &[u8]) -> i32 {
     let file = match open(dir, name, O_READ) {
         Ok(file) => file,
         Err(_) => {
-            let _ = write(b"rsh: script: open failed\n");
+            let _ = write(b"xsh: script: open failed\n");
             return 1;
         }
     };
@@ -246,7 +246,7 @@ fn run_script(dir: u64, name: &[u8]) -> i32 {
     loop {
         if len == SCRIPT_MAX {
             let _ = close(file);
-            let _ = write(b"rsh: script: too long\n");
+            let _ = write(b"xsh: script: too long\n");
             return 1;
         }
         let want = core::cmp::min(SCRIPT_MAX - len, IO_CHUNK);
@@ -275,7 +275,7 @@ fn run_script(dir: u64, name: &[u8]) -> i32 {
                 continue;
             }
             if count == MAX_ARGS {
-                let _ = write(b"rsh: too many arguments\n");
+                let _ = write(b"xsh: too many arguments\n");
                 status = 2;
                 break;
             }
@@ -312,5 +312,5 @@ fn trim(mut line: &[u8]) -> &[u8] {
 }
 
 fn usage() {
-    let _ = write(b"rsh: usage: rsh script <file> | echo <words> | cat <file> | run <file> [args]\n");
+    let _ = write(b"xsh: usage: xsh script <file> | echo <words> | cat <file> | run <file> [args]\n");
 }

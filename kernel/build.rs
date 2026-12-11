@@ -48,9 +48,9 @@ fn main() {
     // before cargo takes the kernel workspace lock. Build.rs only copies the
     // finished ELFs so `include_bytes!` can embed them; it never invokes cargo.
     let rust_hello = copy_user_elf(&manifest, &out, "XERO_RUST_HELLO_ELF", "rust_hello.elf");
-    let rsh = copy_user_elf(&manifest, &out, "XERO_RSH_ELF", "rsh.elf");
+    let xsh = copy_user_elf(&manifest, &out, "XERO_XSH_ELF", "xsh.elf");
     // The shell embeds the child ELF into the tmpfs; sys.rs includes this copy.
-    copy_user_elf(&manifest, &out, "XERO_RSH_CHILD_ELF", "rsh_child.elf");
+    copy_user_elf(&manifest, &out, "XERO_XSH_CHILD_ELF", "xsh_child.elf");
 
     for name in [
         "init",
@@ -85,7 +85,7 @@ fn main() {
                 format!("-DWX_EXEC_ELF=\"{}\"", exec_wx.display()),
             ],
             "rustprobe" => vec![format!("-DRUST_ELF=\"{}\"", rust_hello.display())],
-            "shellprobe" => vec![format!("-DRSH_ELF=\"{}\"", rsh.display())],
+            "shellprobe" => vec![format!("-DXSH_ELF=\"{}\"", xsh.display())],
             _ => Vec::new(),
         };
         build_user_image(&cc, &manifest, &out, name, &extra);
@@ -185,8 +185,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/execprobe.S");
     println!("cargo:rerun-if-changed=../user/rustprobe.S");
     println!("cargo:rerun-if-changed=../user/shellprobe.S");
-    println!("cargo:rerun-if-changed=../user/rsh/src/main.rs");
-    println!("cargo:rerun-if-changed=../user/rsh_child/src/main.rs");
+    println!("cargo:rerun-if-changed=../user/xsh/src/main.rs");
+    println!("cargo:rerun-if-changed=../user/xsh_child/src/main.rs");
     println!("cargo:rerun-if-changed=../user/libxero/src/lib.rs");
     println!("cargo:rerun-if-changed=kernel.ld");
 }

@@ -287,9 +287,9 @@ stack page, with inherited handles and NUL-terminated arguments after it.
 in `r10`, `rdx`, and `r9`; the kernel copies and validates every string before
 it creates or replaces anything. `libxero` exposes `BootInfo`, `args()`,
 `handle(n)`, `ArgBlock`, and `spawn_elf_args`/`spawn_fds_args`/`exec_args`.
-Domain 20 runs `rsh`, a script shell whose `run` built-in loads a seeded child
-ELF, passes it three arguments, waits, and prints `rsh: child exit 0`. The
-child prints `rsh-child: argc=3 argv: child alpha beta`, proving the argument
+Domain 20 runs `xsh`, a script shell whose `run` built-in loads a seeded child
+ELF, passes it three arguments, waits, and prints `xsh: child exit 0`. The
+child prints `xsh-child: argc=3 argv: child alpha beta`, proving the argument
 list and the inherited directory capability cross the same ABI. The monitor
 reports `shell  : ok (argv, exec child)`. There is still no `SYS_FORK`, no
 environment, and no ring-3 console input, so the shell is scripted. See

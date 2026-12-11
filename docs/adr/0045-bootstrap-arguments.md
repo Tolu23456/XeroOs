@@ -101,7 +101,8 @@ handle is `boot.handle(0)`.
 
 ### The first shell
 
-`user/rsh` is a small script shell. There is no ring-3 console input yet, so it
+`user/xsh` is a small script shell (`xsh` is the xero shell, not the BSD
+remote shell). There is no ring-3 console input yet, so it
 runs a script file named by `argv` instead of reading typed commands. Built-ins
 are `echo`, `cat`, and `run`:
 
@@ -112,9 +113,9 @@ are `echo`, `cat`, and `run`:
   larger than `MAX_FILE_IO` (1024). The script buffer and the mapped image are
   both fixed bounds.
 
-The flat `shellprobe` in domain 20 passes `["rsh", "script", "boot.sh"]`
+The flat `shellprobe` in domain 20 passes `["xsh", "script", "boot.sh"]`
 through `SYS_SPAWN_FDS`, so both the handle and the argument list cross the
-same bootstrap area. `user/rsh_child` prints `argc` and every argument on one
+same bootstrap area. `user/xsh_child` prints `argc` and every argument on one
 `SYS_WRITE`, which proves the child received the list and not just its name.
 
 This is a shell, not a job-control or login facility: no environment, no pipes,
@@ -127,7 +128,7 @@ command path starts from the directory capability the probe seeded.
 
 ```text
 xero: shell argv ok
-rsh-child: argc=3 argv: child alpha beta
+xsh-child: argc=3 argv: child alpha beta
 xero: shell ok
     shell  : ok (argv, exec child)
 ```
