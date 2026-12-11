@@ -8,9 +8,11 @@ job can never take the machine down.
 
 Start here:
 
+- [`AGENTS.md`](AGENTS.md) — rules for contributors and parallel agents
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the design and its invariants
 - [`docs/adr/`](docs/adr) — architecture decision records
 - [`docs/MILESTONES.md`](docs/MILESTONES.md) — the build order
+- [`docs/TASKS.md`](docs/TASKS.md) — parallel-safe work packages
 
 ## Requirements
 
