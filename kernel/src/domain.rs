@@ -457,6 +457,12 @@ impl Domain {
         if !crate::memory::range_free(self.root(), virt, object.pages()) {
             return false;
         }
+        // W^X is an object property, not a call property: two domains could
+        // otherwise install one writable and one executable mapping of the
+        // same frames. This must run before any PTE is installed.
+        if !object.claim(writable, executable) {
+            return false;
+        }
 
         let mut flags = 0;
         if writable {
@@ -1319,8 +1325,9 @@ pub fn self_test() {
     // Memory objects: one physical page mapped into two address spaces, so a
     // write through one root is visible through the other. Teardown unmaps but
     // the object keeps the frame until its last reference goes away. The test
-    // runs before `enable_hardening`, so the pages stay executable (no NX bit)
-    // until EFER.NXE is on.
+    // runs before `enable_hardening`, so the NX bit is ignored and the pages
+    // stay executable until EFER.NXE is on; the object is nevertheless claimed
+    // data-only by its writable mapping.
     let owner = Arc::new(
         Domain::with_address_space(14, "mem-owner", 64, 128).expect("memobj: owner address space"),
     );
@@ -1332,16 +1339,22 @@ pub fn self_test() {
     const SHARED_A: usize = 0x3000_0000;
     const SHARED_B: usize = 0x3800_0000;
     assert!(
-        owner.map_object(&shared, SHARED_A, true, true, None),
+        owner.map_object(&shared, SHARED_A, true, false, None),
         "memobj: owner map"
     );
     assert!(
-        mapper.map_object(&shared, SHARED_B, false, true, None),
+        mapper.map_object(&shared, SHARED_B, false, false, None),
         "memobj: mapper map"
     );
     assert!(
-        !mapper.map_object(&shared, SHARED_B, false, true, None),
+        !mapper.map_object(&shared, SHARED_B, false, false, None),
         "memobj: overwrote an existing mapping"
+    );
+    // A writable object can never gain an executable alias. This is what makes
+    // the per-request W^X check in SYS_MAP hold across domains.
+    assert!(
+        !mapper.map_object(&shared, 0x3A00_0000, false, true, None),
+        "memobj: writable object became executable"
     );
     assert_eq!(
         owner.translate(SHARED_A),
@@ -1370,7 +1383,7 @@ pub fn self_test() {
     const PIN_TEST: usize = 0x4000_0000;
     let pinned = Arc::new(MemoryObject::new(1, &owner).expect("memobj: pinned object"));
     assert!(
-        mapper.map_object(&pinned, PIN_TEST, true, true, None),
+        mapper.map_object(&pinned, PIN_TEST, true, false, None),
         "memobj: pin map"
     );
     drop(pinned);

@@ -184,7 +184,10 @@ A security pass hardened the boundaries before the next device step.
 `SYS_REVOKE` now tears down mappings the revoked lineage had already installed
 in any live domain, then flushes the other CPUs with a bounded TLB shootdown, so
 a revoked driver loses a BAR it had mapped rather than keeping a live PTE.
-`SYS_MAP` enforces W^X: writable-and-executable requests are refused. Live
+`SYS_MAP` enforces W^X: writable-and-executable requests are refused, and the
+first writable or executable mapping fixes the `MemoryObject`'s role, so a
+writable alias and an executable alias cannot coexist across domains
+(ADR-0043). Live
 threads are capped at 40 with a CAS-based admission point, and `SYS_SPAWN`
 returns `ENOMEM` at the cap instead of letting a ring-3 fork bomb exhaust the
 kernel heap and panic. The heap's size arithmetic is checked, and user-pointer

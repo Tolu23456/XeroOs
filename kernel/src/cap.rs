@@ -11,7 +11,7 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::domain::Domain;
 use crate::ipc::Endpoint;
@@ -620,7 +620,14 @@ pub struct MemoryObject {
     pages: usize,
     frames: Vec<usize>,
     owner: Weak<Domain>,
+    /// W^X role fixed by the first writable or executable mapping.
+    mode: AtomicU32,
 }
+
+/// The object has been mapped writable at least once.
+const MODE_WRITE: u32 = 1;
+/// The object has been mapped executable at least once.
+const MODE_EXEC: u32 = 2;
 
 impl MemoryObject {
     /// Allocate `pages` zeroed frames charged to `owner`.
@@ -645,7 +652,45 @@ impl MemoryObject {
             pages,
             frames,
             owner: Arc::downgrade(owner),
+            mode: AtomicU32::new(0),
         })
+    }
+
+    /// Fix the object's W^X role for a mapping about to be installed.
+    ///
+    /// A shared object may be mapped many times and into many domains, so the
+    /// per-call check in `SYS_MAP` is not enough: without this, one writable
+    /// mapping and one executable mapping could coexist and defeat W^X. The
+    /// first writable or executable mapping claims the object for that role;
+    /// later mappings may be read-only or the same role, never the opposite.
+    /// The claim is permanent, so a buffer cannot later become code.
+    pub fn claim(&self, writable: bool, executable: bool) -> bool {
+        if writable && executable {
+            return false;
+        }
+        if !writable && !executable {
+            return true;
+        }
+        let (bit, other) = if writable {
+            (MODE_WRITE, MODE_EXEC)
+        } else {
+            (MODE_EXEC, MODE_WRITE)
+        };
+        let mut mode = self.mode.load(Ordering::Relaxed);
+        loop {
+            if mode & other != 0 {
+                return false;
+            }
+            match self.mode.compare_exchange_weak(
+                mode,
+                mode | bit,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(current) => mode = current,
+            }
+        }
     }
 
     /// Number of pages in the object.

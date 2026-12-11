@@ -490,9 +490,12 @@ the console control/multiport queues.
   returns failure; a revoke that records the mapping first removes it from the
   other side. The re-check runs without the mappings lock held, because the
   prune can shoot down remote TLBs (ADR-0035).
-- **W^X at the syscall boundary:** `SYS_MAP` refuses a request that is both
-  writable and executable with `EACCES`. Loaded code stays read-only and
-  executable, data and stacks stay writable and `NX`.
+- **W^X at the object boundary:** `SYS_MAP` refuses a request that is both
+  writable and executable with `EACCES`, and the first writable or executable
+  mapping fixes the `MemoryObject`'s role for the rest of its life. A second
+  mapping may be read-only or the same role, never the opposite, so one object
+  cannot be writable in one domain and executable in another. Loaded code stays
+  read-only and executable, data and stacks stay writable and `NX` (ADR-0043).
 - **Object lifetime:** closing a handle clears its slot. The object is freed
   when the last `Arc` goes away, which happens when every holding domain has
   closed it or been destroyed. Objects a domain can name are created through
@@ -690,7 +693,8 @@ the console control/multiport queues.
   records the range in a separate `Mapping` list. Teardown and explicit
   `SYS_UNMAP` clear those entries without freeing the frames; the object frees
   them. A map fails if the range is zero, unaligned, or already mapped, so a
-  caller cannot shadow code or another object.
+  caller cannot shadow code or another object, and it fails if the object's
+  fixed write/execute role conflicts with the request.
 - **Rights:** `MAP` and `READ` are required to map. A writable map also requires
   `WRITE`; an executable map requires `EXEC`. Non-executable mappings set `NX`.
 - **Syscalls:** `SYS_MEMORY_CREATE` (8) allocates up to 1024 pages and returns a
