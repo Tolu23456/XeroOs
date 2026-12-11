@@ -1,0 +1,10 @@
+[package]
+name = "xpm"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[[bin]]
+name = "xpm"
+path = "src/main.rs"

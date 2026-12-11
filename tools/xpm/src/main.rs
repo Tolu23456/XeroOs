@@ -1,0 +1,777 @@
+use std::env;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+
+const MAGIC: &[u8; 4] = b"XPM\0";
+const FORMAT_VERSION: u16 = 1;
+const MODE_FILE: u8 = 1;
+const MODE_DIR: u8 = 2;
+pub const MAX_ENTRIES: usize = 4096;
+pub const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+const MAX_PATH_BYTES: usize = 4096;
+
+#[derive(Debug, Clone)]
+struct XpmError(String);
+
+impl XpmError {
+    fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl fmt::Display for XpmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<io::Error> for XpmError {
+    fn from(error: io::Error) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Manifest {
+    name: String,
+    version: String,
+    abi: String,
+    entry: String,
+    requires: Vec<String>,
+    hash: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Record {
+    path: String,
+    mode: u8,
+    data: Vec<u8>,
+    hash: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Bundle {
+    manifest: Manifest,
+    records: Vec<Record>,
+}
+
+fn main() {
+    if let Err(error) = run(env::args().collect()) {
+        eprintln!("xpm: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run(args: Vec<String>) -> Result<(), XpmError> {
+    if args.len() < 2 {
+        return Err(XpmError::new(usage()));
+    }
+    match args[1].as_str() {
+        "pack" => pack_command(&args[2..]),
+        "inspect" => inspect_command(&args[2..]),
+        "verify" => verify_command(&args[2..]),
+        _ => Err(XpmError::new(usage())),
+    }
+}
+
+fn usage() -> &'static str {
+    "usage: xpm pack <dir> -o <file> | xpm inspect <file> | xpm verify <file>"
+}
+
+fn pack_command(args: &[String]) -> Result<(), XpmError> {
+    if args.len() != 3 || args[1] != "-o" {
+        return Err(XpmError::new("usage: xpm pack <dir> -o <file>"));
+    }
+    let source = Path::new(&args[0]);
+    let output = Path::new(&args[2]);
+    let bundle = collect_bundle(source)?;
+    let bytes = encode_bundle(&bundle)?;
+    if output.exists() {
+        let metadata = fs::symlink_metadata(output)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(XpmError::new(format!(
+                "output is not a regular file: {}",
+                output.display()
+            )));
+        }
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(output)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    println!(
+        "packed {} (root {})",
+        output.display(),
+        hex(&bundle.manifest.hash)
+    );
+    Ok(())
+}
+
+fn inspect_command(args: &[String]) -> Result<(), XpmError> {
+    if args.len() != 1 {
+        return Err(XpmError::new("usage: xpm inspect <file>"));
+    }
+    let bundle = decode_bundle(Path::new(&args[0]))?;
+    println!("name: {}", bundle.manifest.name);
+    println!("version: {}", bundle.manifest.version);
+    println!("abi: {}", bundle.manifest.abi);
+    println!("entry: {}", bundle.manifest.entry);
+    println!("root: {}", hex(&bundle.manifest.hash));
+    for requirement in &bundle.manifest.requires {
+        println!("requires: {requirement}");
+    }
+    println!("files:");
+    for record in &bundle.records {
+        let kind = if record.mode == MODE_DIR {
+            "dir"
+        } else {
+            "file"
+        };
+        println!("  {kind} {} ({})", record.path, record.data.len());
+    }
+    Ok(())
+}
+
+fn verify_command(args: &[String]) -> Result<(), XpmError> {
+    if args.len() != 1 {
+        return Err(XpmError::new("usage: xpm verify <file>"));
+    }
+    let bundle = decode_bundle(Path::new(&args[0]))?;
+    for record in &bundle.records {
+        let actual = sha256(&record.data);
+        if actual != record.hash {
+            return Err(XpmError::new(format!(
+                "data hash mismatch: {}",
+                record.path
+            )));
+        }
+    }
+    let actual_root = root_hash(&bundle.records)?;
+    if actual_root != bundle.manifest.hash {
+        return Err(XpmError::new(format!(
+            "root hash mismatch: manifest {}, computed {}",
+            hex(&bundle.manifest.hash),
+            hex(&actual_root)
+        )));
+    }
+    println!("root: {}", hex(&actual_root));
+    println!("verified: {} records", bundle.records.len());
+    Ok(())
+}
+
+fn collect_bundle(source: &Path) -> Result<Bundle, XpmError> {
+    let metadata = fs::symlink_metadata(source)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(XpmError::new(format!(
+            "package source is not a directory: {}",
+            source.display()
+        )));
+    }
+    let manifest_path = source.join("xero.pkg");
+    let manifest_metadata = fs::symlink_metadata(&manifest_path).map_err(|error| {
+        XpmError::new(format!("cannot stat {}: {error}", manifest_path.display()))
+    })?;
+    if manifest_metadata.file_type().is_symlink() || !manifest_metadata.is_file() {
+        return Err(XpmError::new("xero.pkg must be a regular file"));
+    }
+    let manifest_text = fs::read_to_string(&manifest_path).map_err(|error| {
+        XpmError::new(format!("cannot read {}: {error}", manifest_path.display()))
+    })?;
+    let mut manifest = parse_manifest(&manifest_text)?;
+    validate_rel_path(&manifest.entry, "manifest entry")?;
+
+    let mut records = Vec::new();
+    collect_tree(source, source, &mut records)?;
+    records.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+    if records.len() > MAX_ENTRIES {
+        return Err(XpmError::new(format!(
+            "entry count exceeds limit of {MAX_ENTRIES}"
+        )));
+    }
+    let entry = records.iter().find(|record| record.path == manifest.entry);
+    match entry {
+        Some(record) if record.mode == MODE_FILE => {}
+        Some(_) => return Err(XpmError::new("manifest entry must name a regular file")),
+        None => {
+            return Err(XpmError::new(format!(
+                "manifest entry is not packaged: {}",
+                manifest.entry
+            )))
+        }
+    }
+    let root = root_hash(&records)?;
+    manifest.hash = root;
+    Ok(Bundle { manifest, records })
+}
+
+fn collect_tree(root: &Path, directory: &Path, records: &mut Vec<Record>) -> Result<(), XpmError> {
+    let mut children = Vec::new();
+    for item in fs::read_dir(directory)? {
+        children.push(item?);
+    }
+    children.sort_by(|a, b| {
+        a.file_name()
+            .to_string_lossy()
+            .as_bytes()
+            .cmp(b.file_name().to_string_lossy().as_bytes())
+    });
+    for item in children {
+        let path = item.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| XpmError::new("path escaped package root"))?;
+        let relative = relative
+            .to_str()
+            .ok_or_else(|| XpmError::new("package path is not UTF-8"))?;
+        validate_rel_path(relative, "package path")?;
+        if relative == "xero.pkg" {
+            continue;
+        }
+        if metadata.file_type().is_symlink() {
+            return Err(XpmError::new(format!("symlink is not allowed: {relative}")));
+        }
+        if metadata.is_dir() {
+            records.push(Record {
+                path: relative.replace(std::path::MAIN_SEPARATOR, "/"),
+                mode: MODE_DIR,
+                data: Vec::new(),
+                hash: sha256(&[]),
+            });
+            collect_tree(root, &path, records)?;
+        } else if metadata.is_file() {
+            let data = fs::read(&path)?;
+            records.push(Record {
+                path: relative.replace(std::path::MAIN_SEPARATOR, "/"),
+                mode: MODE_FILE,
+                hash: sha256(&data),
+                data,
+            });
+        } else {
+            return Err(XpmError::new(format!(
+                "unsupported non-regular entry: {relative}"
+            )));
+        }
+        if records.len() > MAX_ENTRIES {
+            return Err(XpmError::new(format!(
+                "entry count exceeds limit of {MAX_ENTRIES}"
+            )));
+        }
+        let total = records
+            .iter()
+            .try_fold(0u64, |sum, record| {
+                sum.checked_add(record.data.len() as u64)
+            })
+            .ok_or_else(|| XpmError::new("total data size overflow"))?;
+        if total > MAX_TOTAL_BYTES {
+            return Err(XpmError::new(format!(
+                "total data exceeds limit of {MAX_TOTAL_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_manifest(text: &str) -> Result<Manifest, XpmError> {
+    if text.len() > MAX_MANIFEST_BYTES {
+        return Err(XpmError::new("manifest exceeds size limit"));
+    }
+    let mut name = None;
+    let mut version = None;
+    let mut abi = None;
+    let mut entry = None;
+    let mut hash = None;
+    let mut requires = Vec::new();
+    for (line_number, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line.split_once('=').ok_or_else(|| {
+            XpmError::new(format!(
+                "manifest line {} is not key = value",
+                line_number + 1
+            ))
+        })?;
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() || value.is_empty() || value.contains('\0') {
+            return Err(XpmError::new(format!(
+                "manifest line {} has an empty key or value",
+                line_number + 1
+            )));
+        }
+        match key {
+            "name" => set_once(&mut name, value, "name")?,
+            "version" => set_once(&mut version, value, "version")?,
+            "abi" => set_once(&mut abi, value, "abi")?,
+            "entry" => set_once(&mut entry, value, "entry")?,
+            "hash" => {
+                if hash.is_some() {
+                    return Err(XpmError::new("manifest key repeated: hash"));
+                }
+                hash = Some(parse_hash(value)?);
+            }
+            "requires" => requires.push(value.to_string()),
+            _ => return Err(XpmError::new(format!("unknown manifest key: {key}"))),
+        }
+    }
+    let name = name.ok_or_else(|| XpmError::new("manifest missing key: name"))?;
+    let version = version.ok_or_else(|| XpmError::new("manifest missing key: version"))?;
+    let abi = abi.ok_or_else(|| XpmError::new("manifest missing key: abi"))?;
+    if abi != "xero-1" {
+        return Err(XpmError::new(format!("unsupported ABI: {abi}")));
+    }
+    let entry = entry.ok_or_else(|| XpmError::new("manifest missing key: entry"))?;
+    validate_rel_path(&entry, "manifest entry")?;
+    let hash = hash.ok_or_else(|| XpmError::new("manifest missing key: hash"))?;
+    Ok(Manifest {
+        name,
+        version,
+        abi,
+        entry,
+        requires,
+        hash,
+    })
+}
+
+fn set_once(slot: &mut Option<String>, value: &str, key: &str) -> Result<(), XpmError> {
+    if slot.is_some() {
+        return Err(XpmError::new(format!("manifest key repeated: {key}")));
+    }
+    *slot = Some(value.to_string());
+    Ok(())
+}
+
+fn validate_rel_path(path: &str, label: &str) -> Result<(), XpmError> {
+    if path.is_empty() || path.len() > MAX_PATH_BYTES {
+        return Err(XpmError::new(format!("{label} is empty or too long")));
+    }
+    if path.contains('\0')
+        || path.contains('\\')
+        || path.starts_with('/')
+        || Path::new(path).is_absolute()
+    {
+        return Err(XpmError::new(format!("invalid {label}: {path}")));
+    }
+    for component in path.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(XpmError::new(format!("invalid {label}: {path}")));
+        }
+    }
+    Ok(())
+}
+
+fn encode_bundle(bundle: &Bundle) -> Result<Vec<u8>, XpmError> {
+    let manifest = encode_manifest(&bundle.manifest);
+    if manifest.len() > MAX_MANIFEST_BYTES {
+        return Err(XpmError::new("manifest exceeds size limit"));
+    }
+    let mut output = Vec::new();
+    output.extend_from_slice(MAGIC);
+    put_u16(&mut output, FORMAT_VERSION);
+    put_u16(&mut output, 0);
+    put_u32(&mut output, manifest.len() as u32);
+    output.extend_from_slice(manifest.as_bytes());
+    put_u32(&mut output, bundle.records.len() as u32);
+    for record in &bundle.records {
+        encode_record(record, &mut output)?;
+    }
+    Ok(output)
+}
+
+fn encode_manifest(manifest: &Manifest) -> String {
+    let mut output = format!(
+        "name = {}\nversion = {}\nabi = {}\nentry = {}\nhash = {}\n",
+        manifest.name,
+        manifest.version,
+        manifest.abi,
+        manifest.entry,
+        hex(&manifest.hash)
+    );
+    for requirement in &manifest.requires {
+        output.push_str("requires = ");
+        output.push_str(requirement);
+        output.push('\n');
+    }
+    output
+}
+
+fn encode_record(record: &Record, output: &mut Vec<u8>) -> Result<(), XpmError> {
+    let path = record.path.as_bytes();
+    if path.len() > MAX_PATH_BYTES {
+        return Err(XpmError::new("record path exceeds size limit"));
+    }
+    put_u32(output, path.len() as u32);
+    output.extend_from_slice(path);
+    output.push(record.mode);
+    put_u64(output, record.data.len() as u64);
+    output.extend_from_slice(&record.data);
+    output.extend_from_slice(&record.hash);
+    Ok(())
+}
+
+fn root_hash(records: &[Record]) -> Result<[u8; 32], XpmError> {
+    let mut stream = Vec::new();
+    for record in records {
+        encode_record(record, &mut stream)?;
+    }
+    Ok(sha256(&stream))
+}
+
+fn decode_bundle(path: &Path) -> Result<Bundle, XpmError> {
+    let bytes = fs::read(path)?;
+    let mut cursor = Cursor::new(&bytes);
+    if cursor.take(4)? != MAGIC {
+        return Err(XpmError::new("invalid xpm magic"));
+    }
+    if cursor.u16()? != FORMAT_VERSION {
+        return Err(XpmError::new("unsupported xpm version"));
+    }
+    if cursor.u16()? != 0 {
+        return Err(XpmError::new("nonzero reserved header"));
+    }
+    let manifest_len = cursor.u32()? as usize;
+    if manifest_len > MAX_MANIFEST_BYTES {
+        return Err(XpmError::new("manifest exceeds size limit"));
+    }
+    let manifest_text = std::str::from_utf8(cursor.take(manifest_len)?)
+        .map_err(|_| XpmError::new("manifest is not UTF-8"))?;
+    let manifest = parse_manifest(manifest_text)?;
+    validate_rel_path(&manifest.entry, "manifest entry")?;
+    let count = cursor.u32()? as usize;
+    if count > MAX_ENTRIES {
+        return Err(XpmError::new(format!(
+            "entry count exceeds limit of {MAX_ENTRIES}"
+        )));
+    }
+    let mut records = Vec::with_capacity(count);
+    let mut total = 0u64;
+    for _ in 0..count {
+        let path_len = cursor.u32()? as usize;
+        if path_len == 0 || path_len > MAX_PATH_BYTES {
+            return Err(XpmError::new("record path is empty or too long"));
+        }
+        let path = std::str::from_utf8(cursor.take(path_len)?)
+            .map_err(|_| XpmError::new("record path is not UTF-8"))?
+            .to_string();
+        validate_rel_path(&path, "record path")?;
+        let mode = cursor.byte()?;
+        if mode != MODE_FILE && mode != MODE_DIR {
+            return Err(XpmError::new("invalid record mode"));
+        }
+        let data_len = cursor.u64()?;
+        if data_len > MAX_TOTAL_BYTES {
+            return Err(XpmError::new("record data exceeds size limit"));
+        }
+        total = total
+            .checked_add(data_len)
+            .ok_or_else(|| XpmError::new("total data size overflow"))?;
+        if total > MAX_TOTAL_BYTES {
+            return Err(XpmError::new(format!(
+                "total data exceeds limit of {MAX_TOTAL_BYTES} bytes"
+            )));
+        }
+        if mode == MODE_DIR && data_len != 0 {
+            return Err(XpmError::new("directory record has data"));
+        }
+        let data = cursor.take(data_len as usize)?.to_vec();
+        let hash = cursor.array32()?;
+        records.push(Record {
+            path,
+            mode,
+            data,
+            hash,
+        });
+    }
+    if cursor.remaining() != 0 {
+        return Err(XpmError::new("trailing bytes after xpm records"));
+    }
+    for pair in records.windows(2) {
+        if pair[0].path.as_bytes() >= pair[1].path.as_bytes() {
+            return Err(XpmError::new(
+                "records are not strictly sorted or are duplicated",
+            ));
+        }
+    }
+    let entry = records.iter().find(|record| record.path == manifest.entry);
+    if !matches!(entry, Some(record) if record.mode == MODE_FILE) {
+        return Err(XpmError::new(
+            "manifest entry is not a packaged regular file",
+        ));
+    }
+    Ok(Bundle { manifest, records })
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+    fn take(&mut self, length: usize) -> Result<&'a [u8], XpmError> {
+        let end = self
+            .offset
+            .checked_add(length)
+            .ok_or_else(|| XpmError::new("bundle length overflow"))?;
+        if end > self.bytes.len() {
+            return Err(XpmError::new("truncated xpm bundle"));
+        }
+        let result = &self.bytes[self.offset..end];
+        self.offset = end;
+        Ok(result)
+    }
+    fn byte(&mut self) -> Result<u8, XpmError> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16, XpmError> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+    fn u32(&mut self) -> Result<u32, XpmError> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Result<u64, XpmError> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+    fn array32(&mut self) -> Result<[u8; 32], XpmError> {
+        let b = self.take(32)?;
+        let mut result = [0; 32];
+        result.copy_from_slice(b);
+        Ok(result)
+    }
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.offset
+    }
+}
+
+fn put_u16(output: &mut Vec<u8>, value: u16) {
+    output.extend_from_slice(&value.to_le_bytes());
+}
+fn put_u32(output: &mut Vec<u8>, value: u32) {
+    output.extend_from_slice(&value.to_le_bytes());
+}
+fn put_u64(output: &mut Vec<u8>, value: u64) {
+    output.extend_from_slice(&value.to_le_bytes());
+}
+
+fn parse_hash(value: &str) -> Result<[u8; 32], XpmError> {
+    if value.len() != 64 {
+        return Err(XpmError::new(
+            "manifest hash must be 64 hexadecimal characters",
+        ));
+    }
+    let mut result = [0; 32];
+    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        result[index] = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
+    }
+    Ok(result)
+}
+fn hex_digit(byte: u8) -> Result<u8, XpmError> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(XpmError::new("manifest hash is not hexadecimal")),
+    }
+}
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        output.push(DIGITS[(byte >> 4) as usize] as char);
+        output.push(DIGITS[(byte & 0xf) as usize] as char);
+    }
+    output
+}
+
+fn sha256(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = input.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.chunks_exact(4).take(16).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut output = [0; 32];
+    for (i, word) in h.iter().enumerate() {
+        output[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let path = env::temp_dir().join(format!(
+            "xpm-{label}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+    fn fixture(label: &str) -> (PathBuf, PathBuf) {
+        let dir = temp_dir(label);
+        fs::create_dir(dir.join("bin")).unwrap();
+        fs::write(dir.join("xero.pkg"), "# package\nname = demo\nversion = 1\nabi = xero-1\nentry = bin/start\nhash = 0000000000000000000000000000000000000000000000000000000000000000\nrequires = console.read\n").unwrap();
+        fs::write(dir.join("bin/start"), b"hello\n").unwrap();
+        fs::write(dir.join("readme"), b"documentation\n").unwrap();
+        let out = dir.with_extension("xpm");
+        (dir, out)
+    }
+    fn cleanup(dir: &Path, out: &Path) {
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_file(out);
+    }
+
+    #[test]
+    fn sha256_known_vector() {
+        assert_eq!(
+            hex(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+    #[test]
+    fn round_trip_and_deterministic() {
+        let (dir, out) = fixture("round");
+        let bundle = collect_bundle(&dir).unwrap();
+        let bytes = encode_bundle(&bundle).unwrap();
+        fs::write(&out, &bytes).unwrap();
+        let decoded = decode_bundle(&out).unwrap();
+        assert_eq!(decoded, bundle);
+        assert_eq!(
+            bytes,
+            encode_bundle(&collect_bundle(&dir).unwrap()).unwrap()
+        );
+        cleanup(&dir, &out);
+    }
+    #[test]
+    fn corruption_detected() {
+        let (dir, out) = fixture("corrupt");
+        let bytes = encode_bundle(&collect_bundle(&dir).unwrap()).unwrap();
+        let mut data_corrupt = bytes.clone();
+        let index = data_corrupt.len() - 33;
+        data_corrupt[index] ^= 1;
+        fs::write(&out, &data_corrupt).unwrap();
+        let decoded = decode_bundle(&out).unwrap();
+        assert!(verify_records(&decoded).is_err());
+        let mut hash_corrupt = bytes;
+        let index = hash_corrupt.len() - 1;
+        hash_corrupt[index] ^= 1;
+        fs::write(&out, &hash_corrupt).unwrap();
+        let decoded = decode_bundle(&out).unwrap();
+        assert!(verify_records(&decoded).is_err());
+        cleanup(&dir, &out);
+    }
+    #[test]
+    fn manifest_refusals() {
+        assert!(parse_manifest("name = n\nversion = 1\nabi = xero-1\nentry = ../x\nhash = 0000000000000000000000000000000000000000000000000000000000000000\n").is_err());
+        assert!(validate_rel_path("../escape", "path").is_err());
+        assert!(validate_rel_path("/absolute", "path").is_err());
+        assert!(parse_manifest("name = n\nversion = 1\nabi = linux-x86_64\nentry = x\nhash = 0000000000000000000000000000000000000000000000000000000000000000\n").is_err());
+        assert!(parse_manifest("name = n\nversion = 1\nabi = xero-1\nentry = x\nhash = 0000000000000000000000000000000000000000000000000000000000000000\nwat = no\n").is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn symlink_refused() {
+        use std::os::unix::fs::symlink;
+        let (dir, out) = fixture("symlink");
+        symlink("readme", dir.join("link")).unwrap();
+        assert!(collect_bundle(&dir).is_err());
+        cleanup(&dir, &out);
+    }
+}
+
+#[cfg(test)]
+fn verify_records(bundle: &Bundle) -> Result<(), XpmError> {
+    for record in &bundle.records {
+        if sha256(&record.data) != record.hash {
+            return Err(XpmError::new("data hash mismatch"));
+        }
+    }
+    let computed = root_hash(&bundle.records)?;
+    if computed != bundle.manifest.hash {
+        return Err(XpmError::new("root hash mismatch"));
+    }
+    Ok(())
+}
