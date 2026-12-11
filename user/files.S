@@ -18,7 +18,10 @@
  *     write/seek/read round-trips through the same open description;
  *   - closing a handle invalidates it (`EBADF`);
  *   - the read-only subtree has no CREATE right, so it cannot be grown even
- *     though its files are reachable.
+ *     though its files are reachable;
+ *   - a per-domain namespace binds the subtree under a name and resolves a
+ *     fresh handle that still opens the file, proving the mount view is
+ *     names-to-handles rather than a kernel path table.
  *
  * A failure prints `xero: files FAIL <stage>` and exits nonzero.
  *
@@ -259,6 +262,55 @@ _start:
     cmp rax, -4                 /* EACCES */
     jne fail13
 
+    /* 14. a namespace resolves a name back to the same subtree, and the
+     * resolved handle opens a file inside it. This is the mount view: names
+     * live in a per-domain namespace object, never in the kernel. */
+    mov eax, 11                 /* SYS_NAMESPACE_CREATE */
+    syscall
+    test rax, rax
+    jle fail14
+    mov r13, rax
+    mov rdi, r13
+    lea rsi, [rip + mount_name]
+    mov edx, mount_name_end - mount_name
+    mov r10, rbx                /* the base handle moves into the namespace */
+    mov eax, 12                 /* SYS_BIND */
+    syscall
+    test rax, rax
+    jne fail14
+
+    mov rdi, r13
+    lea rsi, [rip + mount_name]
+    mov edx, mount_name_end - mount_name
+    mov eax, 13                 /* SYS_LOOKUP */
+    syscall
+    test rax, rax
+    jle fail14
+    mov r13, rax
+
+    mov rdi, r13
+    lea rsi, [rip + hello_name]
+    mov edx, hello_name_end - hello_name
+    mov r10d, 1
+    mov eax, 25
+    syscall
+    test rax, rax
+    jle fail14
+    mov r13, rax
+
+    mov rdi, r13
+    lea rsi, [rsp]
+    mov edx, 32
+    mov eax, 26
+    syscall
+    cmp rax, hello_text_end - hello_text
+    jne fail14
+    lea rdi, [rsp]
+    lea rsi, [rip + hello_text]
+    mov ecx, hello_text_end - hello_text
+    repe cmpsb
+    jne fail14
+
     lea rdi, [rip + ok_text]
     mov esi, ok_text_end - ok_text
     mov eax, 2                  /* SYS_WRITE */
@@ -305,6 +357,9 @@ fail12:
     jmp fail
 fail13:
     mov bl, 'd'
+    jmp fail
+fail14:
+    mov bl, 'e'
 fail:
     mov byte ptr [rsp + 56], bl
     mov byte ptr [rsp + 57], 10
@@ -345,6 +400,9 @@ cross_end:
 new_name:
     .ascii "newfile"
 new_name_end:
+mount_name:
+    .ascii "mount"
+mount_name_end:
 hello_text:
     .ascii "hello from tmpfs\n"
 hello_text_end:

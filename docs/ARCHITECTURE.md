@@ -788,9 +788,11 @@ climbing, so a domain that holds one subtree cannot name a sibling. The installe
 handle carries exactly the directions the open flags asked for, `SYS_READ`
 validates its destination before it moves the offset, and both the directory
 size and the file size are bounded so a ring-3 loop cannot grow the kernel heap
-without limit. The storage is still in the kernel; the server split, `unlink`,
-`mmap`, descriptor inheritance, and a block-backed filesystem are the rest of
-M9.
+without limit. A per-domain namespace binds a subtree under a name and resolves
+it to a fresh handle, so the mount view is a name-to-capability table inside the
+domain rather than a kernel path table. The storage is still in the kernel; the
+server split, `unlink`, `mmap`, descriptor inheritance, and a block-backed
+filesystem are the rest of M9.
 
 ## Efficiency targets
 

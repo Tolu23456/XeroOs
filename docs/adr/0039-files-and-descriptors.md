@@ -107,7 +107,11 @@ subtree and a writable `tmp` subtree. Stage by stage it proves:
 8. reading a closed handle returns `EBADF`;
 9. `tmp/../base/hello` returns `EACCES`, proving the writable subtree cannot
    name the read-only one;
-10. a read-only description of a writable file refuses `SYS_FILE_WRITE`.
+10. a read-only description of a writable file refuses `SYS_FILE_WRITE`;
+11. a per-domain namespace binds the subtree under a name, `SYS_LOOKUP`
+    resolves it to a fresh handle, and that handle opens the same file. The
+    mount view is therefore names-to-capabilities inside a domain, not a kernel
+    path table.
 
 The monitor prints `files : ok (tmpfs, containment, read-only)` and the boot
 test asserts on it. `fs::self_test` additionally checks the kernel-side object
