@@ -21,10 +21,13 @@ Rules:
 | T2 | Filesystem server RPC protocol | M9 | `docs/adr/0050-fs-server-rpc.md`, `docs/rpc/fs.md` | merged in `33bc826` |
 | T3 | Linux ABI coverage map | M10/M11 | `docs/linux-abi.md`, `docs/adr/0051-linux-personality.md` | deferred by owner (M11 out of scope for now) |
 | T4 | `xpm` content-addressed store and generations | M9 packaging | `tools/xpm/**`, `docs/adr/0052-xpm-store.md`, `docs/packaging.md` | merged in `3e3224b`, hardened in `74dabb8` |
+| T5 | Filesystem mount/attach ABI (design only) | M9 | `docs/adr/0053-mount-attach-abi.md`, `docs/rpc/fs.md` | design review; docs only |
 
 T1, T2, and T4 are complete; see the merged commits. T3 is deferred by the
-owner because M11 is out of scope for now. There is no open handoff: the next
-step is the owner's serialized kernel work (M10 B6).
+owner because M11 is out of scope for now. T5 is the open handoff: it decides
+the mount/attach boundary the ring-3 filesystem server needs. It is design
+only and does not change the syscall ABI; the owner approves any proposed
+numbers before implementation. B6 remains the owner's serialized kernel work.
 
 The tasks do not overlap each other or the kernel. T3 stays deferred until M11
 is scheduled.
@@ -197,6 +200,39 @@ store; it does not claim kernel or capability enforcement.
 **Out of scope:** signatures, compression, network fetch, Linux package
 formats, distro rootfs/jails, running any payload, kernel changes, new
 syscalls, and capability claims.
+
+## T5 — Filesystem mount/attach ABI
+
+Design only. No kernel code, no new syscall number is added or claimed as
+existing, and no server is implemented. The deliverable is an ADR that lets the
+owner decide the boundary before any of the reserved kernel files change.
+
+Read first: ADR-0039 (files and descriptors), ADR-0050 (server RPC),
+`docs/rpc/fs.md`, and the current `SYS_OPEN`…`SYS_UNLINK` behavior in
+`kernel/src/fs.rs` and `kernel/src/sys.rs` (read-only).
+
+**Owned paths:** `docs/adr/0053-mount-attach-abi.md`, `docs/rpc/fs.md`.
+
+**Must decide**
+
+- How a supervisor creates a server-backed `Dir` proxy and installs a mount
+  epoch, without giving the server or client an ambient root.
+- How a per-client request/reply ring and lifetime endpoint are attached and
+  revoked, reusing `MemoryObject`, `SYS_SEND_CAP`, `SYS_BIND`/`SYS_LOOKUP`,
+  `SYS_ATTENUATE`, and `SYS_REVOKE` where possible.
+- Whether this needs new syscall numbers, a privileged service protocol over
+  existing IPC, or both. Name any proposed number explicitly as proposed and
+  list what the owner must approve; do not imply it exists.
+- Restart, epoch increment, rebind, and stale-handle behavior; two mounts must
+  fail independently.
+- Which existing tmpfs operations remain kernel-served during migration, and
+  how a proxy `Dir` stays distinguishable from a kernel tmpfs `Dir`.
+- The exact ring-3 proof: restart, stale epoch, revocation, isolation, and a
+  refusal for a forged or widened mount handle.
+
+**Out of scope:** implementing the server or client, kernel edits, `rename`/
+`stat`/`enumerate`/`sync` implementation, block storage, file `mmap`, and any
+ABI change committed without owner approval.
 
 ## Owner-only work
 
