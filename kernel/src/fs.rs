@@ -280,15 +280,19 @@ impl File {
     }
 
     /// Move the offset. `whence` is 0 (set), 1 (current), or 2 (end).
+    ///
+    /// The node's data lock makes the read-old-offset/write-new-offset pair
+    /// atomic with respect to a concurrent `read` or `write` on any
+    /// description of the same node. A domain may run several threads over one
+    /// shared handle, so a bare load/store could otherwise duplicate or skip
+    /// bytes.
     pub fn seek(&self, offset: i64, whence: u8) -> Result<u64, u64> {
+        let data = self.node.data().ok_or(EINVAL)?;
+        let data = data.lock();
         let base = match whence {
             0 => 0i128,
             1 => self.offset.load(Ordering::Relaxed) as i128,
-            2 => {
-                let data = self.node.data().ok_or(EINVAL)?;
-                let len = data.lock().len() as i128;
-                len
-            }
+            2 => data.len() as i128,
             _ => return Err(EINVAL),
         };
         let target = base + offset as i128;
@@ -297,6 +301,22 @@ impl File {
         }
         self.offset.store(target as u64, Ordering::Relaxed);
         Ok(target as u64)
+    }
+
+    /// Give back `count` bytes after a read whose destination copy failed.
+    ///
+    /// The bounce buffer is filled before the user copy, so a concurrent
+    /// unmap of the destination can fail the copy after the offset moved. The
+    /// rollback keeps a failed syscall from consuming bytes the caller never
+    /// received.
+    pub fn rollback(&self, count: usize) {
+        let Some(data) = self.node.data() else {
+            return;
+        };
+        let _data = data.lock();
+        let offset = self.offset.load(Ordering::Relaxed);
+        let target = offset.saturating_sub(count as u64);
+        self.offset.store(target, Ordering::Relaxed);
     }
 }
 

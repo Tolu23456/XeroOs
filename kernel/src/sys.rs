@@ -1570,7 +1570,13 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         let count = file.read(&mut buf[..len]);
                         match crate::user::copy_to_user(frame.rsi as usize, &buf[..count]) {
                             Ok(()) => count as u64,
-                            Err(code) => code,
+                            Err(code) => {
+                                // Another thread in this domain could have
+                                // unmapped the destination after validation.
+                                // Do not consume bytes the caller never got.
+                                file.rollback(count);
+                                code
+                            }
                         }
                     }
                     None => EBADF,
@@ -1614,6 +1620,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
         }
         SYS_CREATE => {
             let domain = current_domain();
+            // Check before the name is created: a full table must fail the
+            // open, not leave a file no handle can reach.
+            if !domain.has_free_handle() {
+                frame.rax = ENOMEM;
+                return;
+            }
             let mut name = [0u8; crate::fs::NAME_MAX];
             frame.rax = match domain.cap(frame.rdi, Rights::CREATE) {
                 Ok(cap) => match cap.object.dir() {
