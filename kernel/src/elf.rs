@@ -19,7 +19,7 @@
 
 use alloc::vec::Vec;
 
-use crate::cap::EACCES;
+use crate::cap::{EACCES, ENOMEM};
 use crate::domain::Domain;
 use crate::memory::{phys_to_virt, NX, WRITABLE};
 use crate::user::{EINVAL, USER_TOP};
@@ -59,6 +59,17 @@ const MAX_IMAGE_PAGES: usize = 64;
 pub const STACK_PAGES: usize = 2;
 pub const STACK_TOP: usize = USER_TOP - 0x1000;
 pub const STACK_BASE: usize = STACK_TOP - STACK_PAGES * 0x1000;
+
+/// Handle slots reserved at the top of a fresh stack.
+///
+/// The array starts at [`STACK_BOOTSTRAP_BASE`]: `[rsp + 0]` is the first
+/// handle, `[rsp + 8]` the second, and so on. A spawn with inherited handles
+/// and an exec both point `rsp` here, so the new image reads its authority
+/// directly instead of guessing table indices. The array has no count word;
+/// the spawner and image agree on the list, exactly as argc is agreed in a
+/// richer ABI.
+pub const STACK_BOOTSTRAP_SLOTS: usize = 64;
+pub const STACK_BOOTSTRAP_BASE: usize = STACK_TOP - STACK_BOOTSTRAP_SLOTS * 8;
 
 /// One validated `PT_LOAD` segment.
 struct Segment {
@@ -307,4 +318,61 @@ pub fn map(domain: &Domain, image: &[u8], parsed: &Image) -> bool {
     domain
         .map_region(STACK_BASE, STACK_PAGES, WRITABLE | NX, true)
         .is_some()
+}
+
+/// Write inherited handle numbers at the top of `domain`'s fresh stack.
+///
+/// The stack was just mapped by [`map`], so the bootstrap page exists. The
+/// kernel writes through the direct map; the frames are shared with the user
+/// mapping, so the new image sees the values as soon as it runs.
+pub fn write_bootstrap(domain: &Domain, handles: &[u64]) -> bool {
+    if handles.len() > STACK_BOOTSTRAP_SLOTS {
+        return false;
+    }
+    let Some(phys) = domain.translate(STACK_BOOTSTRAP_BASE) else {
+        return false;
+    };
+    // SAFETY: `STACK_BOOTSTRAP_BASE` is inside the mapped stack region, the
+    // destination frame is owned by this domain during the call, and the
+    // handle array is bounded by the reserved slot count.
+    unsafe {
+        let dst = phys_to_virt(phys) as *mut u64;
+        for (index, &handle) in handles.iter().enumerate() {
+            dst.add(index).write_unaligned(handle);
+        }
+    }
+    true
+}
+
+/// Replace `domain`'s private image with a parsed ELF and a fresh stack.
+///
+/// The old regions are detached before the new image is mapped, so a failed
+/// installation can put the old frames back. On success the old frames are
+/// returned to the allocator; the caller gets the entry point and the number of
+/// user frames that were released, which is the frame-accounting evidence for
+/// exec.
+pub fn exec(domain: &Domain, image: &[u8], handles: &[u64]) -> Result<(usize, usize), u64> {
+    let parsed = parse(image)?;
+    if handles.len() > STACK_BOOTSTRAP_SLOTS {
+        return Err(ENOMEM);
+    }
+
+    let old = domain.detach_regions();
+    let old_frames: usize = old.iter().map(|region| region.frames.len()).sum();
+    let installed = map(domain, image, &parsed) && write_bootstrap(domain, handles);
+    if !installed {
+        // Remove whatever part of the new image made it in, then rebuild the
+        // old one from the frames that were never freed.
+        for segment in &parsed.segments {
+            domain.release_region(segment.start, segment.pages());
+        }
+        domain.release_region(STACK_BASE, STACK_PAGES);
+        if !domain.restore_regions(old) {
+            return Err(ENOMEM);
+        }
+        return Err(ENOMEM);
+    }
+
+    domain.release_detached(old);
+    Ok((parsed.entry, old_frames))
 }

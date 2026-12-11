@@ -45,6 +45,8 @@ pub struct Region {
     pub pinned: bool,
     /// Virtual base when the run is mapped into this domain.
     pub virt: Option<usize>,
+    /// Page flags used for the mapping, so a detached image can be restored.
+    pub flags: u64,
 }
 
 /// A shared `MemoryObject` mapped into this domain.
@@ -287,6 +289,30 @@ impl Domain {
     /// Whether at least one handle slot is free.
     pub fn has_free_handle(&self) -> bool {
         self.handles.lock().iter().any(|slot| slot.cap.is_none())
+    }
+
+    /// Copy the live handle numbers into `out`, in table order.
+    ///
+    /// A fresh image inherits authority by handle number, so this is what an
+    /// exec puts on the new stack. Revoked capabilities are skipped: they no
+    /// longer name anything a ring-3 program could use.
+    pub fn live_handles(&self, out: &mut [u64]) -> usize {
+        let table = self.handles.lock();
+        let mut count = 0;
+        for (index, slot) in table.iter().enumerate() {
+            if count == out.len() {
+                break;
+            }
+            if slot
+                .cap
+                .as_ref()
+                .is_some_and(|cap| cap.allows(Rights::NONE))
+            {
+                out[count] = (slot.generation << HANDLE_GENERATION_SHIFT) | (index as u64 + 1);
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Remove a capability from the table and return it, requiring `required`.
@@ -580,6 +606,117 @@ impl Domain {
         true
     }
 
+    /// Remove one private region, unmap it, and free its frames.
+    ///
+    /// Used by exec to discard the image it is replacing. Returns false when no
+    /// region starts at `virt` with exactly `pages` frames, which lets a caller
+    /// clean up every segment after a partially successful mapping attempt.
+    pub fn release_region(&self, virt: usize, pages: usize) -> bool {
+        let region = {
+            let mut regions = self.regions.lock();
+            let Some(index) = regions
+                .iter()
+                .position(|region| region.virt == Some(virt) && region.frames.len() == pages)
+            else {
+                return false;
+            };
+            regions.remove(index)
+        };
+
+        // Clear the PTEs first; dropping the frames after keeps a stale
+        // translation from ever pointing at a freed frame.
+        for i in 0..pages {
+            self.unmap_user_page(virt + i * 4096);
+        }
+        for &frame in &region.frames {
+            self.free_frame(frame);
+        }
+        true
+    }
+
+    /// Detach every private region from the domain without freeing its frames.
+    ///
+    /// The mappings are unmapped but the frame list survives, so an exec that
+    /// cannot install its replacement can put the old image back. The caller
+    /// must either [`restore_regions`](Self::restore_regions) or
+    /// [`release_detached`](Self::release_detached) the result.
+    pub fn detach_regions(&self) -> Vec<Region> {
+        let regions = {
+            let mut regions = self.regions.lock();
+            core::mem::take(&mut *regions)
+        };
+        for region in &regions {
+            if let Some(virt) = region.virt {
+                for i in 0..region.frames.len() {
+                    self.unmap_user_page(virt + i * 4096);
+                }
+            }
+        }
+        regions
+    }
+
+    /// Remap detached regions and put them back into the reclaim list.
+    ///
+    /// Failure is only possible when a page table cannot be allocated. The
+    /// region whose remap failed is unlinked and its frames are freed so the
+    /// domain's accounting stays balanced; the caller reports `ENOMEM`.
+    pub fn restore_regions(&self, regions: Vec<Region>) -> bool {
+        let mut restored = true;
+        for region in regions {
+            let Some(virt) = region.virt else {
+                self.regions.lock().push(region);
+                continue;
+            };
+            let mut mapped = 0;
+            for (i, &frame) in region.frames.iter().enumerate() {
+                if !self.map_user_page(virt + i * 4096, frame, region.flags) {
+                    break;
+                }
+                mapped += 1;
+            }
+            if mapped == region.frames.len() {
+                self.regions.lock().push(region);
+            } else {
+                for i in 0..mapped {
+                    self.unmap_user_page(virt + i * 4096);
+                }
+                for &frame in &region.frames {
+                    self.free_frame(frame);
+                }
+                restored = false;
+            }
+        }
+        restored
+    }
+
+    /// Free the frames of regions returned by [`detach_regions`](Self::detach_regions).
+    pub fn release_detached(&self, regions: Vec<Region>) {
+        for region in regions {
+            for &frame in &region.frames {
+                self.free_frame(frame);
+            }
+        }
+    }
+
+    /// Frames represented by the live regions and page tables.
+    pub fn owned_frames(&self) -> usize {
+        let regions: usize = self
+            .regions
+            .lock()
+            .iter()
+            .map(|region| region.frames.len())
+            .sum();
+        regions + self.tables.lock().len()
+    }
+
+    /// Whether every charged frame is still represented by a region or table.
+    ///
+    /// Exec uses this as a post-condition: it proves the old image's frames
+    /// were actually returned rather than merely unmapped.
+    pub fn accounting_balanced(&self) -> bool {
+        self.kernel || self.charged() == self.owned_frames()
+    }
+
     /// Remove every mapping whose capability lineage has been revoked.
     ///
     /// Revocation happens after the PTEs were installed, so a plain rights
@@ -656,6 +793,7 @@ impl Domain {
             focus,
             pinned,
             virt: Some(virt),
+            flags,
         });
         Some(frames)
     }
@@ -755,6 +893,7 @@ impl Domain {
             focus,
             pinned,
             virt: None,
+            flags: 0,
         });
         Some(frames)
     }

@@ -19,8 +19,8 @@ promise; it is an artifact.
 | M11 | Linux | Linux syscall personality, run busybox |
 | M12 | Network | virtio-net driver, TCP/IP server, sockets |
 
-**Status:** M0–M8 are complete, M9 is in progress, and M10's first stage (B1)
-is complete. Memory objects map zero-copy
+**Status:** M0–M8 are complete, M9 is in progress, and M10 stages B1–B3 are
+complete. Memory objects map zero-copy
 into several domains, capability handles transfer over endpoints, blocked IPC has
 deadlines, and a user-space ring over a shared page carries bulk records with
 only a small notification through the kernel. A kernel `Channel` object and
@@ -226,8 +226,41 @@ malformed field with `EINVAL`. The child gets a two-page NX stack and starts at
 `e_entry`, with a process handle installed in the parent. The ring-3 `elfprobe`
 embeds a real static binary, requires status 0 and a zero `.bss`, and proves the
 loader refuses truncated and garbage headers and a writable-executable variant.
-The monitor reports `elf    : ok (entry, w^x, bad header)`. B2 (edit/fork) has
-not started. See [ADR-0040](adr/0040-elf-loader.md).
+The monitor reports `elf    : ok (entry, w^x, bad header)`. See
+[ADR-0040](adr/0040-elf-loader.md).
+
+M10 stages B2 and B3 are complete: in-place exec and explicit file-description
+inheritance. `SYS_EXEC` (41) parses the new image with the same `elf::parse`,
+detaches the caller's private regions without freeing their frames, maps the
+replacement into the same domain, and rewrites the return frame to resume at the
+new `e_entry` on a fresh NX stack, passing the caller's live handles in a
+bootstrap array at the top of that stack. The domain, job, and handle table
+survive, so a handle valid before exec is valid after it with the same rights
+and revocation lineage. A malformed or writable-executable image is refused
+(`EINVAL`/`EACCES`) before anything is unmapped, and a mapping failure releases
+the partial new regions, restores the old frames, and returns `ENOMEM` with the
+old image runnable. On success the old image's frames are returned to the
+allocator; the exec path records the number released and checks
+`charged() == owned_frames()`.
+
+`SYS_SPAWN_FDS` (42) spawns a static ELF child with `rdi` image pointer, `rsi`
+length, `rdx` job handle, `r10` a handle array, and `r8` a count of 0–8. Every
+handle is resolved with `Rights::GRANT` before the child exists and cloned into
+the child in list order with the same rights and shared revocation cell; a bad
+or ungrantable handle fails the whole spawn with `EBADF`/`EACCES` and leaves no
+child, no process handle, and no partial child table. The child handle numbers
+are written at `[rsp + 0]`, `[rsp + 8]`, ... on the child's initial stack. The
+ring-3 `execprobe` spawns a child that reads an inherited description and writes
+through another, observes the shared offset and a fresh descriptor's independent
+offset, proves an attenuated handle without `GRANT` is refused, proves a
+writable-executable exec image is refused while the caller stays alive, and then
+execs a second static ELF that reopens `hello` through the inherited directory
+handle and prints `xero: exec ok`. The monitor reports
+`fds    : ok (child reads, parent sees write)` and
+`exec   : ok (image replaced, handles kept)`. `SYS_FORK` is deliberately not
+implemented; explicit handle lists plus exec cover the shell use case without
+implicit authority duplication. See
+[ADR-0041](adr/0041-exec-and-fd-inheritance.md).
 
 After M12: SMP scaling, interrupt remapping, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.

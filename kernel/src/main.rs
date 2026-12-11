@@ -376,6 +376,15 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     );
     thread::spawn_in(elf_domain, "elfprobe", sys::elfprobe, 0);
 
+    // Exec and inherited handles: the probe passes file descriptions to a
+    // static ELF child, then replaces its own image and keeps its directory
+    // handle across the exec.
+    let exec_domain = Arc::new(
+        domain::Domain::with_address_space(18, "execprobe", 64, 128)
+            .expect("execprobe: address space"),
+    );
+    thread::spawn_in(exec_domain, "execprobe", sys::execprobe, 0);
+
     // Two domains share one endpoint through different capabilities: the
     // server gets RECV, the client gets SEND. Neither can do the other's job.
     let endpoint = cap::Object::try_arc(|| {

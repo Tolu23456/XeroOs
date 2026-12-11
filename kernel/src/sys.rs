@@ -10,7 +10,7 @@
 
 use alloc::sync::Arc;
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::x86_64::interrupts::InterruptFrame;
 use crate::cap::{MemoryObject, Namespace, Object, Rights, EACCES, EBADF, ENOENT, ENOMEM, NAME_MAX};
@@ -114,10 +114,23 @@ pub const SYS_UNLINK: u64 = 30;
 /// Returns a process handle carrying WAIT|GRANT|CONTROL.
 pub const SYS_SPAWN_ELF: u64 = 40;
 
+/// Replace the caller's image with a static ELF64 executable: `rdi` image
+/// pointer, `rsi` byte length. The domain, job, and handle table survive.
+pub const SYS_EXEC: u64 = 41;
+
+/// Spawn a static ELF64 executable with inherited handles: `rdi` image pointer,
+/// `rsi` length, `rdx` job handle (0 selects the caller's job), `r10` pointer to
+/// an array of handle numbers, `r8` count (0..=8). Each handle needs GRANT and
+/// is cloned with its rights and revocation lineage.
+pub const SYS_SPAWN_FDS: u64 = 42;
+
+/// Largest handle list `SYS_SPAWN_FDS` accepts.
+const MAX_INHERIT: usize = 8;
+
 /// Largest memory object, in pages (4 MiB), so one request cannot exhaust the
 /// allocator.
 const MAX_MEMORY_PAGES: usize = 1024;
-/// Largest process image accepted by `SYS_SPAWN` and `SYS_SPAWN_ELF` (64 KiB).
+/// Largest process image accepted by the image syscalls (64 KiB).
 pub(crate) const MAX_IMAGE_BYTES: usize = 64 * 1024;
 /// Frames a spawned service may hold before it must free something.
 const CHILD_SOFT_FRAMES: usize = 64;
@@ -154,6 +167,9 @@ static FILES_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/files.bin"
 
 /// Ring-3 ELF loader probe (embeds a real ELF64 payload plus a W^X variant).
 static ELF_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elfprobe.bin"));
+
+/// Ring-3 exec and inherited-handle probe.
+static EXEC_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/execprobe.bin"));
 
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
@@ -241,6 +257,15 @@ static FILES_FAILED: AtomicBool = AtomicBool::new(false);
 
 static ELF_DONE: AtomicBool = AtomicBool::new(false);
 static ELF_FAILED: AtomicBool = AtomicBool::new(false);
+
+static EXEC_DONE: AtomicBool = AtomicBool::new(false);
+static EXEC_FAILED: AtomicBool = AtomicBool::new(false);
+/// User frames the successful exec returned to the allocator.
+static EXEC_RELEASED: AtomicUsize = AtomicUsize::new(0);
+static EXEC_CHARGED_BEFORE: AtomicUsize = AtomicUsize::new(0);
+static EXEC_CHARGED_AFTER: AtomicUsize = AtomicUsize::new(0);
+/// Whether every charge still maps to a live region or page table after exec.
+static EXEC_ACCOUNTED: AtomicBool = AtomicBool::new(false);
 
 /// Magic word that identifies the block driver's layout page.
 pub const BLOCK_MAGIC: u64 = 0x004b_4c42_5452_4956; // "VIRTBLK"
@@ -681,6 +706,32 @@ pub fn elf_ok() -> bool {
     ELF_DONE.load(Ordering::Acquire) && !ELF_FAILED.load(Ordering::Acquire)
 }
 
+/// Whether the exec/inherited-handle probe has reported.
+pub fn exec_finished() -> bool {
+    EXEC_DONE.load(Ordering::Acquire) || EXEC_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether exec replaced the image, kept its handles, and balanced its frames.
+pub fn exec_ok() -> bool {
+    EXEC_DONE.load(Ordering::Acquire)
+        && !EXEC_FAILED.load(Ordering::Acquire)
+        && EXEC_ACCOUNTED.load(Ordering::Acquire)
+        && EXEC_RELEASED.load(Ordering::Acquire) > 0
+}
+
+/// User frames released by the successful exec.
+pub fn exec_released() -> usize {
+    EXEC_RELEASED.load(Ordering::Acquire)
+}
+
+/// Domain charge before and after the successful exec.
+pub fn exec_charged() -> (usize, usize) {
+    (
+        EXEC_CHARGED_BEFORE.load(Ordering::Acquire),
+        EXEC_CHARGED_AFTER.load(Ordering::Acquire),
+    )
+}
+
 /// Failure code the block driver recorded in the layout page, or zero.
 ///
 /// The driver stores a stage-specific code at word 9 before it exits nonzero,
@@ -754,6 +805,15 @@ pub fn ipc_done() -> bool {
 fn current_domain() -> &'static Domain {
     // SAFETY: the thread holds its domain's `Arc` for its whole lifetime.
     unsafe { &*crate::thread::current_domain_ptr() }
+}
+
+/// Copy a user image into a fallibly allocated kernel buffer.
+fn read_image(ptr: usize, len: usize) -> Result<alloc::vec::Vec<u8>, u64> {
+    let mut image = alloc::vec::Vec::new();
+    image.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+    image.resize(len, 0);
+    crate::user::copy_from_user(ptr, len, &mut image)?;
+    Ok(image)
 }
 
 /// Install a resolved node as a handle: a directory keeps the rights its parent
@@ -1181,9 +1241,8 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             frame.rax = if len == 0 || len > MAX_IMAGE_BYTES {
                 EINVAL
             } else {
-                let mut image = alloc::vec![0u8; len];
-                match crate::user::copy_from_user(frame.rdi as usize, len, &mut image) {
-                    Ok(_) => match spawn_image(&image, crate::thread::current_job()) {
+                match read_image(frame.rdi as usize, len) {
+                    Ok(image) => match spawn_image(&image, crate::thread::current_job()) {
                         Ok(handle) => handle,
                         Err(code) => code,
                     },
@@ -1198,16 +1257,13 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             } else {
                 match current_domain().cap(frame.rdx, Rights::SPAWN) {
                     Ok(cap) => match cap.object.job() {
-                        Some(job) => {
-                            let mut image = alloc::vec![0u8; len];
-                            match crate::user::copy_from_user(frame.rdi as usize, len, &mut image) {
-                                Ok(_) => match spawn_image(&image, job.clone()) {
-                                    Ok(handle) => handle,
-                                    Err(code) => code,
-                                },
+                        Some(job) => match read_image(frame.rdi as usize, len) {
+                            Ok(image) => match spawn_image(&image, job.clone()) {
+                                Ok(handle) => handle,
                                 Err(code) => code,
-                            }
-                        }
+                            },
+                            Err(code) => code,
+                        },
                         None => EBADF,
                     },
                     Err(code) => code,
@@ -1229,18 +1285,135 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 };
                 match job {
                     Err(code) => code,
-                    Ok(job) => {
-                        let mut image = alloc::vec![0u8; len];
-                        match crate::user::copy_from_user(frame.rdi as usize, len, &mut image) {
-                            Ok(_) => match spawn_elf(&image, job) {
-                                Ok(handle) => handle,
-                                Err(code) => code,
-                            },
+                    Ok(job) => match read_image(frame.rdi as usize, len) {
+                        Ok(image) => match spawn_elf(&image, job) {
+                            Ok(handle) => handle,
                             Err(code) => code,
-                        }
-                    }
+                        },
+                        Err(code) => code,
+                    },
                 }
             };
+        }
+        SYS_SPAWN_FDS => {
+            let len = frame.rsi as usize;
+            let count = frame.r8 as usize;
+            if len == 0 || len > MAX_IMAGE_BYTES || count > MAX_INHERIT {
+                frame.rax = EINVAL;
+                return;
+            }
+            let job = if frame.rdx == 0 {
+                Ok(crate::thread::current_job())
+            } else {
+                match current_domain().cap(frame.rdx, Rights::SPAWN) {
+                    Ok(cap) => cap.object.job().cloned().ok_or(EBADF),
+                    Err(code) => Err(code),
+                }
+            };
+            let job = match job {
+                Ok(job) => job,
+                Err(code) => {
+                    frame.rax = code;
+                    return;
+                }
+            };
+
+            let mut raw = [0u8; MAX_INHERIT * 8];
+            if let Err(code) =
+                crate::user::copy_from_user(frame.r10 as usize, count * 8, &mut raw[..count * 8])
+            {
+                frame.rax = code;
+                return;
+            }
+
+            // Resolve every capability before creating anything. A bad or
+            // ungrantable handle must leave no child and no partial table.
+            let domain = current_domain();
+            let mut caps = alloc::vec::Vec::new();
+            if caps.try_reserve_exact(count).is_err() {
+                frame.rax = ENOMEM;
+                return;
+            }
+            for index in 0..count {
+                let mut word = [0u8; 8];
+                word.copy_from_slice(&raw[index * 8..index * 8 + 8]);
+                match domain.cap(u64::from_le_bytes(word), Rights::GRANT) {
+                    Ok(cap) => caps.push(cap),
+                    Err(code) => {
+                        frame.rax = code;
+                        return;
+                    }
+                }
+            }
+
+            let image = match read_image(frame.rdi as usize, len) {
+                Ok(image) => image,
+                Err(code) => {
+                    frame.rax = code;
+                    return;
+                }
+            };
+            frame.rax = match spawn_elf_fds(&image, job, &caps) {
+                Ok(handle) => handle,
+                Err(code) => code,
+            };
+        }
+        SYS_EXEC => {
+            let len = frame.rsi as usize;
+            if len == 0 || len > MAX_IMAGE_BYTES {
+                frame.rax = EINVAL;
+                return;
+            }
+            let image = match read_image(frame.rdi as usize, len) {
+                Ok(image) => image,
+                Err(code) => {
+                    frame.rax = code;
+                    return;
+                }
+            };
+
+            let domain = current_domain();
+            let before = domain.charged();
+            let mut handles = [0u64; crate::domain::MAX_HANDLES];
+            let count = domain.live_handles(&mut handles);
+            match crate::elf::exec(domain, &image, &handles[..count]) {
+                Ok((entry, released)) => {
+                    let after = domain.charged();
+                    EXEC_RELEASED.store(released, Ordering::Release);
+                    EXEC_CHARGED_BEFORE.store(before, Ordering::Release);
+                    EXEC_CHARGED_AFTER.store(after, Ordering::Release);
+                    EXEC_ACCOUNTED.store(domain.accounting_balanced(), Ordering::Release);
+
+                    // Resume ring 3 at the new entry with the handle bootstrap
+                    // array as the initial stack. Exec does not return to the
+                    // old image.
+                    frame.rip = entry as u64;
+                    frame.rax = 0;
+                    frame.rbx = 0;
+                    frame.rcx = 0;
+                    frame.rdx = 0;
+                    frame.rbp = 0;
+                    frame.rdi = 0;
+                    frame.rsi = 0;
+                    frame.r8 = 0;
+                    frame.r9 = 0;
+                    frame.r10 = 0;
+                    frame.r11 = 0;
+                    frame.r12 = 0;
+                    frame.r13 = 0;
+                    frame.r14 = 0;
+                    frame.r15 = 0;
+                    // SAFETY: a CPL3 interrupt frame extends past `rflags`
+                    // with the saved RSP and SS; both slots are inside
+                    // `isr_common`'s frame. The new stack is mapped.
+                    unsafe {
+                        let raw = frame as *mut InterruptFrame as *mut u64;
+                        raw.add(20).write(crate::elf::STACK_BOOTSTRAP_BASE as u64);
+                        raw.add(21).write(0x1B);
+                    }
+                }
+                Err(code) => frame.rax = code,
+            }
         }
         SYS_JOB_CREATE => {
             const JOB_NAME: usize = crate::job::JOB_NAME_MAX;
@@ -1750,6 +1923,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         ELF_FAILED.store(true, Ordering::Release);
                     }
                 }
+                "execprobe" => {
+                    EXEC_DONE.store(true, Ordering::Release);
+                    if !success {
+                        EXEC_FAILED.store(true, Ordering::Release);
+                    }
+                }
                 _ => {}
             }
             // Return to ring 0 instead of back to user. CS=0x08 makes the ISR
@@ -2100,6 +2279,27 @@ fn spawn_image(image: &[u8], job: Arc<crate::job::Job>) -> Result<u64, u64> {
 /// Create a child domain from a static ELF image, install its process handle,
 /// then start it at the image's entry point in ring 3.
 fn spawn_elf(image: &[u8], job: Arc<crate::job::Job>) -> Result<u64, u64> {
+    spawn_elf_with(image, job, None)
+}
+
+/// Create a child from a static ELF and clone `caps` into its handle table.
+///
+/// Every capability is resolved by the caller before this runs, so a rejection
+/// cannot leave a half-filled child. The child handle numbers are written to
+/// its bootstrap stack in list order.
+fn spawn_elf_fds(
+    image: &[u8],
+    job: Arc<crate::job::Job>,
+    caps: &[crate::cap::Cap],
+) -> Result<u64, u64> {
+    spawn_elf_with(image, job, Some(caps))
+}
+
+fn spawn_elf_with(
+    image: &[u8],
+    job: Arc<crate::job::Job>,
+    caps: Option<&[crate::cap::Cap]>,
+) -> Result<u64, u64> {
     if job.killed() {
         return Err(crate::job::EKILLED);
     }
@@ -2135,8 +2335,34 @@ fn spawn_elf(image: &[u8], job: Arc<crate::job::Job>) -> Result<u64, u64> {
         return Err(ENOMEM);
     }
 
-    if crate::thread::try_spawn_in_process(child, "service", elf_child_entry, parsed.entry, process)
-        .is_none()
+    let entry = match caps {
+        None => elf_child_entry,
+        Some(caps) => {
+            let mut child_handles = alloc::vec::Vec::new();
+            if child_handles.try_reserve_exact(caps.len()).is_err() {
+                parent.close_cap(handle);
+                return Err(ENOMEM);
+            }
+            for cap in caps {
+                // Cloning the capability keeps its rights and its revocation
+                // cell: revoking the parent grant also stops the child copy.
+                match child.install(cap.clone()) {
+                    Some(number) => child_handles.push(number),
+                    None => {
+                        parent.close_cap(handle);
+                        return Err(EACCES);
+                    }
+                }
+            }
+            if !crate::elf::write_bootstrap(&child, &child_handles) {
+                parent.close_cap(handle);
+                return Err(ENOMEM);
+            }
+            elf_child_entry_fds
+        }
+    };
+
+    if crate::thread::try_spawn_in_process(child, "service", entry, parsed.entry, process).is_none()
     {
         parent.close_cap(handle);
         return Err(ENOMEM);
@@ -2148,6 +2374,12 @@ fn spawn_elf(image: &[u8], job: Arc<crate::job::Job>) -> Result<u64, u64> {
 /// stack before this thread was enqueued; `entry` is the image's `e_entry`.
 extern "C" fn elf_child_entry(entry: usize) -> ! {
     enter_user(entry, crate::elf::STACK_TOP - 16, 0)
+}
+
+/// Entry point for an ELF process that inherited handles. `rsp` points at the
+/// bootstrap array, so the image reads `[rsp]`, `[rsp + 8]`, ...
+extern "C" fn elf_child_entry_fds(entry: usize) -> ! {
+    enter_user(entry, crate::elf::STACK_BOOTSTRAP_BASE, 0)
 }
 
 /// Entry point for a spawned process. The image was copied to `CODE_VIRT` and
@@ -2249,6 +2481,29 @@ pub extern "C" fn elfprobe(_arg: usize) -> ! {
     run_image(ELF_PROBE_IMAGE, 0)
 }
 
+/// Run the exec and inherited-handle probe.
+///
+/// The probe gets the same two directory capabilities as the files probe: a
+/// read-only subtree and a writable one. It opens and creates the file
+/// descriptions it later passes to a child, then replaces its own image with an
+/// exec payload that must still be able to open a file through the retained
+/// directory handle.
+pub extern "C" fn execprobe(_arg: usize) -> ! {
+    let (base, tmp) = crate::fs::seed();
+    let domain = current_domain();
+    let base = crate::fs::Dir::new(base).expect("execprobe: base directory");
+    let tmp = crate::fs::Dir::new(tmp).expect("execprobe: tmp directory");
+    let base = Object::try_arc(|| Object::Dir(Arc::new(base))).expect("execprobe: base object");
+    let tmp = Object::try_arc(|| Object::Dir(Arc::new(tmp))).expect("execprobe: tmp object");
+    let base_handle = domain
+        .install_cap(base, Rights::LOOKUP | Rights::GRANT | Rights::CONTROL)
+        .expect("execprobe: base handle");
+    let tmp_handle = domain
+        .install_cap(tmp, Rights::DIR)
+        .expect("execprobe: tmp handle");
+    run_image2(EXEC_PROBE_IMAGE, base_handle as usize, tmp_handle as usize)
+}
+
 #[no_mangle]
 extern "C" fn ring3_done() -> ! {
     // The domain and its user pages are freed when this thread is reaped.
@@ -2277,6 +2532,7 @@ extern "C" fn ring3_done() -> ! {
         && name != "virtio-console"
         && name != "virtio-block"
         && name != "elfprobe"
+        && name != "execprobe"
         && !supervised
     {
         assert!(

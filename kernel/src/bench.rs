@@ -348,6 +348,33 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         );
     }
 
+    // A child inherits two file descriptions through SYS_SPAWN_FDS; the parent
+    // then replaces its image with SYS_EXEC and opens a file through the handle
+    // it still owns.
+    let exec_start = time::ticks();
+    while !crate::sys::exec_finished() && time::ticks().wrapping_sub(exec_start) < 400 {
+        core::hint::spin_loop();
+    }
+    if crate::sys::exec_ok() {
+        let (before, after) = crate::sys::exec_charged();
+        if after <= before {
+            println!("    fds    : ok (child reads, parent sees write)");
+            println!("    exec   : ok (image replaced, handles kept)");
+        } else {
+            println!("    exec   : FAIL (charge {} -> {})", before, after);
+        }
+    } else {
+        println!(
+            "    fds    : FAIL (done={})",
+            crate::sys::exec_finished()
+        );
+        println!(
+            "    exec   : FAIL (done={} released={})",
+            crate::sys::exec_finished(),
+            crate::sys::exec_released()
+        );
+    }
+
     // One user domain must be able to send to another through a capability.
     let ipc_start = time::ticks();
     while !crate::sys::ipc_done() && time::ticks().wrapping_sub(ipc_start) < 50 {
