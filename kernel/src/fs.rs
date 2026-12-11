@@ -17,7 +17,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::cap::{EACCES, ENOMEM, ENOENT};
 use crate::sync::SpinLock;
@@ -31,6 +31,40 @@ pub const PATH_MAX: usize = 128;
 pub const MAX_FILE_BYTES: usize = 16 * 1024;
 /// Most names one directory holds.
 pub const MAX_CHILDREN: usize = 16;
+/// Bytes all files in the tmpfs may hold together.
+///
+/// Per-file limits alone are not enough: sixteen names per directory across a
+/// few writable directories would still let a ring-3 loop consume a large part
+/// of the kernel heap. This shared budget keeps the whole filesystem small.
+pub const MAX_TMPFS_BYTES: usize = 128 * 1024;
+
+static TMPFS_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Reserve `bytes` from the shared storage budget.
+fn charge(bytes: usize) -> bool {
+    let mut used = TMPFS_BYTES.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = used.checked_add(bytes) else {
+            return false;
+        };
+        if next > MAX_TMPFS_BYTES {
+            return false;
+        }
+        match TMPFS_BYTES.compare_exchange_weak(
+            used,
+            next,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(current) => used = current,
+        }
+    }
+}
+
+fn uncharge(bytes: usize) {
+    TMPFS_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+}
 
 /// The name already exists in this directory.
 pub const EEXIST: u64 = u64::MAX - 8;
@@ -67,6 +101,10 @@ impl Node {
     }
 
     fn file(name: &[u8], data: &[u8], writable: bool) -> Arc<Self> {
+        assert!(
+            charge(data.len()),
+            "fs: embedded file exceeds the tmpfs budget"
+        );
         let mut stored = [0u8; NAME_MAX];
         stored[..name.len()].copy_from_slice(name);
         Arc::new(Self {
@@ -127,6 +165,16 @@ impl Node {
             .expect("fs: add_file on a file")
             .lock()
             .push(Node::file(name, data, writable));
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        // The bytes are released only when the last description closes, which
+        // is exactly when unlinking a still-open file stops costing memory.
+        if let Some(data) = self.data() {
+            uncharge(data.lock().len());
+        }
     }
 }
 
@@ -269,7 +317,13 @@ impl File {
         }
         if end > data.len() {
             let extra = end - data.len();
+            // Charge the shared budget before allocating, and give it back if
+            // the vector cannot grow. The node owns the charge until it drops.
+            if !charge(extra) {
+                return Err(ENOMEM);
+            }
             if data.try_reserve(extra).is_err() {
+                uncharge(extra);
                 return Err(ENOMEM);
             }
             data.resize(end, 0);

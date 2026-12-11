@@ -73,7 +73,9 @@ flags decide whether the handle carries `READ`, `WRITE`, or both, and a
 read-only node refuses a write open as well as a write through a read-only
 handle. A ring-3 probe proves open, read, EOF, seek, short read, create,
 `EEXIST`, `ENOENT`, containment, the read-only rules, and `EBADF` after close,
-while a sibling subtree is unnameable. See ADR-0039.
+while a sibling subtree is unnameable. File bytes are bounded per file and
+across the whole tmpfs, and the probe also proves unlink-while-open and the
+namespace mount view. See ADR-0039.
 
 M10 has begun with a real ELF64 loader. `SYS_SPAWN_ELF` validates a static
 `ET_EXEC` image, maps each `PT_LOAD` segment with exactly its header rights,

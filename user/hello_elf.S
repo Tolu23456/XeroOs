@@ -3,9 +3,9 @@
  *
  * The loader maps this image from its `PT_LOAD` segments, not as a flat blob.
  * The first check reads a word from `.bss`: fresh frames are zeroed by the
- * allocator, but the loader also zeroes the `p_memsz - p_filesz` tail, and the
- * probe refuses to pass if that contract breaks. It then writes through
- * `SYS_WRITE` (syscall 2) and exits 0 through `SYS_EXIT` (syscall 1).
+ * allocator and the loader also zeroes the `p_memsz - p_filesz` tail, so a
+ * nonzero word means the end-to-end zero-fill contract broke. It then writes
+ * through `SYS_WRITE` (syscall 2) and exits 0 through `SYS_EXIT` (syscall 1).
  *
  * Failure statuses are distinct: 3 means the BSS word was not zero, 4 means the
  * write syscall failed.

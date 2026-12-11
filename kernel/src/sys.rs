@@ -1634,20 +1634,47 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         frame.rdx as usize,
                         &mut name,
                     ) {
-                        Ok(len) => match dir.create(&name[..len]) {
-                            Ok(node) => match crate::fs::File::open(node, true) {
-                                Ok(file) => {
-                                    match Object::try_arc(|| Object::File(Arc::new(file))) {
-                                        Some(object) => domain
-                                            .install_cap(object, Rights::FILE)
-                                            .unwrap_or(ENOMEM),
-                                        None => ENOMEM,
-                                    }
+                        Ok(len) => {
+                            let name = &name[..len];
+                            // The name is created only when a handle can hold it,
+                            // and any later failure removes it again. A refused
+                            // create therefore never leaves a name no handle can
+                            // reach.
+                            if !domain.has_free_handle() {
+                                ENOMEM
+                            } else {
+                                match dir.create(name) {
+                                    Ok(node) => match crate::fs::File::open(node, true) {
+                                        Ok(file) => {
+                                            match Object::try_arc(|| {
+                                                Object::File(Arc::new(file))
+                                            }) {
+                                                Some(object) => {
+                                                    match domain
+                                                        .install_cap(object, Rights::FILE)
+                                                    {
+                                                        Some(handle) => handle,
+                                                        None => {
+                                                            let _ = dir.unlink(name);
+                                                            ENOMEM
+                                                        }
+                                                    }
+                                                }
+                                                None => {
+                                                    let _ = dir.unlink(name);
+                                                    ENOMEM
+                                                }
+                                            }
+                                        }
+                                        Err(code) => {
+                                            let _ = dir.unlink(name);
+                                            code
+                                        }
+                                    },
+                                    Err(code) => code,
                                 }
-                                Err(code) => code,
-                            },
-                            Err(code) => code,
-                        },
+                            }
+                        }
                         Err(code) => code,
                     },
                     None => EBADF,

@@ -7,12 +7,16 @@
  *
  *   1. a linked ELF64 image is loaded at its own virtual addresses, runs, and
  *      exits with status 0;
- *   2. the payload's `.bss` word is zero because the loader zeroed the tail
- *      (the payload exits nonzero if it is not);
+ *   2. the payload's `.bss` word is zero end to end (the payload exits
+ *      nonzero if it is not). Fresh frames are zeroed by the allocator and the
+ *      loader also zeroes the `p_memsz - p_filesz` tail, so this proves the
+ *      contract a program relies on rather than the mechanism alone;
  *   3. a truncated header and a garbage header are refused with EINVAL, not
  *      accepted and not a kernel crash;
  *   4. the same real image with a writable-executable LOAD segment is refused
- *      with EACCES, which is the kernel's W^X policy, not a user-space check.
+ *      with EACCES, proving the loader rejects a W^X image before mapping it.
+ *      Runtime write protection of text and NX data is a separate property of
+ *      the per-segment flags and is not exercised by this refusal test.
  *
  * A failure prints `xero: elf FAIL <stage>` and exits nonzero. Success prints
  * nothing; the monitor owns the verdict.

@@ -381,6 +381,16 @@ _start:
     repe cmpsb
     jne fail15
 
+    /* 16. the sibling subtree is absent by name, not merely blocked by ".." */
+    mov rdi, r12
+    lea rsi, [rip + sibling]
+    mov edx, sibling_end - sibling
+    mov r10d, 1
+    mov eax, 25
+    syscall
+    cmp rax, -7                 /* ENOENT */
+    jne fail16
+
     lea rdi, [rip + ok_text]
     mov esi, ok_text_end - ok_text
     mov eax, 2                  /* SYS_WRITE */
@@ -433,6 +443,9 @@ fail14:
     jmp fail
 fail15:
     mov bl, 'f'
+    jmp fail
+fail16:
+    mov bl, 'g'
 fail:
     mov byte ptr [rsp + 56], bl
     mov byte ptr [rsp + 57], 10
@@ -470,6 +483,9 @@ missing_end:
 cross:
     .ascii "../base/hello"
 cross_end:
+sibling:
+    .ascii "base/hello"
+sibling_end:
 new_name:
     .ascii "newfile"
 new_name_end:

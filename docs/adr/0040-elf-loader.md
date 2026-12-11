@@ -63,8 +63,9 @@ them.
   not zero, writes through `SYS_WRITE`, and exits 0. The probe then feeds a
   truncated header and a garbage header and requires `EINVAL`, and feeds the
   same real image with its executable `PT_LOAD` marked writable and requires
-  `EACCES`. The monitor reports
-  `elf    : ok (entry, w^x, bad header)`.
+  `EACCES`. That refusal proves the loader rejects a W^X image before mapping
+  it; it does not by itself exercise runtime PTE write protection. The monitor
+  reports `elf    : ok (entry, w^x, bad header)`.
 
 ## Smallest useful ABI
 

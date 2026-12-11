@@ -65,13 +65,21 @@ or `..` with `EINVAL`, and a full directory with `ENOMEM`.
 
 ### Bounded storage and bounded copies
 
-- `MAX_CHILDREN` (16) names per directory and `MAX_FILE_BYTES` (16 KiB) per
-  file. `SYS_CREATE` is the only growth path, and it is charged against both.
+- `MAX_CHILDREN` (16) names per directory, `MAX_FILE_BYTES` (16 KiB) per
+  file, and `MAX_TMPFS_BYTES` (128 KiB) for all files together. Per-file limits
+  alone would still let a loop fill several directories and consume a large part
+  of the kernel heap; the shared budget is charged atomically on growth and
+  released when the last description of a node drops, so an unlinked but open
+  file keeps its bytes charged until it is closed.
+- `SYS_CREATE` is charged against all three. It creates the name only when the
+  handle table has room, and removes it again if the object or handle install
+  fails, so a refused create never leaves a name no handle can reach.
 - `MAX_FILE_IO` (1024 bytes) bounds the kernel bounce buffer for one read or
   write. A larger request returns `EINVAL`; a caller loops, and a short read is
   legal POSIX behaviour.
-- A write past the current end grows the file with zeroes, and `Vec::try_reserve`
-  turns allocation failure into `ENOMEM` instead of a panic.
+- A write past the current end charges the shared budget, grows the file with
+  zeroes, and uses `Vec::try_reserve` so allocation failure becomes `ENOMEM`
+  instead of a panic; a failed reserve refunds the charge.
 - `SYS_SEEK` refuses a negative result and any offset above `MAX_FILE_BYTES`.
 
 ### Validate before consuming
