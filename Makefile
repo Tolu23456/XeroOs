@@ -68,7 +68,12 @@ $(USER_STAMP): $(USER_SOURCES)
 	done
 	@touch $@
 
-kernel: user
+# Re-strip from cargo's output if an embedded ELF was deleted but the stamp
+# survived. This runs no cargo, so it cannot re-enter the workspace lock.
+$(USER_ELFS): $(USER_STAMP)
+	@objcopy --strip-debug $(USER_TARGET)/$(notdir $(basename $@)) $@
+
+kernel: $(USER_ELFS)
 	XERO_RUST_HELLO_ELF=$(abspath $(BUILD)/rust_hello.elf) \
 	XERO_RSH_ELF=$(abspath $(BUILD)/rsh.elf) \
 	XERO_RSH_CHILD_ELF=$(abspath $(BUILD)/rsh_child.elf) \
