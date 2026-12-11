@@ -107,6 +107,19 @@ Makefile builds the user workspace before the kernel and passes the ELF path to
 `kernel/build.rs`, so no cargo is nested inside the kernel's workspace lock.
 The monitor reports `rust   : ok (libxero, static ELF)`. See ADR-0042.
 
+M10 B5 completes the process entry ABI. Every ELF child now starts at a fixed
+bootstrap header — `magic`, `argc`, `argv`, `envp`, handle count — and then its
+inherited handles and NUL-terminated arguments. `SYS_SPAWN_ELF`, `SYS_EXEC`, and
+`SYS_SPAWN_FDS` take an argument-block pointer in `r10`, `rdx`, and `r9`; the
+kernel copies and validates every string before creating or replacing a
+process. `libxero` gains `BootInfo`, `args()`, `handle(n)`, `ArgBlock`, and the
+`*_args` spawn/exec wrappers. Domain 20 runs `rsh`, a script shell whose `run`
+built-in loads a seeded child ELF, passes it `child alpha beta`, waits, and
+reports the status; the child prints
+`rsh-child: argc=3 argv: child alpha beta`. The monitor reports
+`shell  : ok (argv, exec child)`. There is still no `SYS_FORK`, environment, or
+ring-3 console input. See ADR-0045.
+
 M8 is complete with interrupt routing: device vectors are delivered to an
 `IrqLine`, `SYS_IRQ_WAIT` blocks a driver on the line, and the I/O APIC is mapped
 and programmed. ACPI discovery parses the RSDP, RSDT/XSDT, and MADT, so SMP

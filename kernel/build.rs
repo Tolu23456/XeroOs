@@ -44,10 +44,13 @@ fn main() {
     fs::write(&exec_wx, mark_segment_writable(&exec_bytes))
         .expect("failed to write the W^X exec ELF");
 
-    // The Rust user image is built by the Makefile's separate user workspace,
+    // The Rust user images are built by the Makefile's separate user workspace,
     // before cargo takes the kernel workspace lock. Build.rs only copies the
-    // finished ELF so `include_bytes!` can embed it; it never invokes cargo.
-    let rust_hello = copy_rust_user_elf(&manifest, &out);
+    // finished ELFs so `include_bytes!` can embed them; it never invokes cargo.
+    let rust_hello = copy_user_elf(&manifest, &out, "XERO_RUST_HELLO_ELF", "rust_hello.elf");
+    let rsh = copy_user_elf(&manifest, &out, "XERO_RSH_ELF", "rsh.elf");
+    // The shell embeds the child ELF into the tmpfs; sys.rs includes this copy.
+    copy_user_elf(&manifest, &out, "XERO_RSH_CHILD_ELF", "rsh_child.elf");
 
     for name in [
         "init",
@@ -65,6 +68,7 @@ fn main() {
         "elfprobe",
         "execprobe",
         "rustprobe",
+        "shellprobe",
     ] {
         let extra = match name {
             "jobs" => vec![
@@ -81,6 +85,7 @@ fn main() {
                 format!("-DWX_EXEC_ELF=\"{}\"", exec_wx.display()),
             ],
             "rustprobe" => vec![format!("-DRUST_ELF=\"{}\"", rust_hello.display())],
+            "shellprobe" => vec![format!("-DRSH_ELF=\"{}\"", rsh.display())],
             _ => Vec::new(),
         };
         build_user_image(&cc, &manifest, &out, name, &extra);
@@ -179,25 +184,34 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/exec_elf.S");
     println!("cargo:rerun-if-changed=../user/execprobe.S");
     println!("cargo:rerun-if-changed=../user/rustprobe.S");
+    println!("cargo:rerun-if-changed=../user/shellprobe.S");
+    println!("cargo:rerun-if-changed=../user/rsh/src/main.rs");
+    println!("cargo:rerun-if-changed=../user/rsh_child/src/main.rs");
+    println!("cargo:rerun-if-changed=../user/libxero/src/lib.rs");
     println!("cargo:rerun-if-changed=kernel.ld");
 }
 
-/// Copy the Rust user ELF built by the Makefile into `OUT_DIR` for
+/// Copy one Rust user ELF built by the Makefile into `OUT_DIR` for
 /// `include_bytes!`. The path is passed explicitly so this script never runs
 /// cargo while the kernel's cargo holds the workspace lock.
-fn copy_rust_user_elf(manifest: &std::path::Path, out: &std::path::Path) -> PathBuf {
-    let source = env::var_os("XERO_RUST_HELLO_ELF")
+fn copy_user_elf(
+    manifest: &std::path::Path,
+    out: &std::path::Path,
+    env_var: &str,
+    file: &str,
+) -> PathBuf {
+    let source = env::var_os(env_var)
         .map(PathBuf::from)
-        .unwrap_or_else(|| manifest.join("../build/rust_hello.elf"));
+        .unwrap_or_else(|| manifest.join("../build").join(file));
     assert!(
         source.is_file(),
         "missing Rust user ELF {}; run `make build` (or build user/ first)",
         source.display()
     );
 
-    let dest = out.join("rust_hello.elf");
+    let dest = out.join(file);
     fs::copy(&source, &dest).expect("failed to copy the Rust user ELF");
-    println!("cargo:rerun-if-env-changed=XERO_RUST_HELLO_ELF");
+    println!("cargo:rerun-if-env-changed={env_var}");
     println!("cargo:rerun-if-changed={}", source.display());
     dest
 }

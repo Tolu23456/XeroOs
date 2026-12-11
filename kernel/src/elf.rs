@@ -60,16 +60,33 @@ pub const STACK_PAGES: usize = 2;
 pub const STACK_TOP: usize = USER_TOP - 0x1000;
 pub const STACK_BASE: usize = STACK_TOP - STACK_PAGES * 0x1000;
 
-/// Handle slots reserved at the top of a fresh stack.
+/// The fixed bootstrap area at the top of a fresh stack.
 ///
-/// The array starts at [`STACK_BOOTSTRAP_BASE`]: `[rsp + 0]` is the first
-/// handle, `[rsp + 8]` the second, and so on. A spawn with inherited handles
-/// and an exec both point `rsp` here, so the new image reads its authority
-/// directly instead of guessing table indices. The array has no count word;
-/// the spawner and image agree on the list, exactly as argc is agreed in a
-/// richer ABI.
-pub const STACK_BOOTSTRAP_SLOTS: usize = 64;
-pub const STACK_BOOTSTRAP_BASE: usize = STACK_TOP - STACK_BOOTSTRAP_SLOTS * 8;
+/// The kernel writes one header at [`STACK_BOOTSTRAP_BASE`] and points `rsp`
+/// there. The header is five words: magic, `argc`, `argv`, `envp`, and the
+/// inherited handle count. The inherited handle numbers follow the header;
+/// `argv` and its NUL-terminated strings follow those, so a program reads its
+/// authority and its arguments from one agreed layout.
+///
+/// The area is the upper half of the top stack page, so it needs no extra
+/// mapping. The kernel refuses a spawn whose handles or arguments would not
+/// fit instead of truncating them.
+pub const BOOTSTRAP_BYTES: usize = 2048;
+pub const STACK_BOOTSTRAP_BASE: usize = STACK_TOP - BOOTSTRAP_BYTES;
+
+/// First word of the bootstrap header: `b"xeroboot"` little-endian.
+pub const BOOTSTRAP_MAGIC: u64 = u64::from_le_bytes(*b"xeroboot");
+/// Header words before the inherited handle array.
+pub const BOOTSTRAP_HEADER_WORDS: usize = 5;
+/// Byte offset of the first inherited handle inside the bootstrap area.
+pub const BOOTSTRAP_HANDLES_OFFSET: usize = BOOTSTRAP_HEADER_WORDS * 8;
+/// Handles one bootstrap may carry. This matches the domain's handle table, so
+/// exec can pass every live handle without a second bound.
+pub const MAX_BOOTSTRAP_HANDLES: usize = crate::domain::MAX_HANDLES;
+/// Arguments one bootstrap may carry.
+pub const MAX_ARGS: usize = 8;
+/// Bytes in one argument, excluding its terminating NUL.
+pub const MAX_ARG_BYTES: usize = 128;
 
 /// One validated `PT_LOAD` segment.
 struct Segment {
@@ -320,26 +337,72 @@ pub fn map(domain: &Domain, image: &[u8], parsed: &Image) -> bool {
         .is_some()
 }
 
-/// Write inherited handle numbers at the top of `domain`'s fresh stack.
+/// Bytes one bootstrap needs, or `None` when a bound is exceeded.
+fn bootstrap_size<A: AsRef<[u8]>>(handle_count: usize, args: &[A]) -> Option<usize> {
+    if handle_count > MAX_BOOTSTRAP_HANDLES || args.len() > MAX_ARGS {
+        return None;
+    }
+    let mut total = BOOTSTRAP_HANDLES_OFFSET.checked_add(handle_count.checked_mul(8)?)?;
+    total = total.checked_add((args.len() + 1).checked_mul(8)?)?;
+    for arg in args {
+        total = total.checked_add(arg.as_ref().len().checked_add(1)?)?;
+    }
+    (total <= BOOTSTRAP_BYTES).then_some(total)
+}
+
+/// Write the bootstrap header, inherited handles, and arguments.
 ///
 /// The stack was just mapped by [`map`], so the bootstrap page exists. The
 /// kernel writes through the direct map; the frames are shared with the user
-/// mapping, so the new image sees the values as soon as it runs.
-pub fn write_bootstrap(domain: &Domain, handles: &[u64]) -> bool {
-    if handles.len() > STACK_BOOTSTRAP_SLOTS {
+/// mapping, so the new image sees the values as soon as it runs. `envp` is
+/// zero until an environment ABI exists.
+pub fn write_bootstrap<A: AsRef<[u8]>>(
+    domain: &Domain,
+    handles: &[u64],
+    args: &[A],
+) -> bool {
+    if bootstrap_size(handles.len(), args).is_none() {
         return false;
     }
     let Some(phys) = domain.translate(STACK_BOOTSTRAP_BASE) else {
         return false;
     };
+
+    let mut total = BOOTSTRAP_HANDLES_OFFSET + handles.len() * 8;
+    let argv_offset = total;
+    total += (args.len() + 1) * 8;
+    let strings_offset = total;
+
     // SAFETY: `STACK_BOOTSTRAP_BASE` is inside the mapped stack region, the
-    // destination frame is owned by this domain during the call, and the
-    // handle array is bounded by the reserved slot count.
+    // destination frames are owned by this domain during the call, and
+    // `bootstrap_size` proved every offset and copy below is in bounds.
     unsafe {
-        let dst = phys_to_virt(phys) as *mut u64;
+        let base = phys_to_virt(phys) as *mut u8;
+        let write_word = |offset: usize, value: u64| {
+            (base.add(offset) as *mut u64).write_unaligned(value);
+        };
+        write_word(0, BOOTSTRAP_MAGIC);
+        write_word(8, args.len() as u64);
+        write_word(16, (STACK_BOOTSTRAP_BASE + argv_offset) as u64);
+        write_word(24, 0);
+        write_word(32, handles.len() as u64);
+
+        let handle_dst = base.add(BOOTSTRAP_HANDLES_OFFSET) as *mut u64;
         for (index, &handle) in handles.iter().enumerate() {
-            dst.add(index).write_unaligned(handle);
+            handle_dst.add(index).write_unaligned(handle);
         }
+
+        let argv = base.add(argv_offset) as *mut u64;
+        let mut string_offset = strings_offset;
+        for (index, arg) in args.iter().enumerate() {
+            let arg = arg.as_ref();
+            argv.add(index).write_unaligned((STACK_BOOTSTRAP_BASE + string_offset) as u64);
+            let dst = base.add(string_offset);
+            core::ptr::copy_nonoverlapping(arg.as_ptr(), dst, arg.len());
+            *dst.add(arg.len()) = 0;
+            string_offset += arg.len() + 1;
+        }
+        argv.add(args.len()).write_unaligned(0);
     }
     true
 }
@@ -351,9 +414,14 @@ pub fn write_bootstrap(domain: &Domain, handles: &[u64]) -> bool {
 /// returned to the allocator; the caller gets the entry point and the number of
 /// user frames that were released, which is the frame-accounting evidence for
 /// exec.
-pub fn exec(domain: &Domain, image: &[u8], handles: &[u64]) -> Result<(usize, usize), u64> {
+pub fn exec<A: AsRef<[u8]>>(
+    domain: &Domain,
+    image: &[u8],
+    handles: &[u64],
+    args: &[A],
+) -> Result<(usize, usize), u64> {
     let parsed = parse(image)?;
-    if handles.len() > STACK_BOOTSTRAP_SLOTS {
+    if bootstrap_size(handles.len(), args).is_none() {
         return Err(ENOMEM);
     }
     // Shared mappings and their handles survive exec, so the replacement must
@@ -369,7 +437,7 @@ pub fn exec(domain: &Domain, image: &[u8], handles: &[u64]) -> Result<(usize, us
 
     let old = domain.detach_regions();
     let old_frames: usize = old.iter().map(|region| region.frames.len()).sum();
-    let installed = map(domain, image, &parsed) && write_bootstrap(domain, handles);
+    let installed = map(domain, image, &parsed) && write_bootstrap(domain, handles, args);
     if !installed {
         // Remove whatever part of the new image made it in, then rebuild the
         // old one from the frames that were never freed.

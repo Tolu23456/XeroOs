@@ -643,8 +643,8 @@ the console control/multiport queues.
   `exec   : ok (image replaced, handles kept)`.
 - **Not implemented:** `SYS_FORK`. Implicit authority duplication would copy the
   address space and every handle without an explicit grant; the handle list plus
-  exec covers the shell use case. Also deferred: `argv`/`envp`, close-on-exec,
-  and descriptor renumbering. See ADR-0041.
+  exec covers the shell use case. `argv` arrived in B5; `envp`, close-on-exec,
+  and descriptor renumbering are still deferred. See ADR-0041 and ADR-0045.
 
 ## Rust userland (M10 B4, ADR-0042)
 
@@ -661,15 +661,19 @@ the console control/multiport queues.
   interpreter, no relocations, no TLS.
 - **Library boundary:** `libxero` is `#![no_std]`, has no `alloc`, and exposes
   one syscall primitive plus wrappers for `exit`, `write`, `open`, `read`,
-  `file_write`, `seek`, `create`, `unlink`, `close`, `spawn_elf`, `exec`,
-  `spawn_fds`, `wait`, `namespace_create`, `bind`, `lookup`, `map`, and `unmap`.
+  `file_write`, `seek`, `create`, `unlink`, `close`, `spawn_elf`,
+  `spawn_elf_args`, `exec`, `exec_args`, `spawn_fds`, `spawn_fds_args`,
+  `wait`, `namespace_create`, `bind`, `lookup`, `memory_create`, `map`, and
+  `unmap`.
   Wrappers return `Result<T, i64>` with the kernel's negative errno and never
   panic on a bad handle or path. `_start`, the panic handler, and the `mem*`
   glue live in the library; the demo contains no assembly.
-- **Entry:** `_start` reads the first word of the inherited-handle array at
-  `[rsp]`, aligns the stack, and calls the program's `xero_main(u64)`. A plain
-  `SYS_SPAWN_ELF` child sees zero because its fresh stack is zeroed; an
-  `SYS_SPAWN_FDS` child sees its first cloned handle.
+- **Entry:** `_start` passes the incoming `rsp` to Rust as `BootInfo::base`
+  (B5, ADR-0045). `BootInfo` reads the fixed header — `magic`, `argc`, `argv`,
+  `envp`, handle count — and then the handles and NUL-terminated arguments that
+  follow it in the top stack page. `boot.handle(0)` is the first inherited
+  handle, `boot.arg(n)` is one argument, and `boot.args()` iterates. A plain
+  `SYS_SPAWN_ELF` child still has a valid header with `argc = 0` and no handles.
 - **Ambient path:** `SYS_WRITE` is still an ambient console debug channel, not a
   capability, and `libxero::write` documents that. Every other wrapper needs the
   handle its operation requires; there is no global filesystem root or process
@@ -680,6 +684,36 @@ the console control/multiport queues.
   `hello`, reads, seeks, reads again, closes, prints `xero: rust userland ok`,
   and exits 0. The monitor reports `rust   : ok (libxero, static ELF)` in
   domain 19. See ADR-0042.
+
+## Process arguments and the shell (M10 B5, ADR-0045)
+
+- **Bootstrap header:** `STACK_BOOTSTRAP_BASE` is `STACK_TOP - 2048`, inside
+  the existing top stack page. Five words are `magic` (`xeroboot`), `argc`,
+  `argv`, `envp` (zero for now), and the inherited handle count. Handles start
+  at `rsp + 40`; `argv` points at a NUL-terminated pointer array followed by
+  NUL-terminated strings. The kernel refuses a spawn whose handles or arguments
+  do not fit instead of truncating.
+- **Argument block:** a user pointer names `count` followed by
+  `(pointer, length)` pairs. `SYS_SPAWN_ELF` receives it in `r10`, `SYS_EXEC` in
+  `rdx`, and `SYS_SPAWN_FDS` in `r9`. The kernel copies and validates every
+  string before it creates a child or detaches the old image. A null pointer
+  means no arguments; callers must zero the register.
+- **Bounds:** at most 8 arguments, 128 bytes each, no embedded NUL, and no read
+  outside the caller's mapped pages. `SYS_EXEC` validates arguments before its
+  detach, so a refused exec leaves the caller with its old `argv` and image.
+- **Library:** `BootInfo`, `ArgBlock`, `spawn_elf_args`, `spawn_fds_args`, and
+  `exec_args`. The no-argument wrappers call the same paths with an empty list.
+- **Shell:** `user/rsh` runs a script file because there is no ring-3 console
+  input. Built-ins are `echo`, `cat`, and `run`; `run` maps a granted
+  `MemoryObject`, reads a static ELF in 1 KiB chunks (the kernel's
+  `MAX_FILE_IO`), spawns it with the directory handle and `argv`, waits, and
+  reports the status. Domain 20's `shellprobe` passes `["rsh", "script",
+  "boot.sh"]`, the script executes `echo`, `cat hello`, and `run child alpha
+  beta`, and the child prints `rsh-child: argc=3 argv: child alpha beta`.
+  Monitor line: `shell  : ok (argv, exec child)`.
+- **Still absent:** `SYS_FORK`, an environment, quoting/pipes/redirection, and
+  interactive input. Arguments carry data, not authority; `spawn_fds` remains
+  the only way to give a child a handle.
 
 ## Jobs, budgets, and kill (ADR-0038)
 

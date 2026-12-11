@@ -3,9 +3,9 @@
  *
  * Exec keeps the domain, its job, and its whole handle table, so the base
  * directory handle the old image held is still live. The kernel also puts the
- * domain's live handles at the top of the fresh stack; [rsp + 0] is the first
- * one. This payload opens `hello`, reads it, prints a marker that only the new
- * image emits, and exits 0.
+ * domain's live handles after the bootstrap header at the top of the fresh
+ * stack; [rsp + 40] is the first one. This payload opens `hello`, reads it,
+ * prints a marker that only the new image emits, and exits 0.
  *
  * Failure statuses: 5 means the inherited directory handle did not open the
  * file, 6 means the read did not match the file's bytes.
@@ -16,7 +16,7 @@
 .section .text
 .global _start
 _start:
-    mov r12, [rsp]              /* first inherited handle: base directory */
+    mov r12, [rsp + 40]         /* first inherited handle: base directory */
     sub rsp, 64
     cld
 

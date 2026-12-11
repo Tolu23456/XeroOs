@@ -12,7 +12,7 @@
 #![no_std]
 #![no_main]
 
-use libxero::{close, open, read, seek, write};
+use libxero::{close, open, read, seek, write, BootInfo};
 
 /// Length of `hello from tmpfs\n`, the seeded file the probe inherits.
 const HELLO_LEN: usize = 17;
@@ -23,11 +23,11 @@ const MARKER: &[u8] = b"xero: rust userland ok\n";
 const O_READ: u64 = 1;
 
 #[no_mangle]
-pub extern "C" fn xero_main(dir: u64) -> i32 {
-    if dir == 0 {
+pub extern "C" fn xero_main(boot: &BootInfo) -> i32 {
+    let Some(dir) = boot.handle(0) else {
         // Plain SYS_SPAWN_ELF: there is no namespace or directory to open.
         return 0;
-    }
+    };
     match demo(dir) {
         Ok(()) => {
             let _ = write(MARKER);

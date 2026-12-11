@@ -19,7 +19,7 @@ promise; it is an artifact.
 | M11 | Linux | Linux syscall personality, run busybox |
 | M12 | Network | virtio-net driver, TCP/IP server, sockets |
 
-**Status:** M0–M8 are complete, M9 is in progress, and M10 stages B1–B4 are
+**Status:** M0–M8 are complete, M9 is in progress, and M10 stages B1–B5 are
 complete. Memory objects map zero-copy
 into several domains, capability handles transfer over endpoints, blocked IPC has
 deadlines, and a user-space ring over a shared page carries bulk records with
@@ -250,7 +250,10 @@ handle is resolved with `Rights::GRANT` before the child exists and cloned into
 the child in list order with the same rights and shared revocation cell; a bad
 or ungrantable handle fails the whole spawn with `EBADF`/`EACCES` and leaves no
 child, no process handle, and no partial child table. The child handle numbers
-are written at `[rsp + 0]`, `[rsp + 8]`, ... on the child's initial stack. The
+are written after the bootstrap header, at `[rsp + 40]`, `[rsp + 48]`, ... on
+the child's initial stack. B5 replaces the old handle-only array with a fixed
+header (`magic`, `argc`, `argv`, `envp`, handle count) and adds arguments; see
+[ADR-0045](adr/0045-bootstrap-arguments.md). The
 ring-3 `execprobe` spawns a child that reads an inherited description and writes
 through another, observes the shared offset and a fresh descriptor's independent
 offset, proves an attenuated handle without `GRANT` is refused, proves a
@@ -276,6 +279,21 @@ reads, seeks, reads again, closes, prints `xero: rust userland ok`, and exits 0.
 The monitor reports `rust   : ok (libxero, static ELF)`. `SYS_WRITE` remains an
 ambient console debug path, not a capability. See
 [ADR-0042](adr/0042-rust-userland.md).
+
+M10 B5 completes the process entry ABI. Every ELF child now starts at a fixed
+bootstrap header (`magic`, `argc`, `argv`, `envp`, handle count) in the top
+stack page, with inherited handles and NUL-terminated arguments after it.
+`SYS_SPAWN_ELF`, `SYS_EXEC`, and `SYS_SPAWN_FDS` gain an argument-block pointer
+in `r10`, `rdx`, and `r9`; the kernel copies and validates every string before
+it creates or replaces anything. `libxero` exposes `BootInfo`, `args()`,
+`handle(n)`, `ArgBlock`, and `spawn_elf_args`/`spawn_fds_args`/`exec_args`.
+Domain 20 runs `rsh`, a script shell whose `run` built-in loads a seeded child
+ELF, passes it three arguments, waits, and prints `rsh: child exit 0`. The
+child prints `rsh-child: argc=3 argv: child alpha beta`, proving the argument
+list and the inherited directory capability cross the same ABI. The monitor
+reports `shell  : ok (argv, exec child)`. There is still no `SYS_FORK`, no
+environment, and no ring-3 console input, so the shell is scripted. See
+[ADR-0045](adr/0045-bootstrap-arguments.md).
 
 After M12: SMP scaling, interrupt remapping, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.

@@ -160,7 +160,7 @@ impl Node {
     }
 
     /// Add a file with fixed contents.
-    fn add_file(&self, name: &[u8], data: &[u8], writable: bool) {
+    pub(crate) fn add_file(&self, name: &[u8], data: &[u8], writable: bool) {
         self.entries()
             .expect("fs: add_file on a file")
             .lock()

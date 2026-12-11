@@ -1,11 +1,12 @@
 /*
  * A static ELF64 child that uses inherited file descriptions.
  *
- * `SYS_SPAWN_FDS` puts the child handle numbers at the top of the initial
- * stack: [rsp + 0] is the read-only description of `base/hello`, [rsp + 8] the
- * writable description of `tmp/note`. The child reads the first and writes a
- * marker through the second, then exits 0. The parent still owns both
- * descriptions, so this proves the capability was cloned rather than moved.
+ * `SYS_SPAWN_FDS` puts the child handle numbers after the bootstrap header at
+ * the top of the initial stack: [rsp + 40] is the read-only description of
+ * `base/hello`, [rsp + 48] the writable description of `tmp/note`. The child
+ * reads the first and writes a marker through the second, then exits 0. The
+ * parent still owns both descriptions, so this proves the capability was
+ * cloned rather than moved.
  *
  * Failure statuses are distinct: 3 means the inherited read failed, 4 means the
  * inherited write failed.
@@ -16,8 +17,8 @@
 .section .text
 .global _start
 _start:
-    mov r12, [rsp]              /* inherited read-only file handle */
-    mov r13, [rsp + 8]          /* inherited writable file handle */
+    mov r12, [rsp + 40]         /* inherited read-only file handle */
+    mov r13, [rsp + 48]         /* inherited writable file handle */
     sub rsp, 64                 /* buffer below the bootstrap array */
     cld
 

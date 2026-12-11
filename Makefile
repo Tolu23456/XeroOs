@@ -7,14 +7,17 @@ BOOT_ELF   := $(BUILD)/xero-boot.elf
 DISK       := $(BUILD)/disk.img
 
 # Rust userland is a separate workspace. It is built before the kernel so
-# build.rs only has to copy the finished ELF; no cargo runs nested inside the
-# kernel's cargo lock. The embedded image is stripped of debug sections but
-# keeps its exact loadable bytes.
-USER_TARGET := user/target/x86_64-xero-user/debug/rust_hello
-USER_ELF    := $(BUILD)/rust_hello.elf
+# build.rs only has to copy the finished ELFs; no cargo runs nested inside the
+# kernel's cargo lock. The embedded images are stripped of debug sections but
+# keep their exact loadable bytes.
+USER_TARGET := user/target/x86_64-xero-user/debug
+USER_ELFS   := $(BUILD)/rust_hello.elf $(BUILD)/rsh.elf $(BUILD)/rsh_child.elf
+USER_STAMP  := $(BUILD)/user.stamp
 USER_SOURCES := user/Cargo.toml user/Cargo.lock user/.cargo/config.toml \
 	x86_64-xero-user.json user/libxero/Cargo.toml user/libxero/src/lib.rs \
-	user/rust_hello/Cargo.toml user/rust_hello/src/main.rs
+	user/rust_hello/Cargo.toml user/rust_hello/src/main.rs \
+	user/rsh/Cargo.toml user/rsh/src/main.rs \
+	user/rsh_child/Cargo.toml user/rsh_child/src/main.rs
 
 ACCEL ?= $(shell test -w /dev/kvm && echo kvm || echo tcg)
 CPUFLAG := $(if $(filter kvm,$(ACCEL)),-cpu host,-cpu max)
@@ -55,15 +58,21 @@ all: build
 
 build: $(BOOT_ELF) $(PAYLOAD) $(DISK)
 
-user: $(USER_ELF)
+user: $(USER_STAMP)
 
-$(USER_ELF): $(USER_SOURCES)
-	cd user && cargo build
+$(USER_STAMP): $(USER_SOURCES)
+	cd user && cargo build --offline
 	@mkdir -p $(BUILD)
-	objcopy --strip-debug $(USER_TARGET) $@
+	@for elf in rust_hello rsh rsh_child; do \
+		objcopy --strip-debug $(USER_TARGET)/$$elf $(BUILD)/$$elf.elf || exit 1; \
+	done
+	@touch $@
 
 kernel: user
-	XERO_RUST_HELLO_ELF=$(abspath $(USER_ELF)) cargo build
+	XERO_RUST_HELLO_ELF=$(abspath $(BUILD)/rust_hello.elf) \
+	XERO_RSH_ELF=$(abspath $(BUILD)/rsh.elf) \
+	XERO_RSH_CHILD_ELF=$(abspath $(BUILD)/rsh_child.elf) \
+	cargo build
 
 payload: $(PAYLOAD)
 
@@ -100,7 +109,7 @@ test: build
 	@sh $(CONSOLE_PEER) $(CONSOLE_PIPE).out $(CONSOLE_PIPE).in - $(BUILD)/vc0.log &
 	@timeout 20 $(QEMU) $(QEMUFLAGS) -accel $(ACCEL) $(CPUFLAG) $(LOADFLAGS) -serial file:serial.log -kernel $(BOOT_ELF) || true
 	@cat serial.log
-	@for probe in "xero: alive" "kernel base     :" "running at      :" "identity map    : dropped" "hardening       :" "frames : ok" "paging : ok" "split  : ok" "range  : ok" "heap   : ok" "quota  : ok" "domain : ok" "handles: ok" "process: ok" "memobj : ok (zero-copy)" "names  : ok" "userptr: ok" "idt    : ok" "syscall: ok (fast path benchmark)" "caps   : ok (attenuation and revocation)" "mmio   : ok" "ring3  : ok" "teardown: ok" "userfault: ok" "nx     : ok" "init   : ok" "hello from ring 3" "user-pointer checks passed" "endpoint handle ok" "xero: namespace ok" "xero: supervisor ok" "ipc    : ok (queue)" "ipc    : ok (client -> server)" "ipc    : ok (blocking)" "acpi            :" "ioapic          :" "pci             : ok" "pci virtio      : ok" "iommu           : ok" "iommu dma       : ok" "dev             : ok" "dma    : ok (slpt, refusal, revoke)" "edu    : ok (bus-master isolation)" "virtio : ok (console tx+rx)" "virtio : ok (block transfer)" "irq    : ok (vector routed)" "jobs   : ok (fork bomb killed" "files  : ok (tmpfs, containment, read-only)" "fs              : ok" "elf    : ok (entry, w^x, bad header)" "hello from ELF" "fds    : ok (child reads, parent sees write)" "exec   : ok (image replaced, handles kept)" "xero: exec ok" "rust   : ok (libxero, static ELF)" "xero: rust userland ok" "xero: ipc server received" "xero: ipc capability transferred" "xero: ipc capability moved" "xero: shared memory ok" "xero: channel ok (4 records)" "xero: ipc timeout ok" "reap   : ok" "timer  : ok" "smp    : ok" "threads: ok" "apwork : ok" "preempt: ok" "bench  :"; do \
+	@for probe in "xero: alive" "kernel base     :" "running at      :" "identity map    : dropped" "hardening       :" "frames : ok" "paging : ok" "split  : ok" "range  : ok" "heap   : ok" "quota  : ok" "domain : ok" "handles: ok" "process: ok" "memobj : ok (zero-copy)" "names  : ok" "userptr: ok" "idt    : ok" "syscall: ok (fast path benchmark)" "caps   : ok (attenuation and revocation)" "mmio   : ok" "ring3  : ok" "teardown: ok" "userfault: ok" "nx     : ok" "init   : ok" "hello from ring 3" "user-pointer checks passed" "endpoint handle ok" "xero: namespace ok" "xero: supervisor ok" "ipc    : ok (queue)" "ipc    : ok (client -> server)" "ipc    : ok (blocking)" "acpi            :" "ioapic          :" "pci             : ok" "pci virtio      : ok" "iommu           : ok" "iommu dma       : ok" "dev             : ok" "dma    : ok (slpt, refusal, revoke)" "edu    : ok (bus-master isolation)" "virtio : ok (console tx+rx)" "virtio : ok (block transfer)" "irq    : ok (vector routed)" "jobs   : ok (fork bomb killed" "files  : ok (tmpfs, containment, read-only)" "fs              : ok" "elf    : ok (entry, w^x, bad header)" "hello from ELF" "fds    : ok (child reads, parent sees write)" "exec   : ok (image replaced, handles kept)" "xero: exec ok" "rust   : ok (libxero, static ELF)" "xero: rust userland ok" "xero: shell argv ok" "xero: shell ok" "rsh-child: argc=3 argv: child alpha beta" "shell  : ok (argv, exec child)" "xero: ipc server received" "xero: ipc capability transferred" "xero: ipc capability moved" "xero: shared memory ok" "xero: channel ok (4 records)" "xero: ipc timeout ok" "reap   : ok" "timer  : ok" "smp    : ok" "threads: ok" "apwork : ok" "preempt: ok" "bench  :"; do \
 		grep -q "$$probe" serial.log || { echo "FAIL: missing '$$probe'"; exit 1; }; \
 	done
 	@if [ -f $(BUILD)/vc0.log ]; then grep -q "hello from virtio console" $(BUILD)/vc0.log || { echo "FAIL: console chardev did not receive output"; exit 1; }; else echo "FAIL: console chardev log missing"; exit 1; fi

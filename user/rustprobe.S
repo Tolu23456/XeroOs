@@ -34,6 +34,7 @@ _start:
     lea rdi, [rip + rust_image]
     mov esi, rust_image_end - rust_image
     xor edx, edx                /* caller's job */
+    xor r10d, r10d              /* no argument block */
     mov eax, 40                 /* SYS_SPAWN_ELF */
     syscall
     test rax, rax
@@ -61,6 +62,7 @@ _start:
     xor edx, edx                /* caller's job */
     lea r10, [rsp]
     mov r8d, 1
+    xor r9d, r9d                /* no argument block */
     mov eax, 42                 /* SYS_SPAWN_FDS */
     syscall
     test rax, rax

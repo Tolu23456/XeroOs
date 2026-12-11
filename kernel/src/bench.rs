@@ -390,6 +390,21 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         );
     }
 
+    // A scripted shell must spawn a child with `argv`, wait for it, and show
+    // the child's argument marker on the serial line.
+    let shell_start = time::ticks();
+    while !crate::sys::shell_finished() && time::ticks().wrapping_sub(shell_start) < 800 {
+        core::hint::spin_loop();
+    }
+    if crate::sys::shell_ok() {
+        println!("    shell  : ok (argv, exec child)");
+    } else {
+        println!(
+            "    shell  : FAIL (done={})",
+            crate::sys::shell_finished()
+        );
+    }
+
     // One user domain must be able to send to another through a capability.
     let ipc_start = time::ticks();
     while !crate::sys::ipc_done() && time::ticks().wrapping_sub(ipc_start) < 50 {

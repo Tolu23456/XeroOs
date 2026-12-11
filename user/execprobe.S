@@ -61,6 +61,7 @@ _start:
     xor edx, edx                /* caller's job */
     lea r10, [rsp]
     mov r8d, 2
+    xor r9d, r9d                /* no argument block */
     mov eax, 42                 /* SYS_SPAWN_FDS */
     syscall
     test rax, rax
@@ -138,6 +139,7 @@ _start:
     xor edx, edx
     lea r10, [rsp + 80]
     mov r8d, 2
+    xor r9d, r9d                /* no argument block */
     mov eax, 42
     syscall
     cmp rax, -4                 /* EACCES */
@@ -150,6 +152,7 @@ _start:
     /* 9. exec with a writable-executable image is refused */
     lea rdi, [rip + exec_wx_elf]
     mov esi, exec_wx_elf_end - exec_wx_elf
+    xor edx, edx                /* no argument block */
     mov eax, 41                 /* SYS_EXEC */
     syscall
     cmp rax, -4                 /* EACCES */
@@ -158,6 +161,7 @@ _start:
     /* 10. a valid exec replaces this image; it never returns */
     lea rdi, [rip + exec_elf]
     mov esi, exec_elf_end - exec_elf
+    xor edx, edx                /* no argument block */
     mov eax, 41
     syscall
     jmp fail9

@@ -7,6 +7,20 @@ name = "libxero"
 version = "0.0.1"
 
 [[package]]
+name = "rsh"
+version = "0.0.1"
+dependencies = [
+ "libxero",
+]
+
+[[package]]
+name = "rsh_child"
+version = "0.0.1"
+dependencies = [
+ "libxero",
+]
+
+[[package]]
 name = "rust_hello"
 version = "0.0.1"
 dependencies = [

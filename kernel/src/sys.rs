@@ -174,6 +174,16 @@ static EXEC_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/execp
 /// Ring-3 Rust userland probe. It embeds the ELF from `user/rust_hello`.
 static RUST_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustprobe.bin"));
 
+/// Ring-3 shell probe. It embeds `user/rsh`, which reads the seeded script.
+static SHELL_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shellprobe.bin"));
+
+/// The child ELF the shell's `run` built-in loads from the seeded tmpfs.
+static RSH_CHILD_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rsh_child.elf"));
+
+/// Script the shell probe executes. `run child ...` proves that the child got
+/// three arguments through the new bootstrap ABI.
+const SHELL_SCRIPT: &[u8] = b"echo xero: shell argv ok\ncat hello\nrun child alpha beta\n";
+
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
@@ -266,6 +276,9 @@ static EXEC_FAILED: AtomicBool = AtomicBool::new(false);
 
 static RUST_DONE: AtomicBool = AtomicBool::new(false);
 static RUST_FAILED: AtomicBool = AtomicBool::new(false);
+
+static SHELL_DONE: AtomicBool = AtomicBool::new(false);
+static SHELL_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// User frames the successful exec returned to the allocator.
 static EXEC_RELEASED: AtomicUsize = AtomicUsize::new(0);
@@ -736,6 +749,16 @@ pub fn rust_ok() -> bool {
     RUST_DONE.load(Ordering::Acquire) && !RUST_FAILED.load(Ordering::Acquire)
 }
 
+/// Whether the shell probe has finished, successfully or not.
+pub fn shell_finished() -> bool {
+    SHELL_DONE.load(Ordering::Acquire) || SHELL_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the shell probe, its script, and its child all succeeded.
+pub fn shell_ok() -> bool {
+    SHELL_DONE.load(Ordering::Acquire) && !SHELL_FAILED.load(Ordering::Acquire)
+}
+
 /// User frames released by the successful exec.
 pub fn exec_released() -> usize {
     EXEC_RELEASED.load(Ordering::Acquire)
@@ -831,6 +854,61 @@ fn read_image(ptr: usize, len: usize) -> Result<alloc::vec::Vec<u8>, u64> {
     image.resize(len, 0);
     crate::user::copy_from_user(ptr, len, &mut image)?;
     Ok(image)
+}
+
+/// Read an argument block from user memory.
+///
+/// The block is `count: u64` followed by `count` `(pointer, length)` pairs.
+/// Every string is copied into kernel memory before any child exists, so a
+/// caller cannot change or unmap an argument after validation. A NUL inside an
+/// argument is refused because the bootstrap strings are NUL-terminated.
+fn read_args(ptr: usize) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, u64> {
+    let mut args = alloc::vec::Vec::new();
+    if ptr == 0 {
+        return Ok(args);
+    }
+
+    let mut count_word = [0u8; 8];
+    crate::user::copy_from_user(ptr, 8, &mut count_word)?;
+    let count = u64::from_le_bytes(count_word) as usize;
+    if count > crate::elf::MAX_ARGS {
+        return Err(EINVAL);
+    }
+
+    let mut raw = [0u8; crate::elf::MAX_ARGS * 16];
+    let pair_bytes = count * 16;
+    if pair_bytes != 0 {
+        let pairs = ptr.checked_add(8).ok_or(EINVAL)?;
+        crate::user::copy_from_user(pairs, pair_bytes, &mut raw[..pair_bytes])?;
+    }
+
+    args.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+    for index in 0..count {
+        let mut pointer = [0u8; 8];
+        pointer.copy_from_slice(&raw[index * 16..index * 16 + 8]);
+        let mut length = [0u8; 8];
+        length.copy_from_slice(&raw[index * 16 + 8..index * 16 + 16]);
+        let source = u64::from_le_bytes(pointer) as usize;
+        let len = u64::from_le_bytes(length) as usize;
+        if len > crate::elf::MAX_ARG_BYTES {
+            return Err(EINVAL);
+        }
+
+        let mut arg = alloc::vec::Vec::new();
+        arg.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+        arg.resize(len, 0);
+        if len != 0 {
+            if source == 0 {
+                return Err(EINVAL);
+            }
+            crate::user::copy_from_user(source, len, &mut arg)?;
+        }
+        if arg.contains(&0) {
+            return Err(EINVAL);
+        }
+        args.push(arg);
+    }
+    Ok(args)
 }
 
 /// Install a resolved node as a handle: a directory keeps the rights its parent
@@ -1289,27 +1367,34 @@ pub fn dispatch(frame: &mut InterruptFrame) {
         }
         SYS_SPAWN_ELF => {
             let len = frame.rsi as usize;
-            frame.rax = if len == 0 || len > MAX_IMAGE_BYTES {
-                EINVAL
+            if len == 0 || len > MAX_IMAGE_BYTES {
+                frame.rax = EINVAL;
+                return;
+            }
+            let args = match read_args(frame.r10 as usize) {
+                Ok(args) => args,
+                Err(code) => {
+                    frame.rax = code;
+                    return;
+                }
+            };
+            let job = if frame.rdx == 0 {
+                Ok(crate::thread::current_job())
             } else {
-                let job = if frame.rdx == 0 {
-                    Ok(crate::thread::current_job())
-                } else {
-                    match current_domain().cap(frame.rdx, Rights::SPAWN) {
-                        Ok(cap) => cap.object.job().cloned().ok_or(EBADF),
-                        Err(code) => Err(code),
-                    }
-                };
-                match job {
-                    Err(code) => code,
-                    Ok(job) => match read_image(frame.rdi as usize, len) {
-                        Ok(image) => match spawn_elf(&image, job) {
-                            Ok(handle) => handle,
-                            Err(code) => code,
-                        },
+                match current_domain().cap(frame.rdx, Rights::SPAWN) {
+                    Ok(cap) => cap.object.job().cloned().ok_or(EBADF),
+                    Err(code) => Err(code),
+                }
+            };
+            frame.rax = match job {
+                Err(code) => code,
+                Ok(job) => match read_image(frame.rdi as usize, len) {
+                    Ok(image) => match spawn_elf(&image, job, &args) {
+                        Ok(handle) => handle,
                         Err(code) => code,
                     },
-                }
+                    Err(code) => code,
+                },
             };
         }
         SYS_SPAWN_FDS => {
@@ -1319,6 +1404,13 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 frame.rax = EINVAL;
                 return;
             }
+            let args = match read_args(frame.r9 as usize) {
+                Ok(args) => args,
+                Err(code) => {
+                    frame.rax = code;
+                    return;
+                }
+            };
             let job = if frame.rdx == 0 {
                 Ok(crate::thread::current_job())
             } else {
@@ -1370,7 +1462,7 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     return;
                 }
             };
-            frame.rax = match spawn_elf_fds(&image, job, &caps) {
+            frame.rax = match spawn_elf_fds(&image, job, &caps, &args) {
                 Ok(handle) => handle,
                 Err(code) => code,
             };
@@ -1381,6 +1473,13 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 frame.rax = EINVAL;
                 return;
             }
+            let args = match read_args(frame.rdx as usize) {
+                Ok(args) => args,
+                Err(code) => {
+                    frame.rax = code;
+                    return;
+                }
+            };
             let image = match read_image(frame.rdi as usize, len) {
                 Ok(image) => image,
                 Err(code) => {
@@ -1393,7 +1492,7 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             let before = domain.charged();
             let mut handles = [0u64; crate::domain::MAX_HANDLES];
             let count = domain.live_handles(&mut handles);
-            match crate::elf::exec(domain, &image, &handles[..count]) {
+            match crate::elf::exec(domain, &image, &handles[..count], &args) {
                 Ok((entry, released)) => {
                     let after = domain.charged();
                     EXEC_RELEASED.store(released, Ordering::Release);
@@ -1991,6 +2090,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         RUST_FAILED.store(true, Ordering::Release);
                     }
                 }
+                "shell" => {
+                    SHELL_DONE.store(true, Ordering::Release);
+                    if !success {
+                        SHELL_FAILED.store(true, Ordering::Release);
+                    }
+                }
                 _ => {}
             }
             // Return to ring 0 instead of back to user. CS=0x08 makes the ISR
@@ -2338,10 +2443,13 @@ fn spawn_image(image: &[u8], job: Arc<crate::job::Job>) -> Result<u64, u64> {
     Ok(handle)
 }
 
+/// Kernel-owned arguments copied from a caller's argument block.
+type Args = alloc::vec::Vec<alloc::vec::Vec<u8>>;
+
 /// Create a child domain from a static ELF image, install its process handle,
 /// then start it at the image's entry point in ring 3.
-fn spawn_elf(image: &[u8], job: Arc<crate::job::Job>) -> Result<u64, u64> {
-    spawn_elf_with(image, job, None)
+fn spawn_elf(image: &[u8], job: Arc<crate::job::Job>, args: &Args) -> Result<u64, u64> {
+    spawn_elf_with(image, job, None, args)
 }
 
 /// Create a child from a static ELF and clone `caps` into its handle table.
@@ -2353,14 +2461,16 @@ fn spawn_elf_fds(
     image: &[u8],
     job: Arc<crate::job::Job>,
     caps: &[crate::cap::Cap],
+    args: &Args,
 ) -> Result<u64, u64> {
-    spawn_elf_with(image, job, Some(caps))
+    spawn_elf_with(image, job, Some(caps), args)
 }
 
 fn spawn_elf_with(
     image: &[u8],
     job: Arc<crate::job::Job>,
     caps: Option<&[crate::cap::Cap]>,
+    args: &Args,
 ) -> Result<u64, u64> {
     if job.killed() {
         return Err(crate::job::EKILLED);
@@ -2397,34 +2507,34 @@ fn spawn_elf_with(
         return Err(ENOMEM);
     }
 
-    let entry = match caps {
-        None => elf_child_entry,
-        Some(caps) => {
-            let mut child_handles = alloc::vec::Vec::new();
-            if child_handles.try_reserve_exact(caps.len()).is_err() {
-                parent.close_cap(handle);
-                return Err(ENOMEM);
-            }
-            for cap in caps {
-                // Cloning the capability keeps its rights and its revocation
-                // cell: revoking the parent grant also stops the child copy.
-                match child.install(cap.clone()) {
-                    Some(number) => child_handles.push(number),
-                    None => {
-                        parent.close_cap(handle);
-                        return Err(EACCES);
-                    }
+    // Every ELF child gets the same bootstrap header, even when it has no
+    // inherited handles and no arguments, so the entry layout never depends on
+    // which spawn path created it.
+    let mut child_handles = alloc::vec::Vec::new();
+    if let Some(caps) = caps {
+        if child_handles.try_reserve_exact(caps.len()).is_err() {
+            parent.close_cap(handle);
+            return Err(ENOMEM);
+        }
+        for cap in caps {
+            // Cloning the capability keeps its rights and its revocation
+            // cell: revoking the parent grant also stops the child copy.
+            match child.install(cap.clone()) {
+                Some(number) => child_handles.push(number),
+                None => {
+                    parent.close_cap(handle);
+                    return Err(EACCES);
                 }
             }
-            if !crate::elf::write_bootstrap(&child, &child_handles) {
-                parent.close_cap(handle);
-                return Err(ENOMEM);
-            }
-            elf_child_entry_fds
         }
-    };
+    }
+    if !crate::elf::write_bootstrap(&child, &child_handles, args) {
+        parent.close_cap(handle);
+        return Err(ENOMEM);
+    }
 
-    if crate::thread::try_spawn_in_process(child, "service", entry, parsed.entry, process).is_none()
+    if crate::thread::try_spawn_in_process(child, "service", elf_child_entry, parsed.entry, process)
+        .is_none()
     {
         parent.close_cap(handle);
         return Err(ENOMEM);
@@ -2433,14 +2543,8 @@ fn spawn_elf_with(
 }
 
 /// Entry point for an ELF process. The loader mapped the segments and the
-/// stack before this thread was enqueued; `entry` is the image's `e_entry`.
+/// bootstrap stack before this thread was enqueued; `entry` is `e_entry`.
 extern "C" fn elf_child_entry(entry: usize) -> ! {
-    enter_user(entry, crate::elf::STACK_TOP - 16, 0)
-}
-
-/// Entry point for an ELF process that inherited handles. `rsp` points at the
-/// bootstrap array, so the image reads `[rsp]`, `[rsp + 8]`, ...
-extern "C" fn elf_child_entry_fds(entry: usize) -> ! {
     enter_user(entry, crate::elf::STACK_BOOTSTRAP_BASE, 0)
 }
 
@@ -2582,6 +2686,26 @@ pub extern "C" fn rustprobe(_arg: usize) -> ! {
     run_image(RUST_PROBE_IMAGE, base_handle as usize)
 }
 
+/// Run the Rust shell probe with a seeded base directory.
+///
+/// The directory contains `hello` (from the normal tmpfs seed), the script the
+/// shell reads, and the child ELF its `run` built-in spawns. The shell gets the
+/// directory handle and the script name through the bootstrap ABI, not through
+/// registers.
+pub extern "C" fn shell(_arg: usize) -> ! {
+    let (base, _tmp) = crate::fs::seed();
+    base.add_file(b"boot.sh", SHELL_SCRIPT, false);
+    base.add_file(b"child", RSH_CHILD_IMAGE, false);
+
+    let domain = current_domain();
+    let base = crate::fs::Dir::new(base).expect("shell: base directory");
+    let base = Object::try_arc(|| Object::Dir(Arc::new(base))).expect("shell: base object");
+    let base_handle = domain
+        .install_cap(base, Rights::LOOKUP | Rights::GRANT | Rights::CONTROL)
+        .expect("shell: base handle");
+    run_image(SHELL_PROBE_IMAGE, base_handle as usize)
+}
+
 #[no_mangle]
 extern "C" fn ring3_done() -> ! {
     // The domain and its user pages are freed when this thread is reaped.
@@ -2612,6 +2736,7 @@ extern "C" fn ring3_done() -> ! {
         && name != "elfprobe"
         && name != "execprobe"
         && name != "rustprobe"
+        && name != "shell"
         && !supervised
     {
         assert!(

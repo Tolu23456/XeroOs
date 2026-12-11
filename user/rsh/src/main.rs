@@ -1,0 +1,316 @@
+#![no_std]
+#![no_main]
+
+//! A small script shell for the first Rust userland.
+//!
+//! There is no ring-3 console input yet, so `rsh` takes a script file name or
+//! one command from `argv`. Built-ins:
+//!
+//! ```text
+//! echo <words...>
+//! cat <file...>
+//! run <file> [args...]
+//! ```
+//!
+//! `run` reads a static ELF into a mapped memory object, spawns it with the
+//! shell's directory handle and the requested `argv`, waits, and reports the
+//! exit status. The script buffer is fixed, so a script cannot grow without a
+//! bound.
+
+use libxero::{
+    close, map, memory_create, open, print, println, read, spawn_fds_args, unmap, wait, write,
+    BootInfo, MAX_ARGS,
+};
+
+const O_READ: u64 = 1;
+const SCRIPT_MAX: usize = 2048;
+/// The kernel refuses one file I/O larger than this.
+const IO_CHUNK: usize = 1024;
+const IMAGE_BYTES: usize = 64 * 1024;
+const IMAGE_PAGES: u64 = 16;
+/// A free address between the static image (`0x400000`) and the stack.
+const IMAGE_ADDR: u64 = 0x0100_0000;
+const EMPTY: &[u8] = b"";
+const SCRIPT: &[u8] = b"script";
+
+#[no_mangle]
+pub extern "C" fn xero_main(boot: &BootInfo) -> i32 {
+    let Some(dir) = boot.handle(0) else {
+        let _ = write(b"rsh: no directory handle\n");
+        return 2;
+    };
+    if boot.argc() < 2 {
+        usage();
+        return 2;
+    }
+
+    if boot.arg(1) == Some(SCRIPT) {
+        let Some(name) = boot.arg(2) else {
+            usage();
+            return 2;
+        };
+        return run_script(dir, name);
+    }
+
+    let mut tokens: [&[u8]; MAX_ARGS] = [EMPTY; MAX_ARGS];
+    let mut count = 0;
+    for arg in boot.args().skip(1) {
+        if count == MAX_ARGS {
+            let _ = write(b"rsh: too many arguments\n");
+            return 2;
+        }
+        tokens[count] = arg;
+        count += 1;
+    }
+    dispatch(dir, &tokens[..count])
+}
+
+/// Execute one tokenized command.
+fn dispatch(dir: u64, tokens: &[&[u8]]) -> i32 {
+    let Some(command) = tokens.first() else {
+        return 0;
+    };
+    if *command == b"echo" {
+        echo(&tokens[1..])
+    } else if *command == b"cat" {
+        cat(dir, &tokens[1..])
+    } else if *command == b"run" {
+        run(dir, &tokens[1..])
+    } else {
+        let _ = write(b"rsh: unknown command ");
+        let _ = write(command);
+        let _ = write(b"\n");
+        127
+    }
+}
+
+fn echo(args: &[&[u8]]) -> i32 {
+    // Build one line so concurrent domains cannot interleave a partial word
+    // into the marker the boot test looks for.
+    let mut line = [0u8; 256];
+    let mut len = 0;
+    for (index, arg) in args.iter().enumerate() {
+        if index != 0 {
+            push(&mut line, &mut len, b" ");
+        }
+        push(&mut line, &mut len, arg);
+    }
+    push(&mut line, &mut len, b"\n");
+    let _ = write(&line[..len]);
+    0
+}
+
+/// Append `bytes`, stopping at the end of `line`.
+fn push(line: &mut [u8], len: &mut usize, bytes: &[u8]) {
+    let end = (*len + bytes.len()).min(line.len());
+    let start = *len;
+    if start < end {
+        line[start..end].copy_from_slice(&bytes[..end - start]);
+        *len = end;
+    }
+}
+
+fn cat(dir: u64, args: &[&[u8]]) -> i32 {
+    if args.is_empty() {
+        usage();
+        return 2;
+    }
+    let mut buf = [0u8; 256];
+    for name in args {
+        let file = match open(dir, name, O_READ) {
+            Ok(file) => file,
+            Err(_) => {
+                let _ = write(b"rsh: cat: open failed\n");
+                return 1;
+            }
+        };
+        loop {
+            match read(file, &mut buf) {
+                Ok(0) => break,
+                Ok(count) => {
+                    if write(&buf[..count]).is_err() {
+                        let _ = close(file);
+                        return 1;
+                    }
+                }
+                Err(_) => {
+                    let _ = close(file);
+                    return 1;
+                }
+            }
+        }
+        if close(file).is_err() {
+            return 1;
+        }
+    }
+    0
+}
+
+fn run(dir: u64, args: &[&[u8]]) -> i32 {
+    if args.is_empty() {
+        usage();
+        return 2;
+    }
+    let memory = match memory_create(IMAGE_PAGES) {
+        Ok(memory) => memory,
+        Err(_) => {
+            let _ = write(b"rsh: run: memory\n");
+            return 1;
+        }
+    };
+    if map(memory, IMAGE_ADDR, true, false).is_err() {
+        let _ = close(memory);
+        let _ = write(b"rsh: run: map\n");
+        return 1;
+    }
+
+    // SAFETY: the kernel just mapped `IMAGE_PAGES` writable pages at
+    // `IMAGE_ADDR`, and this program is the only user of that range.
+    let image = unsafe {
+        core::slice::from_raw_parts_mut(IMAGE_ADDR as *mut u8, IMAGE_BYTES)
+    };
+    let file = match open(dir, args[0], O_READ) {
+        Ok(file) => file,
+        Err(_) => {
+            let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
+            let _ = close(memory);
+            let _ = write(b"rsh: run: open failed\n");
+            return 1;
+        }
+    };
+    let mut len = 0;
+    loop {
+        if len == IMAGE_BYTES {
+            break;
+        }
+        let want = core::cmp::min(IMAGE_BYTES - len, IO_CHUNK);
+        match read(file, &mut image[len..len + want]) {
+            Ok(0) => break,
+            Ok(count) => len += count,
+            Err(_) => {
+                let _ = close(file);
+                let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
+                let _ = close(memory);
+                return 1;
+            }
+        }
+    }
+    let _ = close(file);
+
+    if len == 0 {
+        let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
+        let _ = close(memory);
+        let _ = write(b"rsh: run: empty image\n");
+        return 1;
+    }
+
+    let process = match spawn_fds_args(&image[..len], &[dir], args) {
+        Ok(process) => process,
+        Err(code) => {
+            let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
+            let _ = close(memory);
+            print!("rsh: run: spawn failed ({})\n", code);
+            return 1;
+        }
+    };
+    let status = wait(process, 0);
+    let _ = close(process);
+    let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
+    let _ = close(memory);
+    match status {
+        Ok(code) => {
+            println!("rsh: child exit {}", code);
+            if code == 0 {
+                0
+            } else {
+                1
+            }
+        }
+        Err(code) => {
+            print!("rsh: wait failed ({})\n", code);
+            1
+        }
+    }
+}
+
+fn run_script(dir: u64, name: &[u8]) -> i32 {
+    let mut source = [0u8; SCRIPT_MAX];
+    let file = match open(dir, name, O_READ) {
+        Ok(file) => file,
+        Err(_) => {
+            let _ = write(b"rsh: script: open failed\n");
+            return 1;
+        }
+    };
+    let mut len = 0;
+    loop {
+        if len == SCRIPT_MAX {
+            let _ = close(file);
+            let _ = write(b"rsh: script: too long\n");
+            return 1;
+        }
+        let want = core::cmp::min(SCRIPT_MAX - len, IO_CHUNK);
+        match read(file, &mut source[len..len + want]) {
+            Ok(0) => break,
+            Ok(count) => len += count,
+            Err(_) => {
+                let _ = close(file);
+                return 1;
+            }
+        }
+    }
+    let _ = close(file);
+
+    let mut status = 0;
+    for line in source[..len].split(|&byte| byte == b'\n') {
+        let line = trim(line);
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+
+        let mut tokens: [&[u8]; MAX_ARGS] = [EMPTY; MAX_ARGS];
+        let mut count = 0;
+        for token in line.split(|&byte| byte == b' ' || byte == b'\t') {
+            if token.is_empty() {
+                continue;
+            }
+            if count == MAX_ARGS {
+                let _ = write(b"rsh: too many arguments\n");
+                status = 2;
+                break;
+            }
+            tokens[count] = token;
+            count += 1;
+        }
+        if count == 0 {
+            continue;
+        }
+        let code = dispatch(dir, &tokens[..count]);
+        if code != 0 {
+            status = code;
+        }
+    }
+    status
+}
+
+fn trim(mut line: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = line {
+        if first.is_ascii_whitespace() {
+            line = rest;
+        } else {
+            break;
+        }
+    }
+    while let [rest @ .., last] = line {
+        if last.is_ascii_whitespace() {
+            line = rest;
+        } else {
+            break;
+        }
+    }
+    line
+}
+
+fn usage() {
+    let _ = write(b"rsh: usage: rsh script <file> | echo <words> | cat <file> | run <file> [args]\n");
+}

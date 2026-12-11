@@ -33,6 +33,7 @@ _start:
     lea rdi, [rip + elf_image]
     mov esi, elf_image_end - elf_image
     xor edx, edx                /* caller's job */
+    xor r10d, r10d              /* no argument block */
     mov eax, 40                 /* SYS_SPAWN_ELF */
     syscall
     test rax, rax
@@ -58,6 +59,7 @@ _start:
     lea rdi, [rip + elf_image]
     mov esi, 16
     xor edx, edx
+    xor r10d, r10d
     mov eax, 40
     syscall
     cmp rax, -2                 /* EINVAL */
@@ -67,6 +69,7 @@ _start:
     lea rdi, [rip + garbage]
     mov esi, garbage_end - garbage
     xor edx, edx
+    xor r10d, r10d
     mov eax, 40
     syscall
     cmp rax, -2
@@ -76,6 +79,7 @@ _start:
     lea rdi, [rip + wx_elf_image]
     mov esi, wx_elf_image_end - wx_elf_image
     xor edx, edx
+    xor r10d, r10d
     mov eax, 40
     syscall
     cmp rax, -4                 /* EACCES */

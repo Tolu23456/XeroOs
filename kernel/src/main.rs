@@ -394,6 +394,15 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     );
     thread::spawn_in(rust_domain, "rustprobe", sys::rustprobe, 0);
 
+    // Scripted shell: a Rust `rsh` runs a seeded script, spawns a child with
+    // arguments, waits, and reports its exit. There is no console input yet,
+    // so the script stands in for typed commands.
+    let shell_domain = Arc::new(
+        domain::Domain::with_address_space(20, "shell", 64, 128)
+            .expect("shell: address space"),
+    );
+    thread::spawn_in(shell_domain, "shell", sys::shell, 0);
+
     // Two domains share one endpoint through different capabilities: the
     // server gets RECV, the client gets SEND. Neither can do the other's job.
     let endpoint = cap::Object::try_arc(|| {

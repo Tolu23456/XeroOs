@@ -20,15 +20,20 @@
 //! non-negative value is success and a negative value is the kernel errno
 //! (for example [`EBADF`]). No wrapper panics on a programmer or user error.
 //!
-//! # Bootstrap handles
+//! # Bootstrap ABI
 //!
-//! `SYS_SPAWN_FDS` and `SYS_EXEC` place an inherited handle array at the top of
-//! the initial stack, with the first handle at `[rsp]`. `_start` reads that
-//! first word and passes it to the program as `xero_main`'s argument. A plain
-//! `SYS_SPAWN_ELF` child sees zero because its fresh stack is zeroed. This
-//! crate deliberately does not define a wider argument ABI; a program that
-//! expects several handles must agree with its spawner on the layout, exactly
-//! as the assembly probes already do.
+//! Every ELF child, whether created by `SYS_SPAWN_ELF`, `SYS_SPAWN_FDS`, or
+//! `SYS_EXEC`, starts with `rsp` at a fixed bootstrap area near the top of its
+//! stack. The first five words are a header: magic, `argc`, `argv`, `envp`, and
+//! the inherited handle count. The handle numbers follow the header at
+//! [`HANDLES_OFFSET`]; `argv` points at a NUL-terminated pointer array and the
+//! NUL-terminated strings. `envp` is zero until an environment ABI exists.
+//!
+//! [`BootInfo`] wraps that area. [`BootInfo::args`] iterates `argv`,
+//! [`BootInfo::handles`] reads the inherited handles, and [`BootInfo::arg`]
+//! returns one argument. A program that only needs its first handle can call
+//! `boot.handle(0)`. The old layout, where `[rsp]` was the first handle, is
+//! gone.
 
 #![no_std]
 
@@ -40,6 +45,7 @@ pub mod sys {
     pub const EXIT: u64 = 1;
     pub const WRITE: u64 = 2;
     pub const CLOSE: u64 = 6;
+    pub const MEMORY_CREATE: u64 = 8;
     pub const MAP: u64 = 9;
     pub const UNMAP: u64 = 10;
     pub const NAMESPACE_CREATE: u64 = 11;
@@ -64,6 +70,166 @@ pub const EBADF: i64 = -3;
 pub const EACCES: i64 = -4;
 pub const ENOMEM: i64 = -5;
 pub const ETIMEDOUT: i64 = -6;
+
+/// Bootstrap layout shared with `kernel/src/elf.rs`.
+pub const BOOTSTRAP_MAGIC: u64 = u64::from_le_bytes(*b"xeroboot");
+pub const BOOTSTRAP_BYTES: usize = 2048;
+pub const BOOTSTRAP_HEADER_WORDS: usize = 5;
+pub const HANDLES_OFFSET: usize = BOOTSTRAP_HEADER_WORDS * 8;
+pub const MAX_ARGS: usize = 8;
+pub const MAX_ARG_BYTES: usize = 128;
+
+/// The kernel-written header at the top of a fresh stack.
+///
+/// Constructed by `_start` from the incoming `rsp`. All reads are bounds-checked
+/// against the fixed bootstrap area; a malformed pointer yields `None` instead
+/// of a fault.
+#[repr(C)]
+pub struct BootInfo {
+    base: usize,
+}
+
+impl BootInfo {
+    /// Read one 64-bit header word.
+    fn word(&self, index: usize) -> u64 {
+        // SAFETY: `_start` receives `rsp` inside the mapped bootstrap page, and
+        // index is at most four. The kernel wrote the words before entry.
+        unsafe { core::ptr::read_unaligned((self.base as *const u64).add(index)) }
+    }
+
+    /// Whether the kernel's bootstrap magic is present.
+    pub fn valid(&self) -> bool {
+        self.word(0) == BOOTSTRAP_MAGIC
+    }
+
+    /// Number of arguments, including `argv[0]`.
+    pub fn argc(&self) -> usize {
+        self.word(1) as usize
+    }
+
+    /// Number of inherited handles.
+    pub fn handle_count(&self) -> usize {
+        self.word(4) as usize
+    }
+
+    /// One inherited handle by position.
+    pub fn handle(&self, index: usize) -> Option<u64> {
+        self.handles().get(index).copied()
+    }
+
+    /// The inherited handle array, clamped to the bootstrap area.
+    pub fn handles(&self) -> &[u64] {
+        let room = (BOOTSTRAP_BYTES - HANDLES_OFFSET) / 8;
+        let count = self.handle_count().min(room);
+        // SAFETY: the handle array starts at `base + HANDLES_OFFSET` and the
+        // kernel wrote `count` words there before entry; `count` is clamped to
+        // the bytes that remain in the fixed area.
+        unsafe {
+            core::slice::from_raw_parts((self.base + HANDLES_OFFSET) as *const u64, count)
+        }
+    }
+
+    /// One argument by position, or `None` when the index is out of range or
+    /// the header's `argv` does not point inside the bootstrap area.
+    pub fn arg(&self, index: usize) -> Option<&[u8]> {
+        if index >= self.argc() {
+            return None;
+        }
+        let argv = self.word(2) as usize;
+        let end = self.base.checked_add(BOOTSTRAP_BYTES)?;
+        if argv < self.base || argv >= end {
+            return None;
+        }
+        let slot = argv.checked_add(index.checked_mul(8)?)?;
+        if slot.checked_add(8)? > end {
+            return None;
+        }
+        // SAFETY: `slot` is 8 bytes inside the mapped bootstrap area and was
+        // written by the kernel before entry.
+        let pointer = unsafe { core::ptr::read_unaligned(slot as *const u64) };
+        self.cstr(pointer as usize)
+    }
+
+    /// Iterate the arguments.
+    pub fn args(&self) -> Args<'_> {
+        Args {
+            info: self,
+            index: 0,
+        }
+    }
+
+    /// No environment ABI exists yet, so the environment is empty.
+    pub fn env(&self) -> core::iter::Empty<&[u8]> {
+        core::iter::empty()
+    }
+
+    /// Decode a NUL-terminated string that must lie inside the bootstrap area.
+    fn cstr(&self, pointer: usize) -> Option<&[u8]> {
+        let end = self.base.checked_add(BOOTSTRAP_BYTES)?;
+        if pointer < self.base || pointer >= end {
+            return None;
+        }
+        let mut len = 0;
+        while pointer + len < end {
+            // SAFETY: `pointer + len` is inside the mapped bootstrap area.
+            let byte = unsafe { *((pointer as *const u8).add(len)) };
+            if byte == 0 {
+                // SAFETY: the loop found the terminator inside the area.
+                return Some(unsafe { core::slice::from_raw_parts(pointer as *const u8, len) });
+            }
+            len += 1;
+        }
+        None
+    }
+}
+
+/// Iterator over [`BootInfo::args`].
+pub struct Args<'a> {
+    info: &'a BootInfo,
+    index: usize,
+}
+
+impl<'a> Iterator for Args<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let arg = self.info.arg(self.index)?;
+        self.index += 1;
+        Some(arg)
+    }
+}
+
+/// A stack-built argument block for the `*_args` syscalls.
+///
+/// The block is `count` followed by `(pointer, length)` pairs. It borrows each
+/// argument only for the duration of the syscall; the kernel copies every
+/// string before it creates a child.
+pub struct ArgBlock {
+    words: [u64; 1 + MAX_ARGS * 2],
+}
+
+impl ArgBlock {
+    /// Build a block from argument slices.
+    pub fn new(args: &[&[u8]]) -> Result<Self> {
+        if args.len() > MAX_ARGS {
+            return Err(EINVAL);
+        }
+        let mut words = [0u64; 1 + MAX_ARGS * 2];
+        words[0] = args.len() as u64;
+        for (index, arg) in args.iter().enumerate() {
+            if arg.len() > MAX_ARG_BYTES || arg.contains(&0) {
+                return Err(EINVAL);
+            }
+            words[1 + index * 2] = arg.as_ptr() as u64;
+            words[2 + index * 2] = arg.len() as u64;
+        }
+        Ok(Self { words })
+    }
+
+    fn address(&self) -> u64 {
+        self.words.as_ptr() as u64
+    }
+}
 
 /// A successful result is a non-negative `u64`; a failure is a kernel errno.
 pub type Result<T> = core::result::Result<T, i64>;
@@ -206,22 +372,36 @@ pub fn close(handle: u64) -> Result<()> {
 
 /// Load a static ELF64 executable into a fresh process.
 pub fn spawn_elf(image: &[u8]) -> Result<u64> {
+    spawn_elf_args(image, &[])
+}
+
+/// Load a static ELF64 executable with arguments.
+pub fn spawn_elf_args(image: &[u8], args: &[&[u8]]) -> Result<u64> {
+    let block = ArgBlock::new(args)?;
     let (ptr, len) = ptr_len(image);
-    // SAFETY: `image` is a live byte slice for `len`.
-    result(unsafe { syscall3(sys::SPAWN_ELF, ptr, len, 0) })
+    // SAFETY: `image` is a live byte slice for `len`, and `block` is live for
+    // the duration of the syscall.
+    result(unsafe { syscall6(sys::SPAWN_ELF, ptr, len, 0, block.address(), 0, 0) })
 }
 
 /// Load a static ELF64 executable and clone `handles` into its table.
 ///
-/// The kernel accepts at most eight handles. The child finds them at the base
-/// of its initial stack, as described in the crate documentation.
+/// The kernel accepts at most eight handles. The child finds them after the
+/// bootstrap header at [`HANDLES_OFFSET`].
 pub fn spawn_fds(image: &[u8], handles: &[u64]) -> Result<u64> {
+    spawn_fds_args(image, handles, &[])
+}
+
+/// As [`spawn_fds`], with arguments.
+pub fn spawn_fds_args(image: &[u8], handles: &[u64], args: &[&[u8]]) -> Result<u64> {
     const MAX_INHERIT: usize = 8;
     if handles.len() > MAX_INHERIT {
         return Err(EINVAL);
     }
+    let block = ArgBlock::new(args)?;
     let (ptr, len) = ptr_len(image);
-    // SAFETY: `image` and `handles` are live slices for their lengths.
+    // SAFETY: `image` and `handles` are live slices for their lengths, and
+    // `block` is live through the call.
     result(unsafe {
         syscall6(
             sys::SPAWN_FDS,
@@ -230,7 +410,7 @@ pub fn spawn_fds(image: &[u8], handles: &[u64]) -> Result<u64> {
             0,
             handles.as_ptr() as u64,
             handles.len() as u64,
-            0,
+            block.address(),
         )
     })
 }
@@ -238,9 +418,16 @@ pub fn spawn_fds(image: &[u8], handles: &[u64]) -> Result<u64> {
 /// Replace this process's image with `image`. On success it never returns; on
 /// failure the caller keeps running with `Err`.
 pub fn exec(image: &[u8]) -> Result<()> {
+    exec_args(image, &[])
+}
+
+/// As [`exec`], with arguments that replace the current `argv`.
+pub fn exec_args(image: &[u8], args: &[&[u8]]) -> Result<()> {
+    let block = ArgBlock::new(args)?;
     let (ptr, len) = ptr_len(image);
-    // SAFETY: `image` is a live byte slice for `len`.
-    result(unsafe { syscall2(sys::EXEC, ptr, len) }).map(|_| ())
+    // SAFETY: `image` is a live byte slice for `len`, and `block` is live
+    // through the call.
+    result(unsafe { syscall3(sys::EXEC, ptr, len, block.address()) }).map(|_| ())
 }
 
 /// Wait for a process handle and return its exit status.
@@ -276,6 +463,12 @@ pub fn lookup(namespace: u64, name: &[u8]) -> Result<u64> {
     let (ptr, len) = ptr_len(name);
     // SAFETY: `name` is a live byte slice for `len`.
     result(unsafe { syscall3(sys::LOOKUP, namespace, ptr, len) })
+}
+
+/// Create a zeroed memory object of `pages` pages and return its handle.
+pub fn memory_create(pages: u64) -> Result<u64> {
+    // SAFETY: a page count is a plain value; the kernel validates it.
+    result(unsafe { syscall1(sys::MEMORY_CREATE, pages) })
 }
 
 /// Map a memory-object handle at `address`.
@@ -332,18 +525,18 @@ macro_rules! println {
 
 // The program entry point, provided by the user crate.
 extern "C" {
-    fn xero_main(first_handle: u64) -> i32;
+    fn xero_main(boot: &BootInfo) -> i32;
 }
 
-// `_start` shim. The kernel enters with an unknown stack alignment and, for an
-// fd-inheriting spawn, a handle at `[rsp]`. Read the word, align the stack for
-// the SysV call, and enter Rust.
+// `_start` shim. The kernel enters with an unknown stack alignment and `rsp`
+// pointing at the bootstrap header. Pass the header address to Rust, then
+// align the stack for the SysV call.
 core::arch::global_asm!(
     ".section .text",
     ".global _start",
     ".type _start, @function",
     "_start:",
-    "    mov rdi, qword ptr [rsp]",
+    "    mov rdi, rsp",
     "    and rsp, -16",
     "    call xero_start",
     "    ud2",
@@ -351,10 +544,13 @@ core::arch::global_asm!(
 );
 
 #[no_mangle]
-extern "C" fn xero_start(first_handle: u64) -> ! {
+extern "C" fn xero_start(bootstrap: u64) -> ! {
+    let info = BootInfo {
+        base: bootstrap as usize,
+    };
     // SAFETY: `xero_main` is supplied by the linked user crate and follows the
     // declared C ABI.
-    let status = unsafe { xero_main(first_handle) };
+    let status = unsafe { xero_main(&info) };
     exit(status)
 }
 
