@@ -35,9 +35,9 @@ shared `MemoryObject` containing request and reply rings. The endpoint remains
 the control plane because the current IPC queue is bounded to eight four-word
 messages. Shared memory is the data plane because M6 already proves a shared
 ring with a small endpoint notification. Slots use a fixed 64-byte little-endian
-header, 4 KiB maximum slot size, eight request slots, eight reply slots, and a
-64 KiB initial per-client object. The protocol has no pointers, timestamps, or
-host paths.
+header, 4 KiB maximum slot size, eight request slots, eight reply slots, and
+64 KiB of slot space plus a 4 KiB control page; the initial object is 68 KiB.
+The protocol has no pointers, timestamps, or host paths.
 
 The header carries magic/version, kind, operation, flags, status, epoch,
 request ID, opaque token, two arguments, payload length, and path length.

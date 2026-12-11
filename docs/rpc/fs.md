@@ -70,13 +70,15 @@ wake, and a server may send one notification for several completed slots.
 
 ### Shared-memory layout and bounds
 
-The initial negotiated ring is one `MemoryObject` of 16 pages (64 KiB): a
+The initial negotiated ring is one `MemoryObject` of 17 pages (68 KiB): a
 32-byte ring control area followed by two eight-slot rings. Every slot is 4096
 bytes and starts at an 8-byte boundary. There are eight request slots and eight
 reply slots; a slot is not reused until its owner observes the matching reply
 or cancellation. The maximum single message, including its header, is 4096
-bytes. A future negotiation may choose a larger object, but it must not exceed
-64 slots or 256 KiB per client without a new protocol version.
+bytes. The extra page is what makes the 32-byte control area fit: eight request
+slots and eight reply slots alone consume exactly 64 KiB. A future negotiation
+may choose a larger object, but it must not exceed 64 slots or 256 KiB of slot
+space plus the control area without a new protocol version.
 
 The control area contains little-endian `u32` producer and consumer cursors for
 each ring, a negotiated slot count, and the mount epoch. Cursors use monotonic
