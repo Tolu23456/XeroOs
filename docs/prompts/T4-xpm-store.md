@@ -33,6 +33,10 @@ This is not a capability system. The kernel enforces capabilities; this tool
 only manipulates files on the host. Say that plainly in the ADR and do not
 claim otherwise.
 
+Do **not** start the ring-3 filesystem server or the mount/attach ABI here.
+T2 leaves that decision to the owner, and implementing it would touch reserved
+kernel files and the fixed syscall boundary. T4 is host-only.
+
 ## Owned paths
 
 Touch nothing outside this list:
