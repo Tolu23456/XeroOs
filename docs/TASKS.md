@@ -19,15 +19,16 @@ Rules:
 |----|-------|-----------|-------------|--------------|
 | T1 | `xpm` bundle format and host CLI | M9/M10 packaging | `tools/xpm/**`, `docs/adr/0044-package-bundles.md`, `docs/packaging.md` | merged in `c15e0d6` |
 | T2 | Filesystem server RPC protocol | M9 | `docs/adr/0050-fs-server-rpc.md`, `docs/rpc/fs.md` | merged in `33bc826` |
-| T3 | Linux ABI coverage map | M10/M11 | `docs/linux-abi.md`, `docs/adr/0051-linux-personality.md` | docs only |
+| T3 | Linux ABI coverage map | M10/M11 | `docs/linux-abi.md`, `docs/adr/0051-linux-personality.md` | deferred by owner (M11 out of scope for now) |
+| T4 | `xpm` content-addressed store and generations | M9 packaging | `tools/xpm/**`, `docs/adr/0052-xpm-store.md`, `docs/packaging.md` | `cd tools/xpm && cargo test --offline` |
 
-T1 and T2 are complete; see the merged commits. T3 is the recommended next
-handoff if M11 stays in scope. Otherwise the next parallel slice is the host
-side of the M9 package store under `tools/xpm`, which now has a protocol for
-identity, rename, and enumeration to build against.
+T1 and T2 are complete; see the merged commits. T3 is deferred by the owner
+because M11 is out of scope for now. T4 is the recommended next handoff: the
+T2 protocol now defines the identity, atomic rename, enumeration, and
+reachability rules the store needs, and the work stays entirely on the host.
 
-The three tasks do not overlap each other or the kernel. T1 is the recommended
-first handoff because it is real code and needs no QEMU.
+The tasks do not overlap each other or the kernel. T1 and T2 are complete; T4
+is the open handoff, and T3 stays deferred until M11 is scheduled.
 
 ## T1 — `xpm` bundle format and host CLI
 
@@ -159,6 +160,44 @@ so M11 has a scope instead of a surprise.
   syscall in scope.
 
 Do not copy Linux source. Cite behaviour, not implementation.
+
+## T4 — `xpm` content-addressed store and generations
+
+Paste-ready prompt: [`prompts/T4-xpm-store.md`](prompts/T4-xpm-store.md).
+
+Host-side code, not kernel code. Extend `xpm` so a verified bundle can be
+imported into an immutable content-addressed store, activated by name, rolled
+back, exported, and garbage-collected. This is the host model of the M9 package
+store; it does not claim kernel or capability enforcement.
+
+**Owned paths:** `tools/xpm/**`, `docs/adr/0052-xpm-store.md`,
+`docs/packaging.md`.
+
+**Must specify and implement**
+
+- A store layout: object blobs keyed by SHA-256, immutable bundle records,
+  name/version mappings, and active/previous generation pointers.
+- `xpm store init`, `import`, `list`, `info`, `activate`, `rollback`, `export`,
+  `gc`, and `verify`, with stable exit codes.
+- Atomic publication with a temporary file in the same directory plus
+  `rename`; no symlinks, no install hooks, no scripts.
+- Import verifies the bundle first and never overwrites an object whose bytes
+  do not match its hash. A duplicate version mapped to a different root is
+  refused.
+- Activation is a pointer switch, not a file copy; rollback restores the
+  previous generation. Export materializes only the active generation.
+- GC marks every imported version, the active root, and the rollback root, then
+  removes unreachable objects and bundle records. It refuses to sweep when the
+  metadata is inconsistent.
+- Reject unsafe package names and versions as single path components. The
+  current T1 manifest parser does not validate them, which would let a store
+  path escape; fix that parser as part of this task.
+- Tests for round trip, rollback, GC reachability, corruption, duplicate
+  version, traversal names, and atomic no-op failure.
+
+**Out of scope:** signatures, compression, network fetch, Linux package
+formats, distro rootfs/jails, running any payload, kernel changes, new
+syscalls, and capability claims.
 
 ## Owner-only work
 
