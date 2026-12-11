@@ -599,6 +599,50 @@ the console control/multiport queues.
 - **Deferred:** `PT_INTERP`/`ld.so`, PIE and relocations, `PT_GNU_STACK`,
   program arguments, and file-backed demand paging. See ADR-0040.
 
+## Exec and inherited handles (M10 B2/B3, ADR-0041)
+
+- **`SYS_EXEC` (41):** `rdi` is the image pointer and `rsi` the byte length.
+  The image is copied into a bounded kernel buffer and parsed by the same
+  `elf::parse` used by spawn. The calling process keeps its domain, job, and
+  entire handle table; only the private image regions change. Old regions are
+  detached (PTEs cleared, frames retained) before the new image is mapped so a
+  refusal can restore them. On success the old frames are freed and the return
+  frame is rewritten to resume at the new `e_entry` with a fresh two-page NX
+  stack and no inherited general registers.
+- **Rollback:** `EINVAL` (malformed image or a segment/stack collision with a
+  surviving shared mapping) and `EACCES` come before any detach. If mapping the
+  replacement or writing its bootstrap fails, the partial new regions are
+  released, the detached old frames are remapped, and the syscall returns
+  `ENOMEM` with the old image still runnable.
+- **Bootstrap array:** a fresh stack reserves the top 512 bytes. `rsp` points at
+  the first entry, so `[rsp + 0]`, `[rsp + 8]`, ... are handle numbers in table
+  order (exec) or in the parent's list order (spawn-fds). There is no count
+  word; the spawner and image agree on the list.
+- **`SYS_SPAWN_FDS` (42):** `rdi`/`rsi` image, `rdx` job handle (0 selects the
+  caller's job), `r10` handle-array pointer, `r8` count in `0..=8`. Every handle
+  is resolved with `Rights::GRANT` before the child is created and cloned with
+  `Cap::clone` in list order, preserving rights and the shared revocation cell
+  (no fresh lineage). A bad or ungrantable handle returns `EBADF`/`EACCES` and
+  creates no child, no process handle, and no partial child table.
+- **Frame accounting:** `Domain::detach_regions`/`restore_regions`/
+  `release_detached` move frames without dropping them until a successful exec.
+  `Domain::owned_frames` (region frames plus page tables) and
+  `Domain::accounting_balanced` prove `charged() == owned_frames()` after exec;
+  the monitor only reports success when the old image released frames and the
+  charge did not grow.
+- **Proof:** the ring-3 `execprobe` spawns `fds_child` with two descriptions,
+  checks the child read and write, the shared offset and a fresh descriptor's
+  independent offset, `EACCES` for an attenuated handle without `GRANT`, and
+  `EACCES` for a writable-executable exec image while the caller keeps running;
+  it then execs `exec_elf`, which opens `hello` through the inherited directory
+  handle and prints `xero: exec ok`. Monitor lines:
+  `fds    : ok (child reads, parent sees write)` and
+  `exec   : ok (image replaced, handles kept)`.
+- **Not implemented:** `SYS_FORK`. Implicit authority duplication would copy the
+  address space and every handle without an explicit grant; the handle list plus
+  exec covers the shell use case. Also deferred: `argv`/`envp`, close-on-exec,
+  and descriptor renumbering. See ADR-0041.
+
 ## Jobs, budgets, and kill (ADR-0038)
 
 - **Attribution:** every `Domain` is constructed with exactly one `Arc<Job>`,

@@ -83,7 +83,12 @@ copies the file bytes, zeroes the `.bss` tail, and starts the child at
 `e_entry`. A writable-executable segment is refused with `EACCES` before any
 frame is allocated, and malformed headers are refused with `EINVAL`. The
 ring-3 probe runs a real linked binary, requires status 0 and a zeroed BSS, and
-proves both refusals. See ADR-0040.
+proves both refusals. `SYS_EXEC` (41) replaces that image in place while keeping
+the domain, job, and handle table, with a pre-detach parse and frame-preserving
+rollback; `SYS_SPAWN_FDS` (42) passes an explicit, `GRANT`-checked list of
+descriptions to a child, which finds them in a bootstrap array on its initial
+stack. The ring-3 `execprobe` proves both, and `SYS_FORK` is deliberately
+absent so authority is never duplicated implicitly. See ADR-0040 and ADR-0041.
 
 M8 is complete with interrupt routing: device vectors are delivered to an
 `IrqLine`, `SYS_IRQ_WAIT` blocks a driver on the line, and the I/O APIC is mapped

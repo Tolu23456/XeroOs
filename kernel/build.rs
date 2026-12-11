@@ -34,6 +34,16 @@ fn main() {
     let hello_bytes = fs::read(&hello).expect("read hello ELF");
     fs::write(&wx, mark_segment_writable(&hello_bytes)).expect("failed to write the W^X ELF");
 
+    // Exec and inherited handles need two more real ELF64 programs. The child
+    // reads the file descriptions the loader puts on its stack; the exec payload
+    // reopens a file through the directory handle that survived the exec.
+    let child = link_user_elf(&cc, &manifest, &out, "fds_child", &[]);
+    let exec = link_user_elf(&cc, &manifest, &out, "exec_elf", &[]);
+    let exec_wx = out.join("exec_elf_wx.elf");
+    let exec_bytes = fs::read(&exec).expect("read exec ELF");
+    fs::write(&exec_wx, mark_segment_writable(&exec_bytes))
+        .expect("failed to write the W^X exec ELF");
+
     for name in [
         "init",
         "ipc_server",
@@ -48,6 +58,7 @@ fn main() {
         "jobs",
         "files",
         "elfprobe",
+        "execprobe",
     ] {
         let extra = match name {
             "jobs" => vec![
@@ -57,6 +68,11 @@ fn main() {
             "elfprobe" => vec![
                 format!("-DELF_BIN=\"{}\"", hello.display()),
                 format!("-DWX_ELF_BIN=\"{}\"", wx.display()),
+            ],
+            "execprobe" => vec![
+                format!("-DCHILD_ELF=\"{}\"", child.display()),
+                format!("-DEXEC_ELF=\"{}\"", exec.display()),
+                format!("-DWX_EXEC_ELF=\"{}\"", exec_wx.display()),
             ],
             _ => Vec::new(),
         };
@@ -152,6 +168,9 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/files.S");
     println!("cargo:rerun-if-changed=../user/hello_elf.S");
     println!("cargo:rerun-if-changed=../user/elfprobe.S");
+    println!("cargo:rerun-if-changed=../user/fds_child.S");
+    println!("cargo:rerun-if-changed=../user/exec_elf.S");
+    println!("cargo:rerun-if-changed=../user/execprobe.S");
     println!("cargo:rerun-if-changed=kernel.ld");
 }
 
