@@ -644,6 +644,19 @@ pub fn self_test() {
     assert!(!bomb.budget().reserve_frame(), "job: frame ceiling");
     bomb.budget().release_frames(8);
 
+    // A child job gets its own tmpfs share; spending one does not charge the
+    // parent or a sibling.
+    let bomb_fs = bomb.budget().fs_quota();
+    assert!(bomb_fs.reserve(1024), "job: storage share");
+    assert_eq!(bomb_fs.used(), 1024, "job: storage charged");
+    assert_eq!(
+        root.budget().fs_quota().used(),
+        0,
+        "job: storage not charged to parent"
+    );
+    bomb_fs.release(1024);
+    assert_eq!(bomb_fs.used(), 0, "job: storage refunded");
+
     // Granted child ceilings reserve aggregate capacity, including nested
     // grants, rather than copying the parent's remaining counters.
     let aggregate = root
