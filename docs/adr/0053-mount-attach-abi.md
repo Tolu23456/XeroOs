@@ -1,13 +1,16 @@
 # ADR-0053: Filesystem mount and attach ABI
 
-- **Status:** proposed; no ABI change
+- **Status:** accepted for M9 implementation (owner decision, 2026-12-12);
+  syscalls 35 and 36 are assigned, implementation pending
 - **Date:** 2026-12-11
+- **Supersedes:** the single 17-page bidirectional ring in ADR-0050 for
+  server-backed mounts; see the ring decision below
 
 ## Context
 
 M9 currently exposes a bounded kernel tmpfs through `Dir` and `File` capabilities. Syscalls 25–30 resolve paths and operate on kernel `fs::Dir`/`fs::File` objects. ADR-0050 describes a future ring-3 filesystem server per mount, but the current kernel has no operation that constructs a server-backed `Dir`, binds a mount epoch to it, or creates a per-client transport attachment.
 
-This ADR proposes that control boundary. It does not add a syscall, reserve a number, implement a server, or change current behavior. Proposed numbers 35 and 36 are unimplemented. The implemented syscall ABI remains 0–30 and 40–42.
+This ADR fixes that control boundary. It assigns syscall numbers 35 and 36 but does not implement them, the server, or the proxy in this record. The implemented syscall ABI remains 0–30 and 40–42 until the kernel slice lands. Numbers 31–34 remain separate proposals for `RENAME`, `STAT`, `ENUMERATE`, and `SYNC`; this decision does not assign them.
 
 ## Current kernel boundary
 
@@ -23,13 +26,13 @@ Endpoints carry four `u64` words and at most one transferred capability per mess
 
 ## Options considered
 
-### A. Two explicit mount and attach calls — recommended
+### A. Two explicit mount and attach calls — selected
 
 Add one supervisor-facing call for mount creation/restart and one call for client attachment. They create kernel-recognized proxy objects; clients continue to use the existing file syscalls. Existing endpoints, memory objects, capability transfer, namespaces, and attenuation remain the transport and authority building blocks.
 
 **Advantages:** mount creation and attachment are explicit. The kernel can validate caller rights, retain mount/epoch state, and reject stale requests before dispatch. The server receives only its control endpoint and per-attachment transport capabilities.
 
-**Costs:** two proposed syscall entries, a boot-issued mount-manager capability, a proxy backend in the existing file syscalls, and descendant-revocation support are required.
+**Costs:** two syscall entries (35 and 36), a boot-issued mount-manager capability, a proxy backend in the existing file syscalls, and descendant-revocation support are required.
 
 ### B. IPC and namespaces only — rejected for transparent filesystem syscalls
 
@@ -43,11 +46,11 @@ One `SYS_FS_MOUNT` could multiplex create, restart, and attach operations. That 
 
 Making `SYS_OPEN` recognize a special endpoint, treating a namespace name as a mount instruction, or hiding installation inside `SYS_BIND` would conflate path access, namespace updates, and privileged server setup. Current calls carry neither mount-manager authority nor server/epoch arguments.
 
-## Recommendation: proposed calls 35 and 36
+## Decision: calls 35 and 36
 
-Use Option A, subject to owner approval. Numbers 31–34 remain ADR-0050 proposals for `RENAME`, `STAT`, `ENUMERATE`, and `SYNC`. Proposed numbers 35 and 36 follow those filesystem proposals and do not conflict with implemented calls 40–42. None is reserved or implemented by this ADR.
+Use Option A. Numbers 31–34 remain ADR-0050 proposals for `RENAME`, `STAT`, `ENUMERATE`, and `SYNC`; this decision does not assign them. Numbers 35 and 36 are assigned here and do not conflict with implemented calls 40–42. They are not implemented by this record; the kernel slice that adds them is the implementation step.
 
-### Proposed `SYS_FS_MOUNT` (35)
+### `SYS_FS_MOUNT` (35)
 
 Arguments use the standard x86-64 syscall registers. `rdi` is the operation. `rsi` is a manager handle. For `RESTART`, `rdx` is the current mount-root `Dir`. `r10` is the server `Process` handle. `r8` is a temporary bootstrap `Endpoint` shared with the server. `r9` is a timeout in milliseconds, bounded to 1–60000. The call returns a fresh server-backed root `Dir` handle or a negative error.
 
@@ -60,11 +63,11 @@ Arguments use the standard x86-64 syscall registers. `rdi` is the operation. `rs
 
 The supervisor starts the server with a temporary bootstrap endpoint using existing process/IPC setup. The server waits on it. `SYS_FS_MOUNT` creates a separate mount control endpoint and sends the server an attenuated endpoint capability with `SEND|RECV` but no `GRANT`. The four-word `MOUNT_INIT` message contains `(tag, mount_id, proposed_epoch, protocol_version)`. The reply is `MOUNT_READY(tag, mount_id, epoch, root_token)`. The kernel publishes no mount until it validates the matching reply. The bootstrap endpoint lineage is revoked after setup, so the temporary channel cannot be retained as lasting mount authority.
 
-The current `SYS_SEND_CAP` and `SYS_SPAWN_FDS` preserve transferred rights; they cannot directly deliver a `GRANT` capability with `GRANT` stripped. The mount setup therefore requires a kernel-internal attenuated-transfer helper that applies target rights before queueing/installing the cap. It reuses endpoint queues and capability installation but does not alter the public transfer syscalls. If the owner rejects that helper, the bootstrap rights and delegation risk must be resolved before implementation; do not claim current syscalls can attenuate during transfer.
+The current `SYS_SEND_CAP` and `SYS_SPAWN_FDS` preserve transferred rights; they cannot directly deliver a `GRANT` capability with `GRANT` stripped. Mount setup therefore uses a kernel-internal attenuated-transfer helper that applies target rights before queueing/installing the cap. It reuses endpoint queues and capability installation but does not alter the public transfer syscalls. The helper is approved for mount and attachment setup only; no public syscall gains an attenuation argument.
 
 For restart, the replacement must be ready before the epoch changes. A failed handshake leaves the old published mount and epoch unchanged. If its old server has exited, operations fail promptly with `EIO` until a replacement succeeds. After successful publication, old proxies return `ESTALE`. The supervisor binds the fresh root under the intended namespace name. No global root is installed.
 
-### Proposed `SYS_FS_ATTACH` (36)
+### `SYS_FS_ATTACH` (36)
 
 `rdi` is a live server-backed `Dir` with `LOOKUP`; `rsi` is a timeout in milliseconds bounded to 1–60000. The call creates a bounded attachment for the current capability holder and returns an attached proxy `Dir`. It accepts no user-chosen mount ID, server token, endpoint, memory object, or rights mask.
 
@@ -72,7 +75,7 @@ For each attachment, the kernel creates two directionally restricted shared-memo
 
 The control handshake uses four-word messages: `ATTACH_INIT(tag, attachment_id, mount_id, epoch)` and `ATTACH_PARENT(tag, parent_token, requested_fs_rights, reserved)`. The rights field carries only filesystem operation rights, never `GRANT` or generic `CONTROL`. The three capability messages carry the same fresh attachment ID: request ring, reply ring, and lifetime endpoint. One capability per message matches the current endpoint message format. The server receives `MAP|READ` for the request ring, `MAP|READ|WRITE` for the reply ring, and `SEND|RECV` for the endpoint. None includes `GRANT` or mount-manager authority. It uses the attachment ID as the opaque client token for this channel. `ATTACH_READY(tag, attachment_id, mount_id, epoch)` acknowledges it. The kernel retains each attachment's revocation state and enough authority to revoke both memory-object lineages, so server mappings can be pruned on detach. As with mount setup, a kernel-internal attenuated-transfer helper is required; current `SYS_SEND_CAP` cannot strip `GRANT` from a transferred cap.
 
-The kernel serializes control handshakes per mount, validates the acknowledgement, and installs the attached `Dir` only after success. If a transfer or acknowledgement fails, the kernel sends a best-effort abort and returns `ENOMEM`, `EIO`, or `ETIMEDOUT`; it never publishes a half-attached proxy. Attaching tmpfs returns `EINVAL`. Calling attach on a live attached proxy returns a reference to the same attachment rather than allocating an unbounded second ring.
+The kernel serializes control handshakes per mount, validates the acknowledgement, and installs the attached `Dir` only after success. If a transfer or acknowledgement fails, the kernel sends a best-effort abort and returns `ENOMEM`, `EIO`, or `ETIMEDOUT`; it never publishes a half-attached proxy. Attaching tmpfs returns `EINVAL`. Calling attach on an identical live proxy returns the same attachment; a second detached attachment is a new attachment, not an unbounded ring per call.
 
 The returned `Dir` preserves exactly the input `Dir` rights. The server token remains opaque kernel metadata. A `File` proxy opened from the attached directory carries the mount ID, epoch, attachment, and server open-description token. The server cannot widen kernel rights by choosing a token or reply field. Before any RPC is published, the kernel validates the caller's handle, rights, revocation chain, path bounds, mount ID, epoch, and attachment state. It intersects requested open rights with the parent's rights.
 
@@ -80,7 +83,7 @@ The returned `Dir` preserves exactly the input `Dir` rights. The server token re
 
 The initial syscall-proxy path makes the **kernel proxy** the request-ring producer. The kernel validates the application's existing syscall buffer, copies at most the current 1024-byte I/O limit into a request slot, and notifies the server through the per-attachment endpoint. The server writes its response into the separate reply ring and notifies the kernel. The kernel validates the reply before copying read bytes to the application. The server's read-only request mapping prevents it from changing a request after the kernel's rights check. The application's lack of a ring mapping prevents it from forging privileged authority fields.
 
-This is zero-copy only between the kernel and server mappings of each ring. Existing user-pointer file syscalls still copy data. The design does not claim application-to-server zero-copy, file `mmap`, or a new bulk-buffer ABI. The current RPC document instead specifies one 17-page bidirectional object with client-produced requests and server-produced replies. That mapping and producer rule conflict with this kernel-proxy design under the current object-wide mapping rights. The owner must choose one model and reconcile the protocol before implementation; section 9 of `docs/rpc/fs.md` records the gap without rewriting the rest of that protocol.
+This is zero-copy only between the kernel and server mappings of each ring. Existing user-pointer file syscalls still copy data. The design does not claim application-to-server zero-copy, file `mmap`, or a new bulk-buffer ABI. This decision supersedes ADR-0050's single 17-page bidirectional object and its client-produced request rule for server-backed mounts. The two-object, kernel-proxy-produced layout is now the protocol; `docs/rpc/fs.md` is updated to protocol version 2 and the reconciled layout.
 
 ## Proxy representation and migration
 
@@ -88,7 +91,7 @@ Use a kernel-owned backend tag, such as `DirBackend::KernelTmpfs` or `DirBackend
 
 Migration is explicit. The kernel tmpfs continues to serve current directories. The supervisor binds a proxy under a separate name, verifies it, then rebinds consumers as intended. There is no automatic conversion of a tmpfs `Dir` and no ambient current directory.
 
-`SYS_SPAWN_FDS` (42) and `SYS_EXEC` (41) can preserve an attached proxy's object, shared open-description token, and lineage; a copied handle does not create new filesystem rights. `SYS_SPAWN_IN` (24) does not pass handles. The M9 wording about inheritance across `SYS_SPAWN_IN` should be reconciled with M10's explicit `SYS_SPAWN_FDS` support by the owner; this design does not change either syscall.
+`SYS_SPAWN_FDS` (42) and `SYS_EXEC` (41) can preserve an attached proxy's object, shared open-description token, and lineage; a copied handle does not create new filesystem rights. `SYS_SPAWN_IN` (24) does not pass handles. This decision records `SYS_SPAWN_FDS` as the handle-inheritance path for proxies; `SYS_SPAWN_IN` remains job-only, and no `SYS_FORK` is added.
 
 ## Revocation and descendant authority
 
@@ -113,7 +116,7 @@ A `FsMount` stores a unique kernel mount ID, current epoch, server `Process`, co
 | Well-formed proxy belongs to an old mount epoch | `ESTALE` |
 | Revoked lineage or attachment | existing revoked-capability result, currently `EACCES` through `Domain::cap` |
 
-The owner must choose a stable kernel error value for `ESTALE` and confirm in-flight commit/replay behavior against ADR-0050. `EBADF` must not hide a valid but stale proxy from a previous epoch.
+The kernel assigns `ESTALE = u64::MAX - 9` for the proxy error path; it is a kernel error sentinel, not a syscall number, and it must not reuse `EBADF`. `EBADF` must not hide a valid but stale proxy from a previous epoch. In-flight calls follow ADR-0050's commit point: read-only requests may be retried by request ID, while create, unlink, rename, and write are not replayed under a new ID. A timed-out mutation returns `ETIMEDOUT`; the caller re-reads state rather than assuming the mutation did or did not commit.
 
 Mount and attachment objects count toward `MAX_LIVE_OBJECTS`. Their strong references to endpoints, memory objects, process handles, and queued caps must participate in `cap::reaches` and cycle rejection. Teardown releases ring pages only after detach or after the server epoch can no longer access them.
 
@@ -130,24 +133,33 @@ Build a `mountprobe` client and two minimal ring-3 filesystem servers. Emit each
 7. `fs-mount: mount-b-isolated` — mount B remains readable while mount A restarts; A's old tokens fail.
 8. `fs-mount: forged-widened=EACCES` — a client cannot create a mount without manager authority, forge a token into a kernel handle, or widen rights in a server reply.
 
-Kill a client with one request outstanding. Verify the syscall returns `EKILLED`, the server cancels or drains the request, and the attachment is reclaimed after its final delegated capability is dropped. Run under TCG and KVM separately. This ADR requires no source-code changes or test claims.
+Kill a client with one request outstanding. Verify the syscall returns `EKILLED`, the server cancels or drains the request, and the attachment is reclaimed after its final delegated capability is dropped. Run under TCG and KVM separately. This record is design only; the probe markers become required when the implementation lands.
 
-## Owner decision checklist
+## Decisions recorded
 
-| Decision | Recommendation | Owner approval before implementation |
-|---|---|---|
-| Mount authority | Distinct boot-issued `FsManager` object, scoped to mounts it creates; do not reuse generic `CONTROL`. | Choose the supervisor and delegation policy. |
-| Mount/attach ABI | Proposed `SYS_FS_MOUNT` 35 and `SYS_FS_ATTACH` 36. | Approve or renumber; both remain unimplemented. |
-| Server topology | One ring-3 server per mount; bootstrap endpoint plus kernel-created restricted control endpoint; ready handshake before publication. | Approve handshake and timeout bounds. |
-| Capability delivery | Kernel-internal attenuated transfer for mount/attachment caps; current public transfer preserves rights. | Approve the helper or define another way to prevent unintended `GRANT` delegation. |
-| Ring mapping | Two 9-page one-way objects per attachment with producer-only write access; 18 pages total. | Reconcile with ADR-0050's one 17-page bidirectional client-produced object. |
-| Proxy implementation | Kernel-tagged tmpfs/proxy backends; current file syscall numbers unchanged. | Approve serialized kernel integration after this design review. |
-| Descendant revoke | Proxy-specific parent/child lineage chain; one attachment can be revoked without affecting siblings. | Approve revocation-tree semantics and mapping hooks. |
-| Restart | Stable mount ID, kernel epoch increment after ready, old handles `ESTALE`. | Choose the error sentinel and in-flight commit semantics. |
-| Client lifetime | Final-cap drop/revoke queues detach; job kill cancels waits; namespace-retained authority stays live. | Confirm retained namespace-cap behavior. |
-| Handle inheritance | `SYS_SPAWN_FDS`/`SYS_EXEC` preserve the shared proxy attachment; `SYS_SPAWN_IN` does not pass handles. | Reconcile M9 wording without adding `SYS_FORK`. |
-| Other filesystem calls | ADR-0050 proposals 31–34 remain separate. | Approve those numbers independently. |
+| Decision | Selected |
+|---|---|
+| Mount authority | A distinct boot-issued `FsManager` object, scoped to the mounts it creates. `init` is the supervisor. Generic `CONTROL` is not mount authority. |
+| Mount/attach ABI | `SYS_FS_MOUNT` 35 and `SYS_FS_ATTACH` 36 are assigned by this decision. They are not implemented until the kernel slice lands. |
+| Server topology | One ring-3 server per mount; a temporary bootstrap endpoint, then a kernel-created restricted control endpoint; ready handshake before publication. Timeout is 1–60000 ms. |
+| Capability delivery | A kernel-internal attenuated-transfer helper applies target rights for mount/attachment setup. Public transfer syscalls keep their current preserve-rights behavior. |
+| Ring mapping | Two 9-page one-way `MemoryObject`s per attachment: a request ring produced by the kernel proxy and a reply ring produced by the server, each with a control page and eight 4 KiB slots. 18 pages total, charged to the caller's job. The application maps neither ring. This supersedes ADR-0050's 17-page bidirectional layout and protocol version 1. |
+| Proxy implementation | Kernel-tagged tmpfs/server-proxy backends; syscalls 25–30 keep their register ABI and dispatch by trusted backend. |
+| Descendant revoke | Proxy-specific parent/child lineage chain. Revoking a mount root revokes descendant proxies; revoking one attachment leaves siblings live. |
+| Restart | Stable mount ID, epoch increments only after the replacement is ready, old handles return `ESTALE`, failed restart keeps the old epoch. |
+| Error sentinel | `ESTALE = u64::MAX - 9`; it is not a syscall number and does not reuse `EBADF`. |
+| Client lifetime | Final-cap drop or revoke queues a nonblocking detach; job kill cancels waits with `EKILLED`; namespace-retained authority stays live. |
+| Handle inheritance | `SYS_SPAWN_FDS` and `SYS_EXEC` preserve the shared proxy attachment; `SYS_SPAWN_IN` remains job-only. No `SYS_FORK`. |
+| Other filesystem calls | `RENAME`, `STAT`, `ENUMERATE`, and `SYNC` remain separate 31–34 proposals; this decision does not assign or implement them. |
+
+## Implementation sequence
+
+1. **Security remediation first.** The current `security/audit-fixes` branch touches `domain.rs`, `sys.rs`, `fs.rs`, and the TLB paths. Land it before the mount slice so the reserved-file integration does not conflict.
+2. **Kernel mount/attach slice.** Add 35/36 and `ESTALE`, the `FsManager` object, the proxy backend tag, the attenuated-transfer helper, the proxy lineage tree, and deterministic refusal tests. No server yet.
+3. **Ring-3 server and `mountprobe`.** Implement the two one-way rings, the handshake, read/write/open through the proxy, restart, stale-epoch, revoke, isolation, and forged-handle markers.
+4. **Remaining filesystem calls.** `RENAME`/`STAT`/`ENUMERATE`/`SYNC` (31–34) are independent follow-ups after the mount boundary is proven.
+5. **B6 signals** remains an independent serialized slice and does not block the mount ABI decision.
 
 ## Non-goals
 
-This ADR does not implement a filesystem server or client, edit the kernel, change existing syscalls, reserve numbers, implement rename/stat/enumerate/sync, add file `mmap`, add block storage, or promise durable recovery. It grants no ambient root and adds no Linux compatibility or `SYS_FORK`.
+This record does not implement a filesystem server or client, edit the kernel, implement syscalls 35/36, implement rename/stat/enumerate/sync, add file `mmap`, add block storage, or promise durable recovery. It grants no ambient root and adds no Linux compatibility or `SYS_FORK`. Assigning 35/36 is a design decision; the ABI changes only when the kernel slice lands.
