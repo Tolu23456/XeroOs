@@ -41,7 +41,9 @@ handle, so the mount view is names-to-capabilities; unlinking a file leaves an
 open description readable, and a directory is refused. Still
 open for M9: the filesystem as a restarted ring-3 server, the RPC wire protocol,
 `rename`, a per-domain mount view, `mmap` of files, descriptor
-inheritance across `SYS_SPAWN_IN`, and a block-backed filesystem.
+inheritance across `SYS_SPAWN_IN`, and a block-backed filesystem. T6 in
+[`TASKS.md`](TASKS.md) is the open handoff for the server transport, restart,
+epochs, and the positive proxy path.
 
 The mount/attach boundary is reserved: `SYS_FS_MOUNT` 35 and `SYS_FS_ATTACH` 36
 are assigned by [ADR-0053](adr/0053-mount-attach-abi.md), and the F1 kernel

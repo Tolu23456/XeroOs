@@ -22,15 +22,17 @@ Rules:
 | T3 | Linux ABI coverage map | M10/M11 | `docs/linux-abi.md`, `docs/adr/0051-linux-personality.md` | deferred by owner (M11 out of scope for now) |
 | T4 | `xpm` content-addressed store and generations | M9 packaging | `tools/xpm/**`, `docs/adr/0052-xpm-store.md`, `docs/packaging.md` | merged in `3e3224b`, hardened in `74dabb8` |
 | T5 | Filesystem mount/attach ABI | M9 | `docs/adr/0053-mount-attach-abi.md`, `docs/rpc/fs.md` | design accepted; F1 validation slice merged |
+| T6 | Filesystem server end-to-end | M9 | `kernel/src/fsproxy.rs`, `kernel/src/fs.rs`, `kernel/src/cap.rs`, `kernel/src/domain.rs`, `kernel/src/ipc.rs`, `kernel/src/process.rs`, `kernel/src/sys.rs`, `kernel/src/main.rs`, `kernel/src/bench.rs`, `kernel/build.rs`, `Makefile`, `user/mountprobe.S`, `user/fsprobe.S`, `user/init.S`, `user/fsserver/**`, `user/libxero/**`, `user/Cargo.toml`, `user/Cargo.lock`, `docs/rpc/fs.md`, `docs/adr/0058-fs-server-implementation.md` | `docs/prompts/T6-fs-server.md` |
 
 T1, T2, and T4 are complete; see the merged commits. T3 is deferred by the
-owner because M11 is out of scope for now. T5 is the open handoff: it decides
-the mount/attach boundary the ring-3 filesystem server needs. It is design
-only and does not change the syscall ABI; the owner approves any proposed
-numbers before implementation. B6 remains the owner's serialized kernel work.
+owner because M11 is out of scope for now. T5 is merged: it decided the
+mount/attach boundary and the F1 kernel slice validates it. T6 is the open
+handoff: it implements the server-backed filesystem those decisions describe.
+The owner grants the reserved kernel and userland paths listed in T6 explicitly,
+because this is the integration slice that cannot be split further. B6 remains
+the owner's serialized kernel work and is complete through B6c.
 
-The tasks do not overlap each other or the kernel. T3 stays deferred until M11
-is scheduled.
+The tasks do not overlap each other. T3 stays deferred until M11 is scheduled.
 
 ## T1 — `xpm` bundle format and host CLI
 
@@ -234,10 +236,46 @@ Read first: ADR-0039 (files and descriptors), ADR-0050 (server RPC),
 `stat`/`enumerate`/`sync` implementation, block storage, file `mmap`, and any
 ABI change committed without owner approval.
 
+## T6 — Filesystem server end-to-end
+
+Paste-ready prompt: [`prompts/T6-fs-server.md`](prompts/T6-fs-server.md).
+
+Implement the server-backed filesystem that ADR-0053 and version 2 of
+`docs/rpc/fs.md` describe. The F1 slice already validates `SYS_FS_MOUNT` (35)
+and `SYS_FS_ATTACH` (36) and refuses with `EIO`; T6 replaces that refusal with a
+real transport, a ring-3 server, and the positive proxy path.
+
+**Required phases**
+
+1. **Transport (F2):** two one-way 9-page rings per attachment, the mount and
+   attach handshakes, a real ring-3 filesystem server, and proxy `Dir`/`File`
+   dispatch for open/read/write/seek/create/unlink. Keep the kernel tmpfs
+   working unchanged.
+2. **Lifecycle (F3):** restart with a new epoch, `ESTALE` for old handles,
+   attachment revoke, sibling-mount isolation, forged/widened request refusal,
+   and a client killed with a request outstanding.
+3. **Metadata:** `rename`, `stat`, `enumerate`, and `sync`. The proposed
+   syscalls are 31–34 in ADR-0050/ADR-0053. Do **not** implement or claim those
+   numbers until the owner approves them in the PR; the rest of T6 can land
+   first.
+
+**Not in T6:** file `mmap`, block-backed storage, durability/journaling,
+Linux compatibility, and `SYS_FORK`. Those remain separate slices.
+
+**Verification:** every ADR-0053 `fs-mount:` marker, the existing tmpfs
+`files` marker, `fs-rpc:` markers for the wire protocol, and the metadata
+markers once phase 3 is approved. Run `make test` and
+`make test ACCEL=tcg`; never claim a marker that is not in `serial.log`.
+
+The owner grants the paths in the T6 row as the explicit exception described by
+`AGENTS.md`. That grant covers the transport, server, proxy client, and probe
+wiring only; it is not a general permission to change unrelated reserved files.
+
 ## Owner-only work
 
 These touch reserved integration files or the syscall ABI, so they are
-serialized with the owner and are **not** handoff tasks:
+serialized with the owner and are **not** handoff tasks unless a task grants
+them explicitly (T6 does for the filesystem server and its transport):
 
 - tmpfs `rename`, directory enumeration, `stat`, and `sync`
 - `argc`/`argv`/`envp` bootstrap ABI and the shell (M10 B5)
