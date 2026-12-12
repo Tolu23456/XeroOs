@@ -1,7 +1,8 @@
 # ADR-0055: Asynchronous signals, masks, and interrupted syscalls
 
-- **Status:** accepted for M10 B6b (owner decision, 2026-12-12); the send path
-  is `SYS_JOB_CONTROL` action 3; B6b1 implementation pending
+- **Status:** accepted and implemented for M10 B6b (owner decision,
+  2026-12-12); the send path is `SYS_JOB_CONTROL` action 3; alternate signal
+  stacks remain B6c
 - **Date:** 2026-12-12
 - **Scope:** asynchronous catchable signals, per-thread masks, and `EINTR`;
   alternate signal stacks move to B6c

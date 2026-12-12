@@ -263,6 +263,26 @@ impl Budget {
         }
     }
 
+    /// Post a catchable signal to every thread in this job.
+    ///
+    /// Like a kill, this walks the member list under its lock, so a reaping
+    /// thread cannot remove and free its record mid-walk. Posting is not a
+    /// kill: the job and its threads keep running, and each target decides
+    /// through its handler or its default action what the request means.
+    pub fn post_signal(&self, signal: u64) {
+        if !crate::signal::catchable(signal) {
+            return;
+        }
+        let members = self.members.lock();
+        for &thread in members.iter() {
+            // SAFETY: the member list owns a live record until that thread
+            // removes itself under this lock during reap.
+            unsafe {
+                crate::thread::post_signal(thread as *mut crate::thread::Thread, signal)
+            };
+        }
+    }
+
     /// Resume every member that a freeze parked.
     ///
     /// Blocked members are deliberately untouched: they are not parked, and

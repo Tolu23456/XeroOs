@@ -86,7 +86,9 @@ pub const SYS_DMA_UNMAP: u64 = 21;
 /// `r10` thread ceiling, `r8` child-job ceiling. Returns a handle carrying
 /// SPAWN|KILL.
 pub const SYS_JOB_CREATE: u64 = 22;
-/// Control a job: `rdi` job handle, `rsi` action (0 freeze, 1 thaw, 2 kill).
+/// Control a job: `rdi` job handle, `rsi` action (0 freeze, 1 thaw, 2 kill,
+/// 3 post signal). Action 3 takes the signal in `rdx` and delivers it to every
+/// thread in the job; it requires the same `KILL` authority as a kill.
 pub const SYS_JOB_CONTROL: u64 = 23;
 /// Spawn into a job: `rdi` image pointer, `rsi` length, `rdx` job handle.
 /// Requires SPAWN on the job.
@@ -109,13 +111,17 @@ pub const SYS_CREATE: u64 = 29;
 /// length. An open description keeps the file alive.
 pub const SYS_UNLINK: u64 = 30;
 
-/// Control a fault-signal action: `rdi` operation (0 install, 1 query),
-/// `rsi` signal, `rdx` handler (`0` restores the default, `1` is refused),
-/// `r10` restorer, `r8` flags (must be zero). B6a accepts `SIGILL`, `SIGBUS`,
-/// `SIGFPE`, and `SIGSEGV` only. Query returns the handler or zero.
+/// Control a signal action or this thread's mask: `rdi` operation
+/// (0 install, 1 query, 2 set mask, 3 get mask).
+///
+/// Install takes `rsi` signal, `rdx` handler (`0` restores the default, `1` is
+/// refused), `r10` restorer. Query takes `rsi` and returns the handler. Mask
+/// operations use `rdx`; a bit outside the supported set is `EINVAL`. `r8`
+/// must be zero. B6b accepts the fault signals plus `SIGUSR1`, `SIGUSR2`, and
+/// `SIGTERM`.
 pub const SYS_SIGNAL: u64 = 37;
 
-/// Return from a fault handler: no arguments. Restores the context the kernel
+/// Return from a signal handler: no arguments. Restores the context the kernel
 /// saved when it entered the handler.
 pub const SYS_SIGRETURN: u64 = 38;
 
@@ -177,6 +183,9 @@ static FILES_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/files.bin"
 
 /// Ring-3 synchronous fault-signal probe.
 static SIGNALS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/signals.bin"));
+/// Ring-3 asynchronous signal probe, with an embedded ELF helper.
+static SIGNALS_ASYNC_IMAGE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/signals_async.bin"));
 
 /// Ring-3 ELF loader probe (embeds a real ELF64 payload plus a W^X variant).
 static ELF_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elfprobe.bin"));
@@ -283,6 +292,9 @@ static FILES_FAILED: AtomicBool = AtomicBool::new(false);
 
 static SIGNALS_DONE: AtomicBool = AtomicBool::new(false);
 static SIGNALS_FAILED: AtomicBool = AtomicBool::new(false);
+
+static SIGNALS_ASYNC_DONE: AtomicBool = AtomicBool::new(false);
+static SIGNALS_ASYNC_FAILED: AtomicBool = AtomicBool::new(false);
 
 static ELF_DONE: AtomicBool = AtomicBool::new(false);
 static ELF_FAILED: AtomicBool = AtomicBool::new(false);
@@ -740,6 +752,16 @@ pub fn signals_finished() -> bool {
 /// Whether the fault-signal probe exited cleanly.
 pub fn signals_ok() -> bool {
     SIGNALS_DONE.load(Ordering::Acquire) && !SIGNALS_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the asynchronous-signal probe has reported.
+pub fn signals_async_finished() -> bool {
+    SIGNALS_ASYNC_DONE.load(Ordering::Acquire) || SIGNALS_ASYNC_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the asynchronous-signal probe exited cleanly.
+pub fn signals_async_ok() -> bool {
+    SIGNALS_ASYNC_DONE.load(Ordering::Acquire) && !SIGNALS_ASYNC_FAILED.load(Ordering::Acquire)
 }
 
 /// Whether the ELF probe has reported, successfully or not.
@@ -1505,18 +1527,38 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             };
         }
         SYS_SIGNAL => {
-            // Install, clear, or query a fault handler. The restorer is a user
+            // Install, clear, query, or mask a signal. The restorer is a user
             // thunk that calls SYS_SIGRETURN; the kernel never writes code.
             let domain = current_domain();
-            frame.rax = if frame.r8 != 0 || !crate::signal::supported(frame.rsi) {
+            frame.rax = if frame.r8 != 0 {
                 EINVAL
             } else {
                 match frame.rdi {
-                    0 => match domain.set_signal_action(frame.rsi, frame.rdx, frame.r10) {
+                    0 => {
+                        if !crate::signal::supported(frame.rsi) {
+                            EINVAL
+                        } else {
+                            match domain.set_signal_action(frame.rsi, frame.rdx, frame.r10) {
+                                Ok(()) => 0,
+                                Err(code) => code,
+                            }
+                        }
+                    }
+                    1 => {
+                        if crate::signal::supported(frame.rsi) {
+                            domain.signal_handler(frame.rsi)
+                        } else {
+                            EINVAL
+                        }
+                    }
+                    2 => match crate::signal::set_mask(frame.rdx) {
                         Ok(()) => 0,
                         Err(code) => code,
                     },
-                    1 => domain.signal_handler(frame.rsi),
+                    3 => match crate::signal::mask() {
+                        Ok(mask) => mask,
+                        Err(code) => code,
+                    },
                     _ => EINVAL,
                 }
             };
@@ -1641,6 +1683,14 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         2 => {
                             job.kill();
                             0
+                        }
+                        3 => {
+                            if crate::signal::catchable(frame.rdx) {
+                                job.budget().post_signal(frame.rdx);
+                                0
+                            } else {
+                                EINVAL
+                            }
                         }
                         _ => EINVAL,
                     },
@@ -2137,6 +2187,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         SIGNALS_FAILED.store(true, Ordering::Release);
                     }
                 }
+                "signals-async" => {
+                    SIGNALS_ASYNC_DONE.store(true, Ordering::Release);
+                    if !success {
+                        SIGNALS_ASYNC_FAILED.store(true, Ordering::Release);
+                    }
+                }
                 "elfprobe" => {
                     ELF_DONE.store(true, Ordering::Release);
                     if !success {
@@ -2213,6 +2269,10 @@ pub extern "C" fn syscall_dispatch(frame: *mut InterruptFrame) {
             "syscall: non-canonical return RIP"
         );
         dispatch(&mut *frame);
+        // Return-to-user boundary: deliver at most one pending asynchronous
+        // signal. A frame rewritten for a ring-0 continuation (SYS_EXIT) is
+        // skipped by the CS check inside.
+        crate::signal::deliver_pending(&mut *frame);
     }
 }
 
@@ -2715,6 +2775,11 @@ pub extern "C" fn elfprobe(_arg: usize) -> ! {
 /// Run the synchronous fault-signal probe.
 pub extern "C" fn signals(_arg: usize) -> ! {
     run_image(SIGNALS_IMAGE, 0)
+}
+
+/// Run the asynchronous catchable-signal probe.
+pub extern "C" fn signals_async(_arg: usize) -> ! {
+    run_image(SIGNALS_ASYNC_IMAGE, 0)
 }
 
 /// Run the exec and inherited-handle probe.

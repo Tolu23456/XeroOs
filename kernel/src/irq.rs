@@ -260,6 +260,16 @@ pub fn wait(line: &IrqLine, deadline: u64) -> Result<u64, u64> {
             // A dispatch drained us and the interrupt is visible on the next
             // iteration.
         }
+
+        // A catchable signal interrupts the wait. An interrupt that already
+        // fired was returned above, so the driver does not lose a wake.
+        if thread::signal_pending() {
+            let mut waiters = line.waiters.lock();
+            if let Some(index) = waiters.iter().position(|&thread| thread == current) {
+                waiters.swap_remove(index);
+            }
+            return Err(crate::signal::EINTR);
+        }
     }
 }
 

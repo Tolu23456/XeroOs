@@ -428,6 +428,41 @@ pub fn reset_signals() {
     unsafe { (*current).signals.reset() };
 }
 
+/// Post an asynchronous signal to another thread.
+///
+/// A running thread observes the pending bit at its next return-to-user
+/// boundary. A blocked thread must be woken so it can reach that boundary and
+/// return `EINTR` from its wait.
+///
+/// # Safety
+/// `thread` must be a live record. The caller holds a lock that keeps it from
+/// being reaped, as the job member list does for `kill`.
+pub unsafe fn post_signal(thread: *mut Thread, signal: u64) {
+    if thread.is_null() {
+        return;
+    }
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if !(*thread).signals.post(signal) || (*thread).signals.ready() == 0 {
+            return;
+        }
+        // The `SeqCst` load of `state` pairs with the `SeqCst` store in
+        // `block_until`: either this check sees the thread blocked and wakes
+        // it, or the waiter's post-store pending check sees this post and
+        // aborts itself. Neither side can sleep through the other.
+        let state = (*thread).state.load(Ordering::SeqCst);
+        if state == State::Blocked as u8 {
+            wake(thread);
+        }
+    }
+}
+
+/// Whether the calling thread has a pending, unblocked catchable signal.
+pub fn signal_pending() -> bool {
+    let current = self::current();
+    !current.is_null() && unsafe { (*current).signals.ready() != 0 }
+}
+
 /// Threads parked in a blocking IPC call, across all CPUs.
 ///
 /// The timer scans this list for expired deadlines. Entries are added just
@@ -440,9 +475,13 @@ static BLOCKED: SpinLock<Vec<usize>> = SpinLock::new(Vec::new());
 /// The caller must have arranged a wakeup first, under the same lock that the
 /// waker will use.
 ///
-/// Returns `false` without blocking when the thread's job is already killed;
-/// the caller then reports `EKILLED`. A frozen job still blocks, because a
-/// freeze is meant to pause work until it is thawed.
+/// Returns `false` without blocking when the thread's job is already killed or
+/// a catchable, unblocked signal is pending; the caller distinguishes the two
+/// with [`killed_current`] and [`signal_pending`] and reports `EKILLED` or
+/// `EINTR`.
+///
+/// A frozen job still blocks, because a freeze is meant to pause work until it
+/// is thawed.
 ///
 /// # Safety
 /// `thread` must be the running thread and must not be woken before it is
@@ -453,13 +492,27 @@ pub unsafe fn block_until(thread: *mut Thread, deadline: u64) -> bool {
         if (*thread).job.killed() {
             return false;
         }
+        // Do not sleep through a signal that is already deliverable.
+        if (*thread).signals.ready() != 0 {
+            return false;
+        }
         (*thread).deadline.store(deadline, Ordering::Relaxed);
         (*thread).timed_out.store(false, Ordering::Relaxed);
         // Publish the deadline before the state flips, so the timer either
         // sees a `Running` thread (and waits) or a `Blocked` thread with a
         // valid deadline.
         BLOCKED.lock().push(thread as usize);
-        (*thread).state.store(State::Blocked as u8, Ordering::Release);
+        // SeqCst pairs with the sender's SeqCst `pending` post and `state`
+        // read: a post that lands before this store is seen by the check
+        // below, and a post that lands after it is seen by the sender's state
+        // read, which then wakes us. One side always wins.
+        (*thread).state.store(State::Blocked as u8, Ordering::SeqCst);
+
+        if (*thread).signals.ready_seqcst() != 0 && !(*thread).job.killed() {
+            (*thread).state.store(State::Running as u8, Ordering::SeqCst);
+            BLOCKED.lock().retain(|&entry| entry != thread as usize);
+            return false;
+        }
         true
     }
 }

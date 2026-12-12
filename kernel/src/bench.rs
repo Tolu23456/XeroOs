@@ -347,6 +347,20 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         println!("    signals: FAIL");
     }
 
+    // Asynchronous signals: a job owner posts to a child; masked requests stay
+    // pending, and a blocked receive returns EINTR after the handler runs.
+    let signals_async_start = time::ticks();
+    while !crate::sys::signals_async_finished()
+        && time::ticks().wrapping_sub(signals_async_start) < 800
+    {
+        core::hint::spin_loop();
+    }
+    if crate::sys::signals_async_ok() {
+        println!("    signals: async ok (post, mask, eintr)");
+    } else {
+        println!("    signals: async FAIL");
+    }
+
     // A ring-3 probe loads a real ELF64 executable, waits for status 0, and
     // requires the loader to refuse a bad header and a writable-executable
     // segment. The payload checks its own zeroed BSS before it exits.

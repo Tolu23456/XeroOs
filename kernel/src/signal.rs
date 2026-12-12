@@ -1,12 +1,17 @@
-//! Synchronous fault signals (M10 B6a).
+//! Signals: synchronous faults (M10 B6a) and asynchronous posts (M10 B6b).
 //!
 //! A ring-3 exception with an installed handler saves the complete user
 //! context in the thread record, enters the handler on the user stack, and
 //! restores that context through `SYS_SIGRETURN`. The user never supplies the
 //! saved `CS`, `SS`, or `RFLAGS`: the kernel forces ring 3 and a safe flag mask.
 //!
-//! B6a is synchronous only. There is no sender, no user mask, and no pending
-//! queue; a handler runs because the calling thread just faulted.
+//! B6b adds a second source: a job owner holding `KILL` may post a catchable
+//! signal to every member through `SYS_JOB_CONTROL` action 3. Pending is one
+//! atomic bitmask per thread, so repeated sends coalesce and a sender can never
+//! grow kernel memory. A pending, unblocked signal is delivered at the next
+//! return-to-user boundary, and a blocked syscall returns [`EINTR`].
+
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::x86_64::interrupts::InterruptFrame;
 use crate::user::{copy_to_user, USER_TOP};
@@ -14,10 +19,32 @@ use crate::user::{copy_to_user, USER_TOP};
 pub const SIGILL: u64 = 4;
 pub const SIGBUS: u64 = 7;
 pub const SIGFPE: u64 = 8;
+pub const SIGUSR1: u64 = 10;
 pub const SIGSEGV: u64 = 11;
+pub const SIGUSR2: u64 = 12;
+pub const SIGTERM: u64 = 15;
 
-/// Number of handler slots in a domain. Signals are small integers; only the
-/// four fault signals above are accepted, but indexing stays branch-free.
+/// Exit status recorded when an uncaught asynchronous signal terminates a
+/// process. The low bits carry the signal number.
+pub const SIGNAL_STATUS_BASE: u64 = 0x516E_0000;
+
+/// Returned by a blocking syscall when a catchable signal becomes pending.
+pub const EINTR: u64 = u64::MAX - 10;
+
+/// Signals a sender may post. Fault signals are synchronous only.
+const ASYNC_MASK: u64 = (1 << SIGUSR1) | (1 << SIGUSR2) | (1 << SIGTERM);
+
+/// Signals `SYS_SIGNAL` may install or name in a mask.
+const SUPPORTED_MASK: u64 = (1 << SIGILL)
+    | (1 << SIGBUS)
+    | (1 << SIGFPE)
+    | (1 << SIGUSR1)
+    | (1 << SIGSEGV)
+    | (1 << SIGUSR2)
+    | (1 << SIGTERM);
+
+/// Number of handler slots in a domain. Signals are small integers; indexing
+/// stays branch-free and an out-of-range bit is rejected before use.
 pub const SIGNAL_SLOTS: usize = 32;
 
 /// A handler may nest at most this deep across distinct signals.
@@ -42,9 +69,19 @@ const SAFE_RFLAGS: u64 = ARITHMETIC_FLAGS | 0x202;
 const USER_RSP_SLOT: usize = 20;
 const USER_SS_SLOT: usize = 21;
 
-/// Whether `signal` is a catchable B6a fault signal.
+/// Whether `signal` can be installed and named in a mask.
 pub fn supported(signal: u64) -> bool {
-    matches!(signal, SIGILL | SIGBUS | SIGFPE | SIGSEGV)
+    signal < 64 && SUPPORTED_MASK & (1 << signal) != 0
+}
+
+/// Whether `signal` may be posted asynchronously.
+pub fn catchable(signal: u64) -> bool {
+    signal < 64 && ASYNC_MASK & (1 << signal) != 0
+}
+
+/// Whether every bit in `mask` names a signal the kernel understands.
+pub fn valid_mask(mask: u64) -> bool {
+    mask & !SUPPORTED_MASK == 0
 }
 
 /// Whether `addr` can name user code or a user restorer.
@@ -73,12 +110,14 @@ struct SavedContext {
 
 /// Per-thread signal state.
 ///
-/// B6a has no asynchronous sender, so this is touched only by the faulting
-/// thread (including the interrupt that delivers to it).
+/// `pending` and `blocked` are atomics because a sender on another CPU posts a
+/// bit and may read the mask before deciding whether the target must be woken.
+/// Everything else is touched only by the owning CPU.
 pub struct SignalState {
     contexts: [Option<SavedContext>; MAX_HANDLER_DEPTH],
     depth: usize,
-    blocked: u64,
+    blocked: AtomicU64,
+    pending: AtomicU64,
     last_rip: u64,
     last_value: u64,
     repeats: u32,
@@ -89,22 +128,49 @@ impl SignalState {
         Self {
             contexts: [None; MAX_HANDLER_DEPTH],
             depth: 0,
-            blocked: 0,
+            blocked: AtomicU64::new(0),
+            pending: AtomicU64::new(0),
             last_rip: 0,
             last_value: 0,
             repeats: 0,
         }
     }
 
-    /// Forget every saved context and the retry history. Used by `exec`, whose
-    /// new image did not install the handlers that were active before it.
+    /// Forget every saved context, pending bit, mask, and retry history. Used
+    /// by `exec`, whose new image did not install the handlers that were active
+    /// before it.
     pub fn reset(&mut self) {
         self.contexts = [None; MAX_HANDLER_DEPTH];
         self.depth = 0;
-        self.blocked = 0;
+        self.blocked.store(0, Ordering::Release);
+        self.pending.store(0, Ordering::Release);
         self.last_rip = 0;
         self.last_value = 0;
         self.repeats = 0;
+    }
+
+    /// Record `signal` as pending. Repeated posts coalesce.
+    pub fn post(&self, signal: u64) -> bool {
+        if !catchable(signal) {
+            return false;
+        }
+        self.pending.fetch_or(1 << signal, Ordering::SeqCst);
+        true
+    }
+
+    /// Pending asynchronous bits that the thread is willing to receive now.
+    pub fn ready(&self) -> u64 {
+        self.pending.load(Ordering::Acquire) & !self.blocked.load(Ordering::Acquire) & ASYNC_MASK
+    }
+
+    /// As [`ready`](Self::ready), but with the stronger ordering that pairs
+    /// with the post-then-wake race in `thread::block_until`.
+    pub fn ready_seqcst(&self) -> u64 {
+        self.pending.load(Ordering::SeqCst) & !self.blocked.load(Ordering::SeqCst) & ASYNC_MASK
+    }
+
+    fn blocked(&self) -> u64 {
+        self.blocked.load(Ordering::Acquire)
     }
 
     fn push(&mut self, context: SavedContext) -> bool {
@@ -141,50 +207,24 @@ impl SignalState {
     }
 }
 
-/// Try to deliver `vector` to a ring-3 handler.
+/// Enter `handler` on the interrupted user stack and save the frame.
 ///
-/// Returns `false` when there is no handler or delivery is unsafe; the caller
-/// then takes the fatal path and kills the thread. On success the frame now
-/// enters the handler at ring 3.
-pub fn deliver(frame: &mut InterruptFrame, vector: u64) -> bool {
+/// The restorer is pushed just below the interrupted stack pointer; the
+/// handler's `ret` lands there and calls `SYS_SIGRETURN`. Returns `false`
+/// without changing the frame when the frame or stack is unusable.
+fn enter_handler(
+    frame: &mut InterruptFrame,
+    thread: &mut crate::thread::Thread,
+    signal: u64,
+    value: u64,
+    handler: u64,
+    restorer: u64,
+) -> bool {
     if frame.cs & 3 != 3 {
         return false;
     }
-    let Some(signal) = signal_for(vector) else {
-        return false;
-    };
-    let current = crate::thread::current();
-    if current.is_null() {
-        return false;
-    }
-    // SAFETY: the current thread owns this CPU and is the faulting thread.
-    let thread = unsafe { &mut *current };
-    if thread.job.killed() {
-        return false;
-    }
-    let Some((handler, restorer)) = thread.domain.signal_action(signal) else {
-        return false;
-    };
-    if thread.signals.blocked & (1 << signal) != 0 {
-        return false;
-    }
-
-    let value = if vector == 14 {
-        crate::arch::x86_64::read_cr2()
-    } else {
-        0
-    };
-    if !thread.signals.allow_retry(frame.rip, value) {
-        crate::console::force_print(format_args!(
-            "xero: signal retry limit reached for signal {signal} at rip={:#x}\n",
-            frame.rip,
-        ));
-        return false;
-    }
-
     // The rest of the ring-3 frame sits after `rflags`.
-    // SAFETY: `deliver` is only called for a frame whose `CS` selected ring 3,
-    // so the CPU pushed the user RSP and SS slots.
+    // SAFETY: `CS` selected ring 3, so the CPU pushed the user RSP and SS slots.
     let raw = frame as *mut InterruptFrame as *mut u64;
     let rsp = unsafe { raw.add(USER_RSP_SLOT).read() };
     let ss = unsafe { raw.add(USER_SS_SLOT).read() };
@@ -209,12 +249,15 @@ pub fn deliver(frame: &mut InterruptFrame, vector: u64) -> bool {
         frame: *frame,
         rsp,
         ss,
-        blocked: thread.signals.blocked,
+        blocked: thread.signals.blocked(),
     };
     if !thread.signals.push(saved) {
         return false;
     }
-    thread.signals.blocked |= 1 << signal;
+    thread
+        .signals
+        .blocked
+        .fetch_or(1 << signal, Ordering::AcqRel);
 
     // Enter the handler. Only `rdi` and `rsi` carry arguments; the rest is
     // zeroed so a handler cannot rely on, or leak, the faulting execution.
@@ -242,6 +285,133 @@ pub fn deliver(frame: &mut InterruptFrame, vector: u64) -> bool {
         raw.add(USER_SS_SLOT).write(USER_SS);
     }
     true
+}
+
+/// Try to deliver `vector` to a ring-3 handler.
+///
+/// Returns `false` when there is no handler or delivery is unsafe; the caller
+/// then takes the fatal path and kills the thread. On success the frame now
+/// enters the handler at ring 3.
+pub fn deliver(frame: &mut InterruptFrame, vector: u64) -> bool {
+    if frame.cs & 3 != 3 {
+        return false;
+    }
+    let Some(signal) = signal_for(vector) else {
+        return false;
+    };
+    let current = crate::thread::current();
+    if current.is_null() {
+        return false;
+    }
+    // SAFETY: the current thread owns this CPU and is the faulting thread.
+    let thread = unsafe { &mut *current };
+    if thread.job.killed() {
+        return false;
+    }
+    let Some((handler, restorer)) = thread.domain.signal_action(signal) else {
+        return false;
+    };
+    if thread.signals.blocked() & (1 << signal) != 0 {
+        return false;
+    }
+
+    let value = if vector == 14 {
+        crate::arch::x86_64::read_cr2()
+    } else {
+        0
+    };
+    if !thread.signals.allow_retry(frame.rip, value) {
+        crate::console::force_print(format_args!(
+            "xero: signal retry limit reached for signal {signal} at rip={:#x}\n",
+            frame.rip,
+        ));
+        return false;
+    }
+
+    enter_handler(frame, thread, signal, value, handler, restorer)
+}
+
+/// Deliver one pending, unblocked, catchable signal, if any.
+///
+/// Called at each return-to-user boundary: after a syscall dispatch and after a
+/// non-exception interrupt that returns to ring 3. A signal with no handler
+/// takes its default action and terminates the process; the caller does not
+/// return. A delivery that cannot enter the handler leaves the bit pending, so
+/// the next boundary retries instead of silently losing it.
+pub fn deliver_pending(frame: &mut InterruptFrame) {
+    if frame.cs & 3 != 3 {
+        return;
+    }
+    let current = crate::thread::current();
+    if current.is_null() {
+        return;
+    }
+    // SAFETY: the current thread owns this CPU and is the frame's thread.
+    let thread = unsafe { &mut *current };
+    if thread.job.killed() {
+        return;
+    }
+    let ready = thread.signals.ready();
+    if ready == 0 {
+        return;
+    }
+    let signal = ready.trailing_zeros() as u64;
+    // Leave the bit pending when no more handler frames fit; a later boundary
+    // will deliver it after the deepest handler returns.
+    if thread.signals.depth >= MAX_HANDLER_DEPTH {
+        return;
+    }
+
+    let Some((handler, restorer)) = thread.domain.signal_action(signal) else {
+        // Default action: the uncaught request ends the process. A job owner
+        // that needs an immediate, uncatchable stop still uses kill.
+        thread
+            .signals
+            .pending
+            .fetch_and(!(1 << signal), Ordering::AcqRel);
+        crate::process::exit_current(SIGNAL_STATUS_BASE + signal);
+        crate::thread::exit();
+    };
+
+    // Clear before entry: a second post during the handler is a new request.
+    thread
+        .signals
+        .pending
+        .fetch_and(!(1 << signal), Ordering::AcqRel);
+    if !enter_handler(frame, thread, signal, 0, handler, restorer) {
+        // The user stack or restorer slot was unusable. Keep the request so a
+        // later boundary can retry it.
+        thread
+            .signals
+            .pending
+            .fetch_or(1 << signal, Ordering::Release);
+    }
+}
+
+/// Replace the calling thread's blocked mask.
+pub fn set_mask(mask: u64) -> Result<(), u64> {
+    if !valid_mask(mask) {
+        return Err(crate::user::EINVAL);
+    }
+    let current = crate::thread::current();
+    if current.is_null() {
+        return Err(crate::user::EINVAL);
+    }
+    // SAFETY: the current thread owns this CPU.
+    unsafe {
+        (*current).signals.blocked.store(mask, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// The calling thread's blocked mask.
+pub fn mask() -> Result<u64, u64> {
+    let current = crate::thread::current();
+    if current.is_null() {
+        return Err(crate::user::EINVAL);
+    }
+    // SAFETY: the current thread owns this CPU.
+    Ok(unsafe { (*current).signals.blocked() })
 }
 
 /// Restore the context saved by the most recent delivery.
@@ -278,6 +448,9 @@ pub fn sigreturn(frame: &mut InterruptFrame) -> Result<(), u64> {
         raw.add(USER_RSP_SLOT).write(saved.rsp);
         raw.add(USER_SS_SLOT).write(USER_SS);
     }
-    thread.signals.blocked = saved.blocked;
+    thread
+        .signals
+        .blocked
+        .store(saved.blocked, Ordering::Release);
     Ok(())
 }

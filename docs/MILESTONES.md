@@ -19,7 +19,7 @@ promise; it is an artifact.
 | M11 | Linux | Linux syscall personality, run busybox |
 | M12 | Network | virtio-net driver, TCP/IP server, sockets |
 
-**Status:** M0–M8 are complete, M9 is in progress, and M10 stages B1–B6a are
+**Status:** M0–M8 are complete, M9 is in progress, and M10 stages B1–B6b are
 complete. Memory objects map zero-copy
 into several domains, capability handles transfer over endpoints, blocked IPC has
 deadlines, and a user-space ring over a shared page carries bulk records with
@@ -308,6 +308,31 @@ and verifies both stores complete. The monitor reports
 `signals: ok (handler, page repair, sigreturn)`. There is no asynchronous send,
 user mask, `EINTR`, alternate stack, or context rewriting; those are B6b. See
 [ADR-0054](adr/0054-fault-signals.md).
+
+M10 B6b adds asynchronous catchable signals, a per-thread mask, and `EINTR`.
+`SIGUSR1`, `SIGUSR2`, and `SIGTERM` are postable only through
+`SYS_JOB_CONTROL` action 3, so the sender must hold `KILL` on the target job and
+the signal reaches that job's members without a new syscall number. Pending
+state is one atomic bitmask per thread: a second identical post coalesces, the
+mask is not inherited across `SYS_EXEC`, and only async bits can be posted.
+`SYS_SIGNAL` operations 2 and 3 set and read the mask, refusing a bit outside
+the supported set with `EINVAL`. Delivery picks the lowest pending bit that is
+not masked at each return-to-user boundary, whether it is a syscall return or
+an interrupt; the B6a handler entry and `SYS_SIGRETURN` path are reused, a
+failed entry leaves the bit pending, and an uncaught async signal terminates the
+thread with status `0x516E0000 + signo`. Process wait, both IPC directions, and
+IRQ wait return `EINTR` (`u64::MAX - 10`) when a deliverable signal is pending,
+and there is no `SA_RESTART`, so a retried wait sees the handler's effect. A
+`SeqCst` pending/state protocol closes the post-versus-block race. Domain 22
+spawns a child ELF into a job with an inherited shared page, posts `SIGUSR1`,
+observes the handler magic, proves a masked request stays pending across 2000
+scheduler boundaries and then delivers, checks the mask round-trip and `EINVAL`,
+proves a blocked `SYS_RECV` returns `EINTR` only after the handler ran, and sees
+`SIGTERM` terminate the child with the encoded status. The monitor reports
+`signals-async: ok (post, delivery, mask)` and
+`signals-eintr: ok (blocked wait interrupted)`. There is still no alternate
+stack, no per-signal `sigaction` flags, and no `SIGKILL`. See
+[ADR-0055](adr/0055-async-signals.md).
 
 After M12: SMP scaling, interrupt remapping, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.

@@ -153,7 +153,12 @@ fn send_inner(
         let current = thread::current();
         // SAFETY: `current` is the calling thread, which is running right now.
         if !unsafe { thread::block_until(current, deadline) } {
-            return Err((crate::job::EKILLED, message));
+            let code = if thread::killed_current() {
+                crate::job::EKILLED
+            } else {
+                crate::signal::EINTR
+            };
+            return Err((code, message));
         }
         state.senders.push_back(current);
         drop(state);
@@ -182,6 +187,16 @@ fn send_inner(
             }
             // A receiver already popped us and made room; retry the send.
         }
+
+        // A catchable signal interrupts a full-queue wait. The message was not
+        // queued, so the caller still owns it and can send it again.
+        if thread::signal_pending() {
+            let mut state = endpoint.state.lock();
+            if let Some(index) = state.senders.iter().position(|&thread| thread == current) {
+                state.senders.remove(index);
+            }
+            return Err((crate::signal::EINTR, message));
+        }
     }
 }
 
@@ -207,7 +222,11 @@ pub fn recv(endpoint: &Endpoint, deadline: u64) -> Result<Message, u64> {
         let current = thread::current();
         // SAFETY: `current` is the calling thread, which is running right now.
         if !unsafe { thread::block_until(current, deadline) } {
-            return Err(crate::job::EKILLED);
+            return Err(if thread::killed_current() {
+                crate::job::EKILLED
+            } else {
+                crate::signal::EINTR
+            });
         }
         state.receivers.push_back(current);
         drop(state);
@@ -229,6 +248,20 @@ pub fn recv(endpoint: &Endpoint, deadline: u64) -> Result<Message, u64> {
             }
             // A sender already popped us; the message is in the handoff slot,
             // so loop and take it.
+        }
+
+        // A catchable signal interrupts an empty-queue wait. A message handed
+        // over by a sender wins: it is already ours, so return it before
+        // reporting the interruption.
+        if thread::signal_pending() {
+            if let Some(message) = thread::take_ipc() {
+                return Ok(message);
+            }
+            let mut state = endpoint.state.lock();
+            if let Some(index) = state.receivers.iter().position(|&thread| thread == current) {
+                state.receivers.remove(index);
+            }
+            return Err(crate::signal::EINTR);
         }
     }
 }

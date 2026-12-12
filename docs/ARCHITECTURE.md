@@ -418,6 +418,18 @@ the console control/multiport queues.
   `SYS_SIGRETURN` restores the saved frame through the syscall path, so the
   faulting instruction retries. A default action keeps the fatal path.
   See `kernel/src/signal.rs` and ADR-0054.
+- **Async signals:** `SIGUSR1`, `SIGUSR2`, and `SIGTERM` are posted to a job's
+  members by `SYS_JOB_CONTROL` action 3 under the sender's `KILL` right. Each
+  thread holds one atomic pending bitmask that coalesces repeats and is never
+  inherited across `SYS_EXEC`; `SYS_SIGNAL` ops 2/3 set and get a mask whose
+  bits outside the supported set are `EINVAL`. `deliver_pending` runs at every
+  return-to-user boundary, syscall or interrupt, and takes the lowest pending
+  unmasked bit, so a fault bit that is masked still uses the B6a fatal path
+  rather than being queued. `post_signal` and `block_until` share a `SeqCst`
+  pending/state protocol so a post racing a block cannot miss the wake, and
+  process wait, IPC send/receive, and IRQ wait return `EINTR` when a signal is
+  deliverable. Uncaught async signals terminate with status
+  `0x516E0000 + signo`. See ADR-0055.
 - **User mappings:** `map_page`/`map_pages` propagate the `USER` bit through
   every level of the page-table walk, so a leaf mapping is reachable from ring
   3. `Domain::map_region` does the same in a domain root and propagates the

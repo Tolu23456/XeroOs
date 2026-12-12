@@ -381,6 +381,20 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     );
     thread::spawn_in(signals_domain, "signals", sys::signals, 0);
 
+    // Asynchronous signals: a job owner posts SIGUSR1 to a child ELF, which
+    // receives it at a return-to-user boundary, and a blocked wait returns
+    // EINTR before the handler runs.
+    let signals_async_domain = Arc::new(
+        domain::Domain::with_address_space(22, "signals-async", 64, 128)
+            .expect("signals-async: address space"),
+    );
+    thread::spawn_in(
+        signals_async_domain,
+        "signals-async",
+        sys::signals_async,
+        0,
+    );
+
     // ELF64 loader: a ring-3 probe loads a real static executable, requires
     // status 0, and proves the loader rejects a bad header and a W^X segment.
     let elf_domain = Arc::new(

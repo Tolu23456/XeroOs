@@ -95,7 +95,11 @@ impl Process {
 
             // SAFETY: `current` is the calling thread, which is running now.
             if !unsafe { thread::block_until(current, deadline) } {
-                return Err(crate::job::EKILLED);
+                return Err(if thread::killed_current() {
+                    crate::job::EKILLED
+                } else {
+                    crate::signal::EINTR
+                });
             }
             state.waiters.push(current);
             drop(state);
@@ -119,6 +123,20 @@ impl Process {
                 }
                 // The exiting side already drained the list and set the status;
                 // loop and return it.
+            }
+
+            // A catchable signal makes the wait interruptible. Report an exit
+            // that raced the signal first: the parent asked for the status and
+            // it is available now.
+            if thread::signal_pending() {
+                let mut state = self.state.lock();
+                if let Some(status) = state.status {
+                    return Ok(status);
+                }
+                if let Some(index) = state.waiters.iter().position(|&thread| thread == current) {
+                    state.waiters.swap_remove(index);
+                }
+                return Err(crate::signal::EINTR);
             }
         }
     }

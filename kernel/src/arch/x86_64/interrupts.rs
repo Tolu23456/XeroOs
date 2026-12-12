@@ -188,6 +188,13 @@ pub extern "C" fn interrupt_dispatch(frame: *mut InterruptFrame) {
             crate::arch::x86_64::halt_loop();
         }
     }
+
+    // Return-to-user boundary for asynchronous signals. Exceptions ran the
+    // fault path above; a ring-0 continuation (exit or a kernel thread) is
+    // skipped by the CS check inside.
+    if frame.vector > 31 && frame.cs & 3 == 3 {
+        crate::signal::deliver_pending(frame);
+    }
 }
 
 fn fatal_exception(frame: &InterruptFrame, vector: u64) -> ! {

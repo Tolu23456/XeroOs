@@ -44,6 +44,10 @@ fn main() {
     fs::write(&exec_wx, mark_segment_writable(&exec_bytes))
         .expect("failed to write the W^X exec ELF");
 
+    // The asynchronous-signal probe embeds a second ELF that inherits one
+    // shared memory object through `SYS_SPAWN_FDS`.
+    let async_child = link_user_elf(&cc, &manifest, &out, "signals_async_child", &[]);
+
     // The Rust user images are built by the Makefile's separate user workspace,
     // before cargo takes the kernel workspace lock. Build.rs only copies the
     // finished ELFs so `include_bytes!` can embed them; it never invokes cargo.
@@ -70,6 +74,7 @@ fn main() {
         "rustprobe",
         "shellprobe",
         "signals",
+        "signals_async",
     ] {
         let extra = match name {
             "jobs" => vec![
@@ -87,6 +92,10 @@ fn main() {
             ],
             "rustprobe" => vec![format!("-DRUST_ELF=\"{}\"", rust_hello.display())],
             "shellprobe" => vec![format!("-DXSH_ELF=\"{}\"", xsh.display())],
+            "signals_async" => vec![format!(
+                "-DASYNC_CHILD_ELF=\"{}\"",
+                async_child.display()
+            )],
             _ => Vec::new(),
         };
         build_user_image(&cc, &manifest, &out, name, &extra);
@@ -180,6 +189,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/jobs.S");
     println!("cargo:rerun-if-changed=../user/files.S");
     println!("cargo:rerun-if-changed=../user/signals.S");
+    println!("cargo:rerun-if-changed=../user/signals_async.S");
+    println!("cargo:rerun-if-changed=../user/signals_async_child.S");
     println!("cargo:rerun-if-changed=../user/hello_elf.S");
     println!("cargo:rerun-if-changed=../user/elfprobe.S");
     println!("cargo:rerun-if-changed=../user/fds_child.S");
