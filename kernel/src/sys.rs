@@ -1166,7 +1166,13 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                                 Ok(()) => 0,
                                 Err((code, message)) => {
                                     if let Some(cap) = message.cap {
-                                        let _ = domain.install(cap);
+                                        // Put the capability back where it
+                                        // came from. A refused transfer must
+                                        // not renumber a handle the caller
+                                        // still holds.
+                                        if let Err(cap) = domain.restore_cap(frame.rsi, cap) {
+                                            let _ = domain.install(cap);
+                                        }
                                     }
                                     code
                                 }

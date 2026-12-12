@@ -196,7 +196,10 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
     // The ring-3 benchmark compares the legacy gate with syscall/sysret. Its
     // numeric lines come from user space; this line only reports completion.
     let sysbench_start = time::ticks();
-    while !crate::sys::sysbench_done() && time::ticks().wrapping_sub(sysbench_start) < 600 {
+    // TCG can spend well over a second on the 8k-call benchmark; wait for
+    // completion, not for a particular speed. The probe reports FAIL itself
+    // if the numbers are wrong.
+    while !crate::sys::sysbench_done() && time::ticks().wrapping_sub(sysbench_start) < 1500 {
         core::hint::spin_loop();
     }
     if crate::sys::sysbench_done() {
@@ -211,7 +214,7 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
     // The capability probe deliberately repeats a refused cycle thousands of
     // times, which is slow under TCG. Give it room without weakening the
     // assertion: the monitor still fails if the probe exits nonzero.
-    while !crate::sys::caps_done() && time::ticks().wrapping_sub(caps_start) < 300 {
+    while !crate::sys::caps_done() && time::ticks().wrapping_sub(caps_start) < 900 {
         core::hint::spin_loop();
     }
     if crate::sys::caps_done() {

@@ -229,18 +229,33 @@ pub fn tlb_shootdown() -> Option<u64> {
         return None;
     }
     ACTIVE_TLB_GENERATION.store(generation, Ordering::Release);
+
+    // Collect online CPUs before touching the local APIC: boot-time revocations
+    // run before `time::init` maps the APIC page, and no remote CPU exists yet.
+    let mut online = [0u32; MAX_CPUS];
+    let mut online_count = 0usize;
+    for id in 0..MAX_CPUS {
+        let cpu = crate::cpu::by_id(id);
+        if cpu.online.load(Ordering::Acquire) && online_count < MAX_CPUS {
+            online[online_count] = cpu.apic_id.load(Ordering::Acquire);
+            online_count += 1;
+        }
+    }
+    crate::domain::tag_tlb_quarantine(generation);
+    if online_count == 0 {
+        TLB_SHOOTDOWN_ACTIVE.store(false, Ordering::Release);
+        return Some(generation);
+    }
+
     let sender = apic::id();
     let mut targets = [0u32; MAX_CPUS];
     let mut target_count = 0;
-    for id in 0..MAX_CPUS {
-        let cpu = crate::cpu::by_id(id);
-        let apic_id = cpu.apic_id.load(Ordering::Acquire);
-        if cpu.online.load(Ordering::Acquire) && apic_id != sender {
+    for &apic_id in &online[..online_count] {
+        if apic_id != sender {
             targets[target_count] = apic_id;
             target_count += 1;
         }
     }
-    crate::domain::tag_tlb_quarantine(generation);
     if target_count == 0 {
         TLB_SHOOTDOWN_ACTIVE.store(false, Ordering::Release);
         return Some(generation);

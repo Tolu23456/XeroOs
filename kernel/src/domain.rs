@@ -342,6 +342,36 @@ impl Domain {
         Ok(cap)
     }
 
+    /// Put a capability back into the exact slot `handle` named, without
+    /// bumping the slot generation.
+    ///
+    /// A syscall that moves a capability out of the caller's table and then
+    /// fails before committing the transfer uses this so the caller's handle
+    /// keeps working. Re-installing through `install` would renumber it.
+    pub fn restore_cap(&self, handle: u64, cap: Cap) -> Result<(), Cap> {
+        let Some((index, generation)) = Self::decode_handle(handle) else {
+            return Err(cap);
+        };
+        let mut table = self.handles.lock();
+        let Some(slot) = table.get_mut(index) else {
+            return Err(cap);
+        };
+        // `take_cap` bumps the generation once. Accept exactly that single
+        // bump: if another install or close touched the slot first, its
+        // generation differs and the capability is installed normally.
+        let after_take = if generation == HANDLE_GENERATION_MASK {
+            1
+        } else {
+            generation + 1
+        };
+        if slot.cap.is_some() || slot.generation != after_take {
+            return Err(cap);
+        }
+        slot.generation = generation;
+        slot.cap = Some(cap);
+        Ok(())
+    }
+
     /// Drop a handle. Returns whether it named a live capability.
     pub fn close_cap(&self, handle: u64) -> bool {
         let Some((index, generation)) = Self::decode_handle(handle) else {

@@ -42,7 +42,7 @@ make test               # headless boot, KVM if available
 make test ACCEL=tcg     # same, without KVM
 ```
 
-`make test` boots under a 20 s timeout and asserts marker lines from
+`make test` boots under a 30 s timeout and asserts marker lines from
 `serial.log`. A timing-sensitive TCG failure under host load is usually a
 flake; rerun once alone before changing code. If it is deterministic, fix it.
 
