@@ -365,19 +365,34 @@ There is no current kernel syscall for the following operations:
   durability level; returns the committed sequence. Requires `CONTROL`.
   Not implemented.
 - **Server bootstrap/mount:** no current syscall creates a server-backed `Dir`
-  proxy, installs an epoch, or attaches a per-client ring. This needs a
-  supervisor-facing mount/attach ABI or an explicit privileged service protocol;
-  it must not be hidden in `SYS_OPEN`.
+  proxy, installs an epoch, or attaches a per-client ring. ADR-0053 proposes
+  `SYS_FS_MOUNT` 35 and `SYS_FS_ATTACH` 36, subject to owner approval. The
+  proposal uses a distinct boot-issued `FsManager`, kernel-checked mount epochs,
+  and per-attachment capabilities; descendant revocation also needs a proxy
+  lineage tree because current `SYS_OPEN` creates fresh lineages. It is not
+  implemented and must not be hidden in `SYS_OPEN`. Delivering reduced
+  server-side rights also needs a kernel-internal attenuated-transfer helper:
+  current `SYS_SEND_CAP` and `SYS_SPAWN_FDS` preserve the transferred rights.
 - **File bulk mapping:** no current syscall maps a file range into a client.
   The shared-memory ring described here is explicit I/O bulk transport, not
   file `mmap`; file-backed mappings remain an open M9 item.
+- **Ring ownership for a kernel proxy:** this document specifies one 17-page
+  bidirectional object with client-produced requests and server-produced replies.
+  ADR-0053 instead recommends a kernel-produced request ring and a server-
+  produced reply ring, each with producer-only write access. With current
+  object-wide mapping rights, that requires two directionally restricted
+  `MemoryObject`s (9 pages each) rather than the current combined layout. The
+  owner must reconcile the layouts before implementation. Existing 1024-byte
+  syscall I/O still copies through the kernel; this proposal does not claim
+  application-to-server zero-copy or file `mmap`.
 - **Atomic transaction/recovery:** no current syscall exposes a transaction or
   journal. Atomic rename and block recovery are server protocol guarantees and
   need no user-visible transaction syscall for the initial slice.
 
-Numbers 31–34 follow the existing filesystem numbering scheme, but reserving
-them here does not change the fixed ABI. The owner must approve and implement
-any new syscall; this task adds no kernel code or number.
+Numbers 31–34 remain proposals for rename/stat/enumerate/sync. ADR-0053 proposes
+35–36 for mount/attach. None of these numbers is implemented or reserved by
+these documents. The owner must approve and implement any new syscall; T5 adds
+no kernel code or ABI number.
 
 ## 10. Worked traces
 
