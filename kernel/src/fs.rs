@@ -20,6 +20,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::cap::{EACCES, ENOMEM, ENOENT};
+use crate::fsproxy::{DirBackend, ProxyNode};
 use crate::sync::SpinLock;
 use crate::user::EINVAL;
 
@@ -181,12 +182,42 @@ impl Drop for Node {
 /// A directory capability's object.
 pub struct Dir {
     node: Arc<Node>,
+    /// Kernel-owned backend tag; no user buffer can select or mutate it.
+    backend: DirBackend,
+    /// Present for server proxies; tmpfs retains the historical flat lineage.
+    authority: Option<Arc<ProxyNode>>,
 }
 
 impl Dir {
     /// Wrap a node, or `None` when it is a file.
     pub fn new(node: Arc<Node>) -> Option<Self> {
-        node.is_dir().then_some(Self { node })
+        node.is_dir().then_some(Self {
+            node,
+            backend: DirBackend::KernelTmpfs,
+            authority: None,
+        })
+    }
+
+    /// Construct a server-backed directory only from kernel code (F2).
+    pub(crate) fn server_proxy(mount_id: u64, epoch: u64, parent: Option<&Arc<ProxyNode>>) -> Self {
+        let authority = parent.map(ProxyNode::child).unwrap_or_else(ProxyNode::root);
+        Self {
+            node: Node::dir(b"proxy"),
+            backend: DirBackend::ServerProxy(crate::fsproxy::ServerProxy::new(mount_id, epoch)),
+            authority: Some(authority),
+        }
+    }
+
+    pub fn backend(&self) -> &DirBackend {
+        &self.backend
+    }
+
+    pub fn is_server_proxy(&self) -> bool {
+        matches!(&self.backend, DirBackend::ServerProxy(_))
+    }
+
+    pub(crate) fn authority(&self) -> Option<&Arc<ProxyNode>> {
+        self.authority.as_ref()
     }
 
     /// Resolve a relative path inside this subtree.
@@ -267,6 +298,7 @@ impl Dir {
 pub struct File {
     node: Arc<Node>,
     offset: AtomicU64,
+    authority: Option<Arc<ProxyNode>>,
 }
 
 impl File {
@@ -281,6 +313,7 @@ impl File {
         Ok(Self {
             node,
             offset: AtomicU64::new(0),
+            authority: None,
         })
     }
 

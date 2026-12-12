@@ -113,6 +113,30 @@ pub fn send_cap(
     send_inner(endpoint, message, deadline, Some(endpoint_object))
 }
 
+/// Mount/attachment setup only: attenuate before the capability becomes a
+/// queued edge. Public SYS_SEND_CAP intentionally does not call this helper.
+pub(crate) fn send_cap_attenuated(
+    endpoint: &Endpoint,
+    endpoint_object: &Arc<crate::cap::Object>,
+    cap: Cap,
+    target: crate::cap::Rights,
+    words: [u64; MESSAGE_WORDS],
+    deadline: u64,
+) -> Result<(), (u64, Message)> {
+    // Mount setup may request a broad mask, but it can never widen the source
+    // capability. GRANT is deliberately excluded from this internal path:
+    // the future server receives only attenuated operational authority.
+    let requested = cap
+        .rights
+        .intersection(target)
+        .without(crate::cap::Rights::GRANT);
+    let cap = match cap.attenuate(requested) {
+        Some(cap) => cap,
+        None => return Err((crate::cap::EACCES, Message { words, cap: Some(cap) })),
+    };
+    send_cap(endpoint, endpoint_object, Message { words, cap: Some(cap) }, deadline)
+}
+
 fn send_inner(
     endpoint: &Endpoint,
     message: Message,
@@ -315,5 +339,26 @@ pub fn self_test() {
         "ipc: second message"
     );
     assert_eq!(endpoint.queued(), 0, "ipc: drained queue");
-    println!("    ipc    : ok (queue)");
+
+    let source = crate::cap::Cap::new(
+        crate::cap::Object::try_arc(|| crate::cap::Object::Endpoint(Endpoint::new(1)))
+            .expect("ipc: transfer object"),
+        crate::cap::Rights::SEND | crate::cap::Rights::RECV | crate::cap::Rights::GRANT,
+    );
+    let endpoint_object = crate::cap::Object::try_arc(|| crate::cap::Object::Endpoint(Endpoint::new(1)))
+        .expect("ipc: transfer endpoint object");
+    let endpoint_ref = endpoint_object.endpoint().expect("ipc: transfer endpoint");
+    send_cap_attenuated(
+        endpoint_ref,
+        &endpoint_object,
+        source,
+        crate::cap::Rights::ALL,
+        [9, 0, 0, 0],
+        0,
+    ).expect("ipc: attenuated transfer");
+    let message = recv(endpoint_ref, 0).expect("ipc: attenuated receive");
+    let transferred = message.cap.expect("ipc: transferred capability");
+    assert!(transferred.allows(crate::cap::Rights::SEND | crate::cap::Rights::RECV));
+    assert!(!transferred.allows(crate::cap::Rights::GRANT));
+    println!("    ipc    : ok (queue, attenuated transfer)");
 }
