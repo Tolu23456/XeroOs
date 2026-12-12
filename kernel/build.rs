@@ -55,6 +55,10 @@ fn main() {
     let xsh = copy_user_elf(&manifest, &out, "XERO_XSH_ELF", "xsh.elf");
     // The shell embeds the child ELF into the tmpfs; sys.rs includes this copy.
     copy_user_elf(&manifest, &out, "XERO_XSH_CHILD_ELF", "xsh_child.elf");
+    // T6: the kernel spawns the filesystem servers and execs the supervisor.
+    copy_user_elf(&manifest, &out, "XERO_FSSERVER_ELF", "fsserver.elf");
+    copy_user_elf(&manifest, &out, "XERO_FSSUPERVISOR_ELF", "fssupervisor.elf");
+    copy_user_elf(&manifest, &out, "XERO_FSCLIENT_ELF", "fsclient.elf");
 
     for name in [
         "init",

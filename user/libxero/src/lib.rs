@@ -42,8 +42,12 @@ use core::fmt;
 
 /// Syscall numbers, fixed by the kernel ABI.
 pub mod sys {
+    pub const PING: u64 = 0;
     pub const EXIT: u64 = 1;
     pub const WRITE: u64 = 2;
+    pub const ENDPOINT_CREATE: u64 = 3;
+    pub const SEND: u64 = 4;
+    pub const RECV: u64 = 5;
     pub const CLOSE: u64 = 6;
     pub const MEMORY_CREATE: u64 = 8;
     pub const MAP: u64 = 9;
@@ -52,17 +56,31 @@ pub mod sys {
     pub const BIND: u64 = 12;
     pub const LOOKUP: u64 = 13;
     pub const WAIT: u64 = 15;
+    pub const ATTENUATE: u64 = 17;
+    pub const REVOKE: u64 = 18;
+    pub const JOB_CREATE: u64 = 22;
+    pub const JOB_CONTROL: u64 = 23;
+    pub const SEND_CAP: u64 = 7;
     pub const OPEN: u64 = 25;
     pub const READ: u64 = 26;
     pub const FILE_WRITE: u64 = 27;
     pub const SEEK: u64 = 28;
     pub const CREATE: u64 = 29;
     pub const UNLINK: u64 = 30;
+    pub const FS_MOUNT: u64 = 35;
+    pub const FS_ATTACH: u64 = 36;
     pub const SIGNAL: u64 = 37;
     pub const SIGRETURN: u64 = 38;
     pub const SPAWN_ELF: u64 = 40;
     pub const EXEC: u64 = 41;
     pub const SPAWN_FDS: u64 = 42;
+}
+
+/// Capability rights, as the kernel's bitmask. Only the bits a user program
+/// needs to name an attenuation are listed.
+pub mod rights {
+    pub const GRANT: u64 = 1 << 2;
+    pub const LOOKUP: u64 = 1 << 9;
 }
 
 /// Kernel errno values, as the signed return of a syscall.
@@ -72,6 +90,18 @@ pub const EBADF: i64 = -3;
 pub const EACCES: i64 = -4;
 pub const ENOMEM: i64 = -5;
 pub const ETIMEDOUT: i64 = -6;
+pub const ENOENT: i64 = -7;
+pub const EIO: i64 = -8;
+pub const EEXIST: i64 = -9;
+pub const ESTALE: i64 = -10;
+
+/// One endpoint message: an optional transferred capability handle followed by
+/// four words. The kernel writes this exact layout for `SYS_RECV`.
+#[repr(C)]
+pub struct Message {
+    pub cap: u64,
+    pub words: [u64; 4],
+}
 
 /// Bootstrap layout shared with `kernel/src/elf.rs`.
 pub const BOOTSTRAP_MAGIC: u64 = u64::from_le_bytes(*b"xeroboot");
@@ -366,10 +396,163 @@ pub fn unlink(dir: u64, name: &[u8]) -> Result<()> {
     result(unsafe { syscall3(sys::UNLINK, dir, ptr, len) }).map(|_| ())
 }
 
+/// Round-trip through the kernel fast path. Used to make a server delay long
+/// enough for a client to be observed with a request outstanding.
+pub fn ping() -> Result<()> {
+    // SAFETY: no pointer arguments.
+    result(unsafe { syscall0(sys::PING) }).map(|_| ())
+}
+
+/// Install a narrowed duplicate of `handle` in this domain.
+pub fn attenuate(handle: u64, rights: u64) -> Result<u64> {
+    // SAFETY: both arguments are plain values; the kernel checks that the
+    // requested mask is a subset of the handle's current rights.
+    result(unsafe { syscall2(sys::ATTENUATE, handle, rights) })
+}
+
+/// Move `handle` through `endpoint`. The sender loses the handle.
+pub fn send_cap(endpoint: u64, handle: u64, words: [u64; 4]) -> Result<()> {
+    // SAFETY: the kernel validates the endpoint handle, the moved handle, and
+    // the four plain words.
+    result(unsafe {
+        syscall6(
+            sys::SEND_CAP,
+            endpoint,
+            handle,
+            words[0],
+            words[1],
+            words[2],
+            words[3],
+        )
+    })
+    .map(|_| ())
+}
+
+/// Create a child job charged with the given limits.
+pub fn job_create(name: &[u8], frames: u64, threads: u64, children: u64) -> Result<u64> {
+    let (ptr, len) = ptr_len(name);
+    // SAFETY: `name` is a live byte slice; the kernel copies it before return.
+    result(unsafe {
+        syscall6(
+            sys::JOB_CREATE,
+            ptr,
+            len,
+            frames,
+            threads,
+            children,
+            0,
+        )
+    })
+}
+
+/// Kill a job and its descendants. Requires `KILL` on the handle.
+pub fn job_kill(job: u64) -> Result<()> {
+    // SAFETY: handles are plain values; the kernel validates them.
+    result(unsafe { syscall3(sys::JOB_CONTROL, job, 2, 0) }).map(|_| ())
+}
+
+/// As [`spawn_fds`], but the child is charged to `job` instead of this job.
+pub fn spawn_fds_in(image: &[u8], job: u64, handles: &[u64]) -> Result<u64> {
+    const MAX_INHERIT: usize = 8;
+    if handles.len() > MAX_INHERIT {
+        return Err(EINVAL);
+    }
+    let (ptr, len) = ptr_len(image);
+    // SAFETY: `image` and `handles` are live slices for their lengths.
+    result(unsafe {
+        syscall6(
+            sys::SPAWN_FDS,
+            ptr,
+            len,
+            job,
+            handles.as_ptr() as u64,
+            handles.len() as u64,
+            0,
+        )
+    })
+}
+
 /// Close a handle.
 pub fn close(handle: u64) -> Result<()> {
     // SAFETY: a handle is a plain value; the kernel validates it.
     result(unsafe { syscall1(sys::CLOSE, handle) }).map(|_| ())
+}
+
+/// Create a fresh endpoint and return its handle.
+pub fn endpoint_create() -> Result<u64> {
+    // SAFETY: no pointer arguments.
+    result(unsafe { syscall0(sys::ENDPOINT_CREATE) })
+}
+
+/// Send four words to `endpoint`, blocking for at most `timeout_ms` (0 selects
+/// the kernel's bounded default).
+pub fn send(endpoint: u64, words: [u64; 4], timeout_ms: u64) -> Result<()> {
+    // SAFETY: words are plain values and the handle is validated by the kernel.
+    result(unsafe {
+        syscall6(
+            sys::SEND,
+            endpoint,
+            words[0],
+            words[1],
+            words[2],
+            words[3],
+            timeout_ms,
+        )
+    })
+    .map(|_| ())
+}
+
+/// Receive one message. A transferred capability, if present, is installed in
+/// this domain and its handle is returned in [`Message::cap`].
+pub fn recv(endpoint: u64, timeout_ms: u64) -> Result<Message> {
+    let mut buffer = [0u64; 5];
+    // SAFETY: `buffer` is a live writable array of exactly the 40 bytes the
+    // kernel writes for one message.
+    result(unsafe { syscall3(sys::RECV, endpoint, buffer.as_mut_ptr() as u64, timeout_ms) })?;
+    Ok(Message {
+        cap: buffer[0],
+        words: [buffer[1], buffer[2], buffer[3], buffer[4]],
+    })
+}
+
+/// Revoke this capability's lineage, invalidating every handle and mapping
+/// derived from it. Requires `CONTROL`.
+pub fn revoke(handle: u64) -> Result<()> {
+    // SAFETY: a handle is a plain value; the kernel validates it.
+    result(unsafe { syscall1(sys::REVOKE, handle) }).map(|_| ())
+}
+
+/// Create or restart a filesystem mount. `mode` is 0 (create) or 1 (restart).
+///
+/// The caller must hold the boot `FsManager` with `MOUNT`; `server` is a live
+/// process handle and `bootstrap` is an endpoint with `SEND|RECV|GRANT`.
+pub fn fs_mount(
+    mode: u64,
+    manager: u64,
+    restart_root: u64,
+    server: u64,
+    bootstrap: u64,
+    timeout_ms: u64,
+) -> Result<u64> {
+    // SAFETY: every argument is a plain value; the kernel validates handles and
+    // the timeout before it performs any handshake.
+    result(unsafe {
+        syscall6(
+            sys::FS_MOUNT,
+            mode,
+            manager,
+            restart_root,
+            server,
+            bootstrap,
+            timeout_ms,
+        )
+    })
+}
+
+/// Attach this domain to a live server-backed directory.
+pub fn fs_attach(dir: u64, timeout_ms: u64) -> Result<u64> {
+    // SAFETY: handles and the timeout are plain values.
+    result(unsafe { syscall3(sys::FS_ATTACH, dir, timeout_ms, 0) })
 }
 
 /// Load a static ELF64 executable into a fresh process.
