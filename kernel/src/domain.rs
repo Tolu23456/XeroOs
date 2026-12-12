@@ -154,6 +154,13 @@ pub struct Domain {
     handles: SpinLock<Vec<HandleSlot>>,
     /// `MemoryObject` mappings. The frames belong to the object, not the domain.
     mappings: SpinLock<Vec<Mapping>>,
+    /// Fault-signal handler and restorer addresses, indexed by signal number.
+    ///
+    /// Handlers are per domain; the saved context, blocked mask, and handler
+    /// depth are per thread. B6a has no asynchronous sender, so only the
+    /// faulting thread reads this table on its own behalf.
+    signal_handlers: [AtomicU64; crate::signal::SIGNAL_SLOTS],
+    signal_restorers: [AtomicU64; crate::signal::SIGNAL_SLOTS],
     focus_seq: AtomicU64,
     reclaimed: AtomicUsize,
     kernel: bool,
@@ -183,6 +190,8 @@ impl Domain {
             user_root: AtomicUsize::new(0),
             handles: SpinLock::new((0..MAX_HANDLES).map(|_| HandleSlot::empty()).collect()),
             mappings: SpinLock::new(Vec::new()),
+            signal_handlers: core::array::from_fn(|_| AtomicU64::new(0)),
+            signal_restorers: core::array::from_fn(|_| AtomicU64::new(0)),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
             kernel: false,
@@ -205,6 +214,8 @@ impl Domain {
             user_root: AtomicUsize::new(pml4_phys()),
             handles: SpinLock::new((0..MAX_HANDLES).map(|_| HandleSlot::empty()).collect()),
             mappings: SpinLock::new(Vec::new()),
+            signal_handlers: core::array::from_fn(|_| AtomicU64::new(0)),
+            signal_restorers: core::array::from_fn(|_| AtomicU64::new(0)),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
             kernel: true,
@@ -214,6 +225,70 @@ impl Domain {
     /// Frames currently charged to this domain.
     pub fn charged(&self) -> usize {
         self.charged.load(Ordering::Acquire)
+    }
+
+    /// Install the handler and restorer for `signal`, or clear it when
+    /// `handler` is zero.
+    ///
+    /// Returns `EINVAL` for a signal B6a does not catch, the "ignore" action,
+    /// or an address that is not user code. The pair is written restorer-first
+    /// so a concurrent fault never observes a new handler with a stale
+    /// restorer; the fault path checks `handler != 0` last.
+    pub fn set_signal_action(
+        &self,
+        signal: u64,
+        handler: u64,
+        restorer: u64,
+    ) -> Result<(), u64> {
+        if !crate::signal::supported(signal) {
+            return Err(crate::user::EINVAL);
+        }
+        if handler == 0 {
+            self.signal_handlers[signal as usize].store(0, Ordering::Release);
+            self.signal_restorers[signal as usize].store(0, Ordering::Release);
+            return Ok(());
+        }
+        // `1` is the conventional "ignore" action. A fault signal cannot be
+        // ignored: the fault would either be lost or retried forever.
+        if handler == 1 {
+            return Err(crate::user::EINVAL);
+        }
+        if !crate::signal::valid_address(handler) || !crate::signal::valid_address(restorer) {
+            return Err(crate::user::EINVAL);
+        }
+        self.signal_restorers[signal as usize].store(restorer, Ordering::Release);
+        self.signal_handlers[signal as usize].store(handler, Ordering::Release);
+        Ok(())
+    }
+
+    /// The installed handler for `signal`, or zero for the default action.
+    pub fn signal_handler(&self, signal: u64) -> u64 {
+        self.signal_handlers[signal as usize].load(Ordering::Acquire)
+    }
+
+    /// The handler and restorer for `signal`, or `None` when it is not caught.
+    pub fn signal_action(&self, signal: u64) -> Option<(u64, u64)> {
+        let handler = self.signal_handlers[signal as usize].load(Ordering::Acquire);
+        if handler == 0 {
+            return None;
+        }
+        let restorer = self.signal_restorers[signal as usize].load(Ordering::Acquire);
+        if restorer == 0 {
+            return None;
+        }
+        Some((handler, restorer))
+    }
+
+    /// Drop every handler. Used by `exec`: the new image has not installed
+    /// anything, and an inherited handler address would point into the old
+    /// image.
+    pub fn clear_signal_actions(&self) {
+        for slot in &self.signal_handlers {
+            slot.store(0, Ordering::Release);
+        }
+        for slot in &self.signal_restorers {
+            slot.store(0, Ordering::Release);
+        }
     }
 
     /// The job this domain spends from.

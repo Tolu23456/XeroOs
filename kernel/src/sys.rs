@@ -109,6 +109,16 @@ pub const SYS_CREATE: u64 = 29;
 /// length. An open description keeps the file alive.
 pub const SYS_UNLINK: u64 = 30;
 
+/// Control a fault-signal action: `rdi` operation (0 install, 1 query),
+/// `rsi` signal, `rdx` handler (`0` restores the default, `1` is refused),
+/// `r10` restorer, `r8` flags (must be zero). B6a accepts `SIGILL`, `SIGBUS`,
+/// `SIGFPE`, and `SIGSEGV` only. Query returns the handler or zero.
+pub const SYS_SIGNAL: u64 = 37;
+
+/// Return from a fault handler: no arguments. Restores the context the kernel
+/// saved when it entered the handler.
+pub const SYS_SIGRETURN: u64 = 38;
+
 /// Load a static ELF64 executable: `rdi` image pointer, `rsi` byte length,
 /// `rdx` job handle (0 selects the caller's job; otherwise requires SPAWN).
 /// Returns a process handle carrying WAIT|GRANT|CONTROL.
@@ -164,6 +174,9 @@ static BLOCK_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/virtio_blo
 static JOBS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/jobs.bin"));
 /// Ring-3 tmpfs and path-containment probe.
 static FILES_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/files.bin"));
+
+/// Ring-3 synchronous fault-signal probe.
+static SIGNALS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/signals.bin"));
 
 /// Ring-3 ELF loader probe (embeds a real ELF64 payload plus a W^X variant).
 static ELF_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elfprobe.bin"));
@@ -267,6 +280,9 @@ static JOBS_DONE: AtomicBool = AtomicBool::new(false);
 static JOBS_FAILED: AtomicBool = AtomicBool::new(false);
 static FILES_DONE: AtomicBool = AtomicBool::new(false);
 static FILES_FAILED: AtomicBool = AtomicBool::new(false);
+
+static SIGNALS_DONE: AtomicBool = AtomicBool::new(false);
+static SIGNALS_FAILED: AtomicBool = AtomicBool::new(false);
 
 static ELF_DONE: AtomicBool = AtomicBool::new(false);
 static ELF_FAILED: AtomicBool = AtomicBool::new(false);
@@ -714,6 +730,16 @@ pub fn files_finished() -> bool {
 /// Whether the files probe exited cleanly.
 pub fn files_ok() -> bool {
     FILES_DONE.load(Ordering::Acquire) && !FILES_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the fault-signal probe has reported, successfully or not.
+pub fn signals_finished() -> bool {
+    SIGNALS_DONE.load(Ordering::Acquire) || SIGNALS_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the fault-signal probe exited cleanly.
+pub fn signals_ok() -> bool {
+    SIGNALS_DONE.load(Ordering::Acquire) && !SIGNALS_FAILED.load(Ordering::Acquire)
 }
 
 /// Whether the ELF probe has reported, successfully or not.
@@ -1478,6 +1504,31 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 Err(code) => code,
             };
         }
+        SYS_SIGNAL => {
+            // Install, clear, or query a fault handler. The restorer is a user
+            // thunk that calls SYS_SIGRETURN; the kernel never writes code.
+            let domain = current_domain();
+            frame.rax = if frame.r8 != 0 || !crate::signal::supported(frame.rsi) {
+                EINVAL
+            } else {
+                match frame.rdi {
+                    0 => match domain.set_signal_action(frame.rsi, frame.rdx, frame.r10) {
+                        Ok(()) => 0,
+                        Err(code) => code,
+                    },
+                    1 => domain.signal_handler(frame.rsi),
+                    _ => EINVAL,
+                }
+            };
+        }
+        SYS_SIGRETURN => {
+            // Restore the context of the interrupted instruction. The frame is
+            // rewritten in place, so the return path resumes it directly. The
+            // saved `rax` must survive, so success does not write the frame.
+            if let Err(code) = crate::signal::sigreturn(frame) {
+                frame.rax = code;
+            }
+        }
         SYS_EXEC => {
             let len = frame.rsi as usize;
             if len == 0 || len > MAX_IMAGE_BYTES {
@@ -1505,6 +1556,8 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             let count = domain.live_handles(&mut handles);
             match crate::elf::exec(domain, &image, &handles[..count], &args) {
                 Ok((entry, released)) => {
+                    domain.clear_signal_actions();
+                    crate::thread::reset_signals();
                     let after = domain.charged();
                     EXEC_RELEASED.store(released, Ordering::Release);
                     EXEC_CHARGED_BEFORE.store(before, Ordering::Release);
@@ -2076,6 +2129,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     FILES_DONE.store(true, Ordering::Release);
                     if !success {
                         FILES_FAILED.store(true, Ordering::Release);
+                    }
+                }
+                "signals" => {
+                    SIGNALS_DONE.store(true, Ordering::Release);
+                    if !success {
+                        SIGNALS_FAILED.store(true, Ordering::Release);
                     }
                 }
                 "elfprobe" => {
@@ -2651,6 +2710,11 @@ pub extern "C" fn files(_arg: usize) -> ! {
 /// Run the ELF64 loader probe.
 pub extern "C" fn elfprobe(_arg: usize) -> ! {
     run_image(ELF_PROBE_IMAGE, 0)
+}
+
+/// Run the synchronous fault-signal probe.
+pub extern "C" fn signals(_arg: usize) -> ! {
+    run_image(SIGNALS_IMAGE, 0)
 }
 
 /// Run the exec and inherited-handle probe.

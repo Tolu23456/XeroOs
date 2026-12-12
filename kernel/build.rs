@@ -69,6 +69,7 @@ fn main() {
         "execprobe",
         "rustprobe",
         "shellprobe",
+        "signals",
     ] {
         let extra = match name {
             "jobs" => vec![
@@ -178,6 +179,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/exit.S");
     println!("cargo:rerun-if-changed=../user/jobs.S");
     println!("cargo:rerun-if-changed=../user/files.S");
+    println!("cargo:rerun-if-changed=../user/signals.S");
     println!("cargo:rerun-if-changed=../user/hello_elf.S");
     println!("cargo:rerun-if-changed=../user/elfprobe.S");
     println!("cargo:rerun-if-changed=../user/fds_child.S");

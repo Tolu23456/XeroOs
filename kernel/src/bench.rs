@@ -335,6 +335,18 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         println!("    files  : FAIL");
     }
 
+    // Synchronous fault signals: a ring-3 handler maps the faulting page and
+    // returns, so the interrupted store retries and completes.
+    let signals_start = time::ticks();
+    while !crate::sys::signals_finished() && time::ticks().wrapping_sub(signals_start) < 400 {
+        core::hint::spin_loop();
+    }
+    if crate::sys::signals_ok() {
+        println!("    signals: ok (handler, page repair, sigreturn)");
+    } else {
+        println!("    signals: FAIL");
+    }
+
     // A ring-3 probe loads a real ELF64 executable, waits for status 0, and
     // requires the loader to refuse a bad header and a writable-executable
     // segment. The payload checks its own zeroed BSS before it exits.

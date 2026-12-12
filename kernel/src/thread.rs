@@ -82,6 +82,8 @@ pub struct Thread {
     /// The job this thread is charged to. Read by the scheduler on every
     /// preemption to decide whether the thread may keep the CPU.
     pub job: Arc<crate::job::Job>,
+    /// Fault-signal context. Only the owning CPU touches this.
+    pub signals: crate::signal::SignalState,
 }
 
 // SAFETY: a `Thread` is owned by exactly one CPU at a time. The scheduler
@@ -183,6 +185,7 @@ fn create_capped(
         timed_out: AtomicBool::new(false),
         woken_by_kill: AtomicBool::new(false),
         process: SpinLock::new(process),
+        signals: crate::signal::SignalState::new(),
     });
 
     let thread = Box::into_raw(thread);
@@ -291,6 +294,7 @@ pub fn init() {
         timed_out: AtomicBool::new(false),
         woken_by_kill: AtomicBool::new(false),
         process: SpinLock::new(None),
+        signals: crate::signal::SignalState::new(),
     });
     LIVE.fetch_add(1, Ordering::Relaxed);
     // The boot thread is reaped like any other, so it must be charged and
@@ -409,6 +413,19 @@ fn try_spawn_on_process(
 /// The thread currently running on this CPU.
 pub fn current() -> *mut Thread {
     cpu::current().current.load(Ordering::Relaxed)
+}
+
+/// Forget the calling thread's signal state.
+///
+/// `exec` keeps the thread but replaces the image, so handler frames recorded
+/// against the old image must not survive. Only the owning CPU calls this.
+pub fn reset_signals() {
+    let current = self::current();
+    if current.is_null() {
+        return;
+    }
+    // SAFETY: `current` is the live thread on this CPU and we are its owner.
+    unsafe { (*current).signals.reset() };
 }
 
 /// Threads parked in a blocking IPC call, across all CPUs.

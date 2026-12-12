@@ -19,7 +19,7 @@ promise; it is an artifact.
 | M11 | Linux | Linux syscall personality, run busybox |
 | M12 | Network | virtio-net driver, TCP/IP server, sockets |
 
-**Status:** M0–M8 are complete, M9 is in progress, and M10 stages B1–B5 are
+**Status:** M0–M8 are complete, M9 is in progress, and M10 stages B1–B6a are
 complete. Memory objects map zero-copy
 into several domains, capability handles transfer over endpoints, blocked IPC has
 deadlines, and a user-space ring over a shared page carries bulk records with
@@ -294,6 +294,20 @@ list and the inherited directory capability cross the same ABI. The monitor
 reports `shell  : ok (argv, exec child)`. There is still no `SYS_FORK`, no
 environment, and no ring-3 console input, so the shell is scripted. See
 [ADR-0045](adr/0045-bootstrap-arguments.md).
+
+M10 B6a adds synchronous fault signals. `SYS_SIGNAL` 37 installs, clears, or
+queries a handler for `SIGILL`, `SIGBUS`, `SIGFPE`, or `SIGSEGV`; the table is
+per domain and the saved context, blocked mask, and depth are per thread.
+`SYS_SIGRETURN` 38 restores the interrupted ring-3 frame, so a handler that
+maps the faulting page makes the faulting instruction retry and succeed. The
+kernel forces the ring-3 selectors and sanitizes the saved flags, keeps the
+per-thread context stack bounded to four, and kills a handler that repeats the
+same fault more than three times. Domain 21 faults on two unmapped pages,
+allocates and maps each page in the handler, returns through `SYS_SIGRETURN`,
+and verifies both stores complete. The monitor reports
+`signals: ok (handler, page repair, sigreturn)`. There is no asynchronous send,
+user mask, `EINTR`, alternate stack, or context rewriting; those are B6b. See
+[ADR-0054](adr/0054-fault-signals.md).
 
 After M12: SMP scaling, interrupt remapping, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.

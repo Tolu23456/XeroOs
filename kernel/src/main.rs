@@ -27,6 +27,7 @@ mod job;
 mod memory;
 mod pci;
 mod process;
+mod signal;
 mod smp;
 mod sync;
 mod sys;
@@ -371,6 +372,14 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         domain::Domain::with_address_space(16, "files", 64, 128).expect("files: address space"),
     );
     thread::spawn_in(files_domain, "files", sys::files, 0);
+
+    // Fault signals: a ring-3 handler maps the page that faulted and returns
+    // through SYS_SIGRETURN, so the faulting store retries and succeeds.
+    let signals_domain = Arc::new(
+        domain::Domain::with_address_space(21, "signals", 64, 128)
+            .expect("signals: address space"),
+    );
+    thread::spawn_in(signals_domain, "signals", sys::signals, 0);
 
     // ELF64 loader: a ring-3 probe loads a real static executable, requires
     // status 0, and proves the loader rejects a bad header and a W^X segment.

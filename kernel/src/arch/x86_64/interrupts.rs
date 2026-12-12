@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The register state saved by `isr_common`, in increasing stack address.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct InterruptFrame {
     pub r15: u64,
     pub r14: u64,
@@ -173,7 +174,13 @@ pub extern "C" fn interrupt_dispatch(frame: *mut InterruptFrame) {
         0x80 => crate::sys::dispatch(frame),
         // The LAPIC spurious vector needs no EOI and no action.
         0xFF => {}
-        vector @ 0..=31 => fatal_exception(frame, vector),
+        vector @ 0..=31 => {
+            // A ring-3 fault becomes a signal when the domain installed a
+            // catchable handler. Everything else keeps the fatal path.
+            if !crate::signal::deliver(frame, vector) {
+                fatal_exception(frame, vector);
+            }
+        }
         vector => {
             crate::console::force_print(format_args!(
                 "xero: unexpected interrupt {vector}\n"

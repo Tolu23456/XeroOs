@@ -410,6 +410,14 @@ the console control/multiport queues.
   the stub sanitizes the saved RFLAGS before returning. The legacy `int 0x80`
   gate remains for compatibility and for the ring-0 self-test. `SYS_PING`
   proves the path and `SYS_EXIT` ends the smoke test.
+- **Fault signals:** an eligible ring-3 fault (`#DE`, `#UD`, `#GP`, `#PF`,
+  `#AC`) selects the domain's handler and saves the complete interrupt frame,
+  the user `RSP`/`SS`, and the blocked mask in the thread. Delivery writes a
+  user restorer address below the interrupted stack, forces the ring-3
+  selectors and safe flags, and enters the handler with `(signo, value)`.
+  `SYS_SIGRETURN` restores the saved frame through the syscall path, so the
+  faulting instruction retries. A default action keeps the fatal path.
+  See `kernel/src/signal.rs` and ADR-0054.
 - **User mappings:** `map_page`/`map_pages` propagate the `USER` bit through
   every level of the page-table walk, so a leaf mapping is reachable from ring
   3. `Domain::map_region` does the same in a domain root and propagates the

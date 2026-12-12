@@ -1,8 +1,8 @@
 //! Minimal `no_std` userland runtime for xero.
 //!
 //! This crate is the whole boundary between a Rust program and the kernel's
-//! existing syscall ABI (numbers 0–30 and 40–42). It contains three kinds of
-//! code and nothing else:
+//! existing syscall ABI (numbers 0–30, 37–38, and 40–42). It contains three
+//! kinds of code and nothing else:
 //!
 //! * the `syscall` primitive and thin, `unsafe`-free wrappers over it;
 //! * `_start`, the panic handler, and the `mem*` glue a bare-metal static link
@@ -58,6 +58,8 @@ pub mod sys {
     pub const SEEK: u64 = 28;
     pub const CREATE: u64 = 29;
     pub const UNLINK: u64 = 30;
+    pub const SIGNAL: u64 = 37;
+    pub const SIGRETURN: u64 = 38;
     pub const SPAWN_ELF: u64 = 40;
     pub const EXEC: u64 = 41;
     pub const SPAWN_FDS: u64 = 42;
