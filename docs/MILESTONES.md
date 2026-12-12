@@ -19,7 +19,7 @@ promise; it is an artifact.
 | M11 | Linux | Linux syscall personality, run busybox |
 | M12 | Network | virtio-net driver, TCP/IP server, sockets |
 
-**Status:** M0–M8 are complete, M9 is in progress, and M10 stages B1–B6b are
+**Status:** M0–M8 are complete, M9 is in progress, and M10 stages B1–B6c are
 complete. Memory objects map zero-copy
 into several domains, capability handles transfer over endpoints, blocked IPC has
 deadlines, and a user-space ring over a shared page carries bulk records with
@@ -351,6 +351,25 @@ proves a blocked `SYS_RECV` returns `EINTR` only after the handler ran, and sees
 `signals-eintr: ok (blocked wait interrupted)`. There is still no alternate
 stack, no per-signal `sigaction` flags, and no `SIGKILL`. See
 [ADR-0055](adr/0055-async-signals.md).
+
+M10 B6c adds alternate signal stacks. `SYS_SIGNAL` operations 4 and 5 set and
+read a per-thread `[base, size)` registration, and `r8` bit 0 on the install
+operation is `SIG_ONSTACK`, so a handler can ask to run away from a broken
+interrupted stack. The kernel validates only the range and alignment; the
+restorer write still goes through the fault-checked user copy, so a registered
+but unmapped stack falls back to the interrupted stack instead of dropping the
+signal. While a handler runs on the alternate stack the thread records it, so a
+second delivery keeps using the current stack and cannot overwrite the outer
+frame's restorer slot; `SYS_SIGRETURN` restores both the interrupted `RSP` and
+that state. `SYS_EXEC` clears the registration with the mask and pending bits.
+Domain 24 registers a four-page stack, takes a `SIGSEGV` on it, clears its own
+mask to let a nested fault arrive, proves the nested handler runs lower on the
+same stack, clears the registration, and proves the next handler runs on the
+interrupted stack, with `EINVAL` for every malformed registration and `EFAULT`
+for a bad read-out pointer. The monitor reports
+`signals-altstack: ok (onstack, nesting, clear)`. There is still no
+`sigaction` struct, `SA_RESTART`, `SA_NODEFER`, or `SIGKILL`. See
+[ADR-0056](adr/0056-alternate-signal-stacks.md).
 
 After M12: SMP scaling, interrupt remapping, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.

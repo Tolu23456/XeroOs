@@ -161,6 +161,7 @@ pub struct Domain {
     /// faulting thread reads this table on its own behalf.
     signal_handlers: [AtomicU64; crate::signal::SIGNAL_SLOTS],
     signal_restorers: [AtomicU64; crate::signal::SIGNAL_SLOTS],
+    signal_flags: [AtomicU64; crate::signal::SIGNAL_SLOTS],
     focus_seq: AtomicU64,
     reclaimed: AtomicUsize,
     kernel: bool,
@@ -192,6 +193,7 @@ impl Domain {
             mappings: SpinLock::new(Vec::new()),
             signal_handlers: core::array::from_fn(|_| AtomicU64::new(0)),
             signal_restorers: core::array::from_fn(|_| AtomicU64::new(0)),
+            signal_flags: core::array::from_fn(|_| AtomicU64::new(0)),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
             kernel: false,
@@ -216,6 +218,7 @@ impl Domain {
             mappings: SpinLock::new(Vec::new()),
             signal_handlers: core::array::from_fn(|_| AtomicU64::new(0)),
             signal_restorers: core::array::from_fn(|_| AtomicU64::new(0)),
+            signal_flags: core::array::from_fn(|_| AtomicU64::new(0)),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
             kernel: true,
@@ -239,13 +242,18 @@ impl Domain {
         signal: u64,
         handler: u64,
         restorer: u64,
+        flags: u64,
     ) -> Result<(), u64> {
         if !crate::signal::supported(signal) {
+            return Err(crate::user::EINVAL);
+        }
+        if flags & !crate::signal::SIG_ONSTACK != 0 {
             return Err(crate::user::EINVAL);
         }
         if handler == 0 {
             self.signal_handlers[signal as usize].store(0, Ordering::Release);
             self.signal_restorers[signal as usize].store(0, Ordering::Release);
+            self.signal_flags[signal as usize].store(0, Ordering::Release);
             return Ok(());
         }
         // `1` is the conventional "ignore" action. A fault signal cannot be
@@ -257,6 +265,7 @@ impl Domain {
             return Err(crate::user::EINVAL);
         }
         self.signal_restorers[signal as usize].store(restorer, Ordering::Release);
+        self.signal_flags[signal as usize].store(flags, Ordering::Release);
         self.signal_handlers[signal as usize].store(handler, Ordering::Release);
         Ok(())
     }
@@ -266,8 +275,9 @@ impl Domain {
         self.signal_handlers[signal as usize].load(Ordering::Acquire)
     }
 
-    /// The handler and restorer for `signal`, or `None` when it is not caught.
-    pub fn signal_action(&self, signal: u64) -> Option<(u64, u64)> {
+    /// The handler, restorer, and flags for `signal`, or `None` when it is not
+    /// caught.
+    pub fn signal_action(&self, signal: u64) -> Option<(u64, u64, u64)> {
         let handler = self.signal_handlers[signal as usize].load(Ordering::Acquire);
         if handler == 0 {
             return None;
@@ -276,7 +286,8 @@ impl Domain {
         if restorer == 0 {
             return None;
         }
-        Some((handler, restorer))
+        let flags = self.signal_flags[signal as usize].load(Ordering::Acquire);
+        Some((handler, restorer, flags))
     }
 
     /// Drop every handler. Used by `exec`: the new image has not installed
@@ -287,6 +298,9 @@ impl Domain {
             slot.store(0, Ordering::Release);
         }
         for slot in &self.signal_restorers {
+            slot.store(0, Ordering::Release);
+        }
+        for slot in &self.signal_flags {
             slot.store(0, Ordering::Release);
         }
     }

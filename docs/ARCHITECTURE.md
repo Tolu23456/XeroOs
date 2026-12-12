@@ -430,6 +430,15 @@ the console control/multiport queues.
   process wait, IPC send/receive, and IRQ wait return `EINTR` when a signal is
   deliverable. Uncaught async signals terminate with status
   `0x516E0000 + signo`. See ADR-0055.
+- **Alternate stacks:** `SYS_SIGNAL` ops 4 and 5 register and read a per-thread
+  `[base, size)` alternate stack, and `SIG_ONSTACK` (bit 0 of the install
+  flags) selects it for one handler. The restorer write uses the same
+  fault-checked user copy as every other write, so an unmapped registration
+  falls back to the interrupted stack instead of losing the signal. The thread
+  records while it is on the alternate stack, so a nested delivery keeps the
+  current stack and cannot overwrite the outer restorer slot; `SYS_SIGRETURN`
+  restores the previous state. The range is bounded to 4 KiB–1 MiB below
+  `USER_TOP`, and `SYS_EXEC` clears it. See ADR-0056.
 - **User mappings:** `map_page`/`map_pages` propagate the `USER` bit through
   every level of the page-table walk, so a leaf mapping is reachable from ring
   3. `Domain::map_region` does the same in a domain root and propagates the

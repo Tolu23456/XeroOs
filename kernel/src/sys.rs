@@ -191,6 +191,9 @@ static SIGNALS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/signals.
 /// Ring-3 asynchronous signal probe, with an embedded ELF helper.
 static SIGNALS_ASYNC_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/signals_async.bin"));
+/// Ring-3 alternate signal-stack probe.
+static SIGNALS_ALTSTACK_IMAGE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/signals_altstack.bin"));
 /// Ring-3 deterministic F1 mount/attach refusal probe.
 static MOUNTPROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mountprobe.bin"));
 
@@ -302,6 +305,9 @@ static SIGNALS_FAILED: AtomicBool = AtomicBool::new(false);
 
 static SIGNALS_ASYNC_DONE: AtomicBool = AtomicBool::new(false);
 static SIGNALS_ASYNC_FAILED: AtomicBool = AtomicBool::new(false);
+
+static SIGNALS_ALTSTACK_DONE: AtomicBool = AtomicBool::new(false);
+static SIGNALS_ALTSTACK_FAILED: AtomicBool = AtomicBool::new(false);
 
 static ELF_DONE: AtomicBool = AtomicBool::new(false);
 static ELF_FAILED: AtomicBool = AtomicBool::new(false);
@@ -769,6 +775,18 @@ pub fn signals_async_finished() -> bool {
 /// Whether the asynchronous-signal probe exited cleanly.
 pub fn signals_async_ok() -> bool {
     SIGNALS_ASYNC_DONE.load(Ordering::Acquire) && !SIGNALS_ASYNC_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the alternate-stack probe has reported.
+pub fn signals_altstack_finished() -> bool {
+    SIGNALS_ALTSTACK_DONE.load(Ordering::Acquire)
+        || SIGNALS_ALTSTACK_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the alternate-stack probe exited cleanly.
+pub fn signals_altstack_ok() -> bool {
+    SIGNALS_ALTSTACK_DONE.load(Ordering::Acquire)
+        && !SIGNALS_ALTSTACK_FAILED.load(Ordering::Acquire)
 }
 
 /// Whether the ELF probe has reported, successfully or not.
@@ -1537,37 +1555,60 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             // Install, clear, query, or mask a signal. The restorer is a user
             // thunk that calls SYS_SIGRETURN; the kernel never writes code.
             let domain = current_domain();
-            frame.rax = if frame.r8 != 0 {
-                EINVAL
-            } else {
-                match frame.rdi {
-                    0 => {
-                        if !crate::signal::supported(frame.rsi) {
-                            EINVAL
-                        } else {
-                            match domain.set_signal_action(frame.rsi, frame.rdx, frame.r10) {
-                                Ok(()) => 0,
-                                Err(code) => code,
-                            }
+            frame.rax = match frame.rdi {
+                // Install or clear. `r8` carries handler flags; only op 0
+                // accepts a non-zero flags word.
+                0 => {
+                    if !crate::signal::supported(frame.rsi) {
+                        EINVAL
+                    } else {
+                        match domain.set_signal_action(
+                            frame.rsi,
+                            frame.rdx,
+                            frame.r10,
+                            frame.r8,
+                        ) {
+                            Ok(()) => 0,
+                            Err(code) => code,
                         }
                     }
-                    1 => {
-                        if crate::signal::supported(frame.rsi) {
-                            domain.signal_handler(frame.rsi)
-                        } else {
-                            EINVAL
-                        }
-                    }
-                    2 => match crate::signal::set_mask(frame.rdx) {
-                        Ok(()) => 0,
-                        Err(code) => code,
-                    },
-                    3 => match crate::signal::mask() {
-                        Ok(mask) => mask,
-                        Err(code) => code,
-                    },
-                    _ => EINVAL,
                 }
+                1 | 2 | 3 | 4 | 5 if frame.r8 != 0 => EINVAL,
+                1 => {
+                    if crate::signal::supported(frame.rsi) {
+                        domain.signal_handler(frame.rsi)
+                    } else {
+                        EINVAL
+                    }
+                }
+                2 => match crate::signal::set_mask(frame.rdx) {
+                    Ok(()) => 0,
+                    Err(code) => code,
+                },
+                3 => match crate::signal::mask() {
+                    Ok(mask) => mask,
+                    Err(code) => code,
+                },
+                // Alternate stack: base in `rdx`, size in `r10`.
+                4 if frame.rsi == 0 => match crate::signal::set_altstack(frame.rdx, frame.r10) {
+                    Ok(()) => 0,
+                    Err(code) => code,
+                },
+                // Alternate stack read-out through a two-word user buffer.
+                5 if frame.rsi == 0 => match crate::signal::altstack() {
+                    Ok((base, size)) => {
+                        let mut words = [0u8; 16];
+                        words[..8].copy_from_slice(&base.to_le_bytes());
+                        words[8..].copy_from_slice(&size.to_le_bytes());
+                        match crate::user::copy_to_user(frame.rdx as usize, &words) {
+                            Ok(()) => 0,
+                            Err(code) => code,
+                        }
+                    }
+                    Err(code) => code,
+                },
+                4 | 5 => EINVAL,
+                _ => EINVAL,
             };
         }
         SYS_SIGRETURN => {
@@ -2267,6 +2308,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         SIGNALS_ASYNC_FAILED.store(true, Ordering::Release);
                     }
                 }
+                "signals-altstack" => {
+                    SIGNALS_ALTSTACK_DONE.store(true, Ordering::Release);
+                    if !success {
+                        SIGNALS_ALTSTACK_FAILED.store(true, Ordering::Release);
+                    }
+                }
                 "elfprobe" => {
                     ELF_DONE.store(true, Ordering::Release);
                     if !success {
@@ -2854,6 +2901,11 @@ pub extern "C" fn signals(_arg: usize) -> ! {
 /// Run the asynchronous catchable-signal probe.
 pub extern "C" fn signals_async(_arg: usize) -> ! {
     run_image(SIGNALS_ASYNC_IMAGE, 0)
+}
+
+/// Run the alternate-stack probe.
+pub extern "C" fn signals_altstack(_arg: usize) -> ! {
+    run_image(SIGNALS_ALTSTACK_IMAGE, 0)
 }
 
 /// Run the F1 mount/attach refusal probe with a real tmpfs Dir as its second

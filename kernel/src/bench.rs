@@ -361,6 +361,20 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         println!("    signals: async FAIL");
     }
 
+    // Alternate stacks: the handler runs on the registered pages, nesting
+    // keeps the outer frame, and clearing the registration falls back.
+    let altstack_start = time::ticks();
+    while !crate::sys::signals_altstack_finished()
+        && time::ticks().wrapping_sub(altstack_start) < 800
+    {
+        core::hint::spin_loop();
+    }
+    if crate::sys::signals_altstack_ok() {
+        println!("    signals: altstack ok (onstack, nesting, clear)");
+    } else {
+        println!("    signals: altstack FAIL");
+    }
+
     // A ring-3 probe loads a real ELF64 executable, waits for status 0, and
     // requires the loader to refuse a bad header and a writable-executable
     // segment. The payload checks its own zeroed BSS before it exits.

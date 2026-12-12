@@ -75,6 +75,7 @@ fn main() {
         "shellprobe",
         "signals",
         "signals_async",
+        "signals_altstack",
         "mountprobe",
     ] {
         let extra = match name {
@@ -192,6 +193,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/signals.S");
     println!("cargo:rerun-if-changed=../user/signals_async.S");
     println!("cargo:rerun-if-changed=../user/signals_async_child.S");
+    println!("cargo:rerun-if-changed=../user/signals_altstack.S");
     println!("cargo:rerun-if-changed=../user/mountprobe.S");
     println!("cargo:rerun-if-changed=../user/hello_elf.S");
     println!("cargo:rerun-if-changed=../user/elfprobe.S");

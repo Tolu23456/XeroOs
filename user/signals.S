@@ -4,7 +4,7 @@
  * The probe proves from ring 3 that:
  *
  *   - `SYS_SIGNAL` reports the default action and rejects an unsupported
- *     signal, the "ignore" action, a missing restorer, and nonzero flags;
+ *     signal, the "ignore" action, a missing restorer, and an unknown flag;
  *   - installing SIGSEGV makes it queryable;
  *   - a store to an unmapped page enters the handler with `rdi = SIGSEGV` and
  *     `rsi` equal to the faulting address;
@@ -74,12 +74,12 @@ _start:
     cmp rax, -2
     jne fail4
 
-    /* 5. nonzero flags are refused */
+    /* 5. an unknown flag bit is refused */
     mov rdi, 0
     mov esi, 11
     lea rdx, [rip + handler]
     lea r10, [rip + restorer]
-    mov r8d, 1
+    mov r8d, 2
     mov eax, 37
     syscall
     cmp rax, -2

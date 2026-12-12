@@ -10,6 +10,9 @@
 //! atomic bitmask per thread, so repeated sends coalesce and a sender can never
 //! grow kernel memory. A pending, unblocked signal is delivered at the next
 //! return-to-user boundary, and a blocked syscall returns [`EINTR`].
+//!
+//! B6c adds a per-thread alternate stack and the `SIG_ONSTACK` handler flag, so
+//! a handler can run when the interrupted stack is the broken resource.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -33,6 +36,14 @@ pub const EINTR: u64 = u64::MAX - 10;
 
 /// Signals a sender may post. Fault signals are synchronous only.
 const ASYNC_MASK: u64 = (1 << SIGUSR1) | (1 << SIGUSR2) | (1 << SIGTERM);
+
+/// Handler flag: run on the thread's alternate stack when one is registered
+/// and the thread is not already executing on it.
+pub const SIG_ONSTACK: u64 = 1;
+
+/// Smallest and largest alternate stack the kernel accepts, in bytes.
+pub const ALTSTACK_MIN: u64 = 4096;
+pub const ALTSTACK_MAX: u64 = 1 << 20;
 
 /// Signals `SYS_SIGNAL` may install or name in a mask.
 const SUPPORTED_MASK: u64 = (1 << SIGILL)
@@ -106,6 +117,7 @@ struct SavedContext {
     rsp: u64,
     ss: u64,
     blocked: u64,
+    on_stack: bool,
 }
 
 /// Per-thread signal state.
@@ -118,6 +130,11 @@ pub struct SignalState {
     depth: usize,
     blocked: AtomicU64,
     pending: AtomicU64,
+    /// Alternate stack `[base, base + size)`, or a zero size for none.
+    stack_base: u64,
+    stack_size: u64,
+    /// Whether the thread is currently inside a handler on its alternate stack.
+    on_stack: bool,
     last_rip: u64,
     last_value: u64,
     repeats: u32,
@@ -130,6 +147,9 @@ impl SignalState {
             depth: 0,
             blocked: AtomicU64::new(0),
             pending: AtomicU64::new(0),
+            stack_base: 0,
+            stack_size: 0,
+            on_stack: false,
             last_rip: 0,
             last_value: 0,
             repeats: 0,
@@ -144,6 +164,9 @@ impl SignalState {
         self.depth = 0;
         self.blocked.store(0, Ordering::Release);
         self.pending.store(0, Ordering::Release);
+        self.stack_base = 0;
+        self.stack_size = 0;
+        self.on_stack = false;
         self.last_rip = 0;
         self.last_value = 0;
         self.repeats = 0;
@@ -207,11 +230,14 @@ impl SignalState {
     }
 }
 
-/// Enter `handler` on the interrupted user stack and save the frame.
+/// Enter `handler` on a user stack and save the frame.
 ///
-/// The restorer is pushed just below the interrupted stack pointer; the
-/// handler's `ret` lands there and calls `SYS_SIGRETURN`. Returns `false`
-/// without changing the frame when the frame or stack is unusable.
+/// The restorer is pushed just below the chosen stack pointer; the handler's
+/// `ret` lands there and calls `SYS_SIGRETURN`. The alternate stack is used
+/// only when the handler asks for it, the thread registered one, and the
+/// thread is not already running on it. A registered stack whose pages are not
+/// mapped falls back to the interrupted stack instead of losing the signal.
+/// Returns `false` without changing the frame when no stack is usable.
 fn enter_handler(
     frame: &mut InterruptFrame,
     thread: &mut crate::thread::Thread,
@@ -219,6 +245,7 @@ fn enter_handler(
     value: u64,
     handler: u64,
     restorer: u64,
+    on_stack: bool,
 ) -> bool {
     if frame.cs & 3 != 3 {
         return false;
@@ -235,25 +262,44 @@ fn enter_handler(
         return false;
     }
 
-    // Put the restorer at an aligned slot below the interrupted stack. The
-    // handler's `ret` then enters user code that calls SYS_SIGRETURN.
-    let Some(slot) = (rsp & !15).checked_sub(8) else {
-        return false;
-    };
     let restorer_bytes = restorer.to_le_bytes();
-    if copy_to_user(slot as usize, &restorer_bytes).is_err() {
-        return false;
+    let mut slot = None;
+    if on_stack && thread.signals.stack_size != 0 && !thread.signals.on_stack {
+        let top = thread.signals.stack_base.wrapping_add(thread.signals.stack_size);
+        if let Some(candidate) = (top & !15).checked_sub(8) {
+            if candidate >= thread.signals.stack_base
+                && copy_to_user(candidate as usize, &restorer_bytes).is_ok()
+            {
+                slot = Some(candidate);
+            }
+        }
     }
+    let switched = slot.is_some();
+    let slot = match slot {
+        Some(slot) => slot,
+        None => {
+            // Put the restorer at an aligned slot below the interrupted stack.
+            let Some(slot) = (rsp & !15).checked_sub(8) else {
+                return false;
+            };
+            if copy_to_user(slot as usize, &restorer_bytes).is_err() {
+                return false;
+            }
+            slot
+        }
+    };
 
     let saved = SavedContext {
         frame: *frame,
         rsp,
         ss,
         blocked: thread.signals.blocked(),
+        on_stack: thread.signals.on_stack,
     };
     if !thread.signals.push(saved) {
         return false;
     }
+    thread.signals.on_stack |= switched;
     thread
         .signals
         .blocked
@@ -308,7 +354,7 @@ pub fn deliver(frame: &mut InterruptFrame, vector: u64) -> bool {
     if thread.job.killed() {
         return false;
     }
-    let Some((handler, restorer)) = thread.domain.signal_action(signal) else {
+    let Some((handler, restorer, flags)) = thread.domain.signal_action(signal) else {
         return false;
     };
     if thread.signals.blocked() & (1 << signal) != 0 {
@@ -328,7 +374,15 @@ pub fn deliver(frame: &mut InterruptFrame, vector: u64) -> bool {
         return false;
     }
 
-    enter_handler(frame, thread, signal, value, handler, restorer)
+    enter_handler(
+        frame,
+        thread,
+        signal,
+        value,
+        handler,
+        restorer,
+        flags & SIG_ONSTACK != 0,
+    )
 }
 
 /// Deliver one pending, unblocked, catchable signal, if any.
@@ -362,7 +416,7 @@ pub fn deliver_pending(frame: &mut InterruptFrame) {
         return;
     }
 
-    let Some((handler, restorer)) = thread.domain.signal_action(signal) else {
+    let Some((handler, restorer, flags)) = thread.domain.signal_action(signal) else {
         // Default action: the uncaught request ends the process. A job owner
         // that needs an immediate, uncatchable stop still uses kill.
         thread
@@ -378,7 +432,15 @@ pub fn deliver_pending(frame: &mut InterruptFrame) {
         .signals
         .pending
         .fetch_and(!(1 << signal), Ordering::AcqRel);
-    if !enter_handler(frame, thread, signal, 0, handler, restorer) {
+    if !enter_handler(
+        frame,
+        thread,
+        signal,
+        0,
+        handler,
+        restorer,
+        flags & SIG_ONSTACK != 0,
+    ) {
         // The user stack or restorer slot was unusable. Keep the request so a
         // later boundary can retry it.
         thread
@@ -412,6 +474,54 @@ pub fn mask() -> Result<u64, u64> {
     }
     // SAFETY: the current thread owns this CPU.
     Ok(unsafe { (*current).signals.blocked() })
+}
+
+/// Whether `(base, size)` is an acceptable alternate-stack registration.
+///
+/// A zero pair clears the registration. The kernel validates only the range:
+/// the pages need not be mapped until a delivery writes the restorer.
+fn valid_altstack(base: u64, size: u64) -> bool {
+    if base == 0 && size == 0 {
+        return true;
+    }
+    if base == 0 || size == 0 || base & 0xFFF != 0 || size & 0xFFF != 0 {
+        return false;
+    }
+    if !(ALTSTACK_MIN..=ALTSTACK_MAX).contains(&size) {
+        return false;
+    }
+    match base.checked_add(size) {
+        Some(end) => base >= 0x1000 && end <= USER_TOP as u64,
+        None => false,
+    }
+}
+
+/// Replace the calling thread's alternate stack.
+pub fn set_altstack(base: u64, size: u64) -> Result<(), u64> {
+    if !valid_altstack(base, size) {
+        return Err(crate::user::EINVAL);
+    }
+    let current = crate::thread::current();
+    if current.is_null() {
+        return Err(crate::user::EINVAL);
+    }
+    // SAFETY: the current thread owns this CPU.
+    unsafe {
+        (*current).signals.stack_base = base;
+        (*current).signals.stack_size = size;
+    }
+    Ok(())
+}
+
+/// The calling thread's alternate stack, or `(0, 0)` when none is registered.
+pub fn altstack() -> Result<(u64, u64), u64> {
+    let current = crate::thread::current();
+    if current.is_null() {
+        return Err(crate::user::EINVAL);
+    }
+    // SAFETY: the current thread owns this CPU.
+    let state = unsafe { &(*current).signals };
+    Ok((state.stack_base, state.stack_size))
 }
 
 /// Restore the context saved by the most recent delivery.
@@ -452,5 +562,6 @@ pub fn sigreturn(frame: &mut InterruptFrame) -> Result<(), u64> {
         .signals
         .blocked
         .store(saved.blocked, Ordering::Release);
+    thread.signals.on_stack = saved.on_stack;
     Ok(())
 }

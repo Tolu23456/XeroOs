@@ -2,10 +2,11 @@
 
 - **Status:** accepted and implemented for M10 B6b (owner decision,
   2026-12-12); the send path is `SYS_JOB_CONTROL` action 3; alternate signal
-  stacks remain B6c
+  stacks are implemented separately in B6c by
+  [ADR-0056](0056-alternate-signal-stacks.md)
 - **Date:** 2026-12-12
 - **Scope:** asynchronous catchable signals, per-thread masks, and `EINTR`;
-  alternate signal stacks move to B6c
+  alternate signal stacks moved to B6c
 
 ## Context
 

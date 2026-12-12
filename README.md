@@ -131,9 +131,14 @@ coalesces repeats and is never inherited across `SYS_EXEC`; a masked request
 stays pending until it is unmasked, delivery happens at a return-to-user
 boundary, and an uncaught async signal exits with an encoded status. Process
 wait, IPC, and IRQ wait return `EINTR` when a deliverable signal is pending, and
-there is no `SA_RESTART`. The ring-3 probe posts across processes, proves a
-masked request survives 2000 boundaries then delivers, and observes `EINTR` and
-`SIGTERM`. See ADR-0054 and ADR-0055.
+there is no `SA_RESTART`. An alternate signal stack can be registered per
+thread with `SYS_SIGNAL` ops 4/5, and a handler installed with the `SIG_ONSTACK`
+flag runs there; a nested delivery keeps the current stack so the outer frame
+is not overwritten, and an unmapped registration falls back to the interrupted
+stack. The ring-3 probe posts across processes, proves a masked request survives
+2000 boundaries then delivers, observes `EINTR` and `SIGTERM`, and proves the
+alternate-stack entry, nesting, and clear. See ADR-0054, ADR-0055, and
+ADR-0056.
 
 The filesystem server boundary is reserved but not yet transportable.
 `SYS_FS_MOUNT` (35) and `SYS_FS_ATTACH` (36) validate a boot-installed

@@ -401,6 +401,20 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         0,
     );
 
+    // Alternate signal stacks: a handler runs inside a registered stack, a
+    // fault inside it keeps the outer frame intact, and clearing the
+    // registration falls back to the interrupted stack.
+    let signals_altstack_domain = Arc::new(
+        domain::Domain::with_address_space(24, "signals-altstack", 64, 128)
+            .expect("signals-altstack: address space"),
+    );
+    thread::spawn_in(
+        signals_altstack_domain,
+        "signals-altstack",
+        sys::signals_altstack,
+        0,
+    );
+
     // ELF64 loader: a ring-3 probe loads a real static executable, requires
     // status 0, and proves the loader rejects a bad header and a W^X segment.
     let elf_domain = Arc::new(
