@@ -21,6 +21,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::cap::{EACCES, ENOMEM, ENOENT};
 use crate::fsproxy::{DirBackend, ProxyNode};
+use crate::job::FsQuota;
 use crate::sync::SpinLock;
 use crate::user::EINVAL;
 
@@ -41,8 +42,24 @@ pub const MAX_TMPFS_BYTES: usize = 128 * 1024;
 
 static TMPFS_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-/// Reserve `bytes` from the shared storage budget.
-fn charge(bytes: usize) -> bool {
+/// Reserve `bytes` from the mount-wide budget and the owning job's share.
+///
+/// The global counter bounds total kernel storage; the per-job quota stops one
+/// workload from spending the whole mount through a shared writable subtree.
+/// A node charges the job that created it and keeps that owner until the last
+/// reference drops, which is exactly when the bytes are released.
+fn charge(quota: &FsQuota, bytes: usize) -> bool {
+    if !charge_global(bytes) {
+        return false;
+    }
+    if !quota.reserve(bytes) {
+        uncharge_global(bytes);
+        return false;
+    }
+    true
+}
+
+fn charge_global(bytes: usize) -> bool {
     let mut used = TMPFS_BYTES.load(Ordering::Relaxed);
     loop {
         let Some(next) = used.checked_add(bytes) else {
@@ -63,8 +80,25 @@ fn charge(bytes: usize) -> bool {
     }
 }
 
-fn uncharge(bytes: usize) {
+fn uncharge_global(bytes: usize) {
     TMPFS_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+}
+
+fn uncharge(quota: &FsQuota, bytes: usize) {
+    uncharge_global(bytes);
+    quota.release(bytes);
+}
+
+/// The calling job's storage share.
+///
+/// Boot self-tests run before the scheduler installs a current thread for this
+/// CPU, so they get a one-off share. Their nodes stay globally bounded and
+/// refund themselves on drop; per-job accounting starts with the first thread.
+fn current_quota() -> Arc<FsQuota> {
+    if !crate::thread::runtime_ready() {
+        return Arc::new(FsQuota::new());
+    }
+    crate::thread::current_job().budget().fs_quota()
 }
 
 /// The name already exists in this directory.
@@ -75,6 +109,8 @@ pub const EEXIST: u64 = u64::MAX - 8;
 pub struct Node {
     name: [u8; NAME_MAX],
     name_len: usize,
+    /// Job whose storage share pays for this node's bytes.
+    quota: Arc<FsQuota>,
     kind: Kind,
 }
 
@@ -89,21 +125,22 @@ enum Kind {
 }
 
 impl Node {
-    fn dir(name: &[u8]) -> Arc<Self> {
+    fn dir(name: &[u8], quota: Arc<FsQuota>) -> Arc<Self> {
         let mut stored = [0u8; NAME_MAX];
         stored[..name.len()].copy_from_slice(name);
         Arc::new(Self {
             name: stored,
             name_len: name.len(),
+            quota,
             kind: Kind::Dir {
                 entries: SpinLock::new(Vec::new()),
             },
         })
     }
 
-    fn file(name: &[u8], data: &[u8], writable: bool) -> Arc<Self> {
+    fn file(name: &[u8], data: &[u8], writable: bool, quota: Arc<FsQuota>) -> Arc<Self> {
         assert!(
-            charge(data.len()),
+            charge(&quota, data.len()),
             "fs: embedded file exceeds the tmpfs budget"
         );
         let mut stored = [0u8; NAME_MAX];
@@ -111,6 +148,7 @@ impl Node {
         Arc::new(Self {
             name: stored,
             name_len: name.len(),
+            quota,
             kind: Kind::File {
                 data: SpinLock::new(data.to_vec()),
                 writable,
@@ -152,7 +190,7 @@ impl Node {
 
     /// Add a directory and return it.
     fn add_dir(&self, name: &[u8]) -> Arc<Node> {
-        let node = Node::dir(name);
+        let node = Node::dir(name, self.quota.clone());
         self.entries()
             .expect("fs: add_dir on a file")
             .lock()
@@ -165,7 +203,7 @@ impl Node {
         self.entries()
             .expect("fs: add_file on a file")
             .lock()
-            .push(Node::file(name, data, writable));
+            .push(Node::file(name, data, writable, self.quota.clone()));
     }
 }
 
@@ -174,7 +212,8 @@ impl Drop for Node {
         // The bytes are released only when the last description closes, which
         // is exactly when unlinking a still-open file stops costing memory.
         if let Some(data) = self.data() {
-            uncharge(data.lock().len());
+            let bytes = data.lock().len();
+            uncharge(&self.quota, bytes);
         }
     }
 }
@@ -202,7 +241,7 @@ impl Dir {
     pub(crate) fn server_proxy(mount_id: u64, epoch: u64, parent: Option<&Arc<ProxyNode>>) -> Self {
         let authority = parent.map(ProxyNode::child).unwrap_or_else(ProxyNode::root);
         Self {
-            node: Node::dir(b"proxy"),
+            node: Node::dir(b"proxy", current_quota()),
             backend: DirBackend::ServerProxy(crate::fsproxy::ServerProxy::new(mount_id, epoch)),
             authority: Some(authority),
         }
@@ -264,7 +303,7 @@ impl Dir {
         if entries.iter().any(|node| node.has_name(name)) {
             return Err(EEXIST);
         }
-        let node = Node::file(name, &[], true);
+        let node = Node::file(name, &[], true, self.node.quota.clone());
         entries.push(node.clone());
         Ok(node)
     }
@@ -354,13 +393,14 @@ impl File {
         }
         if end > data.len() {
             let extra = end - data.len();
-            // Charge the shared budget before allocating, and give it back if
-            // the vector cannot grow. The node owns the charge until it drops.
-            if !charge(extra) {
+            // Charge the mount-wide budget and the node owner's job share
+            // before allocating, and give both back if the vector cannot grow.
+            // The node owns the charge until it drops.
+            if !charge(&self.node.quota, extra) {
                 return Err(ENOMEM);
             }
             if data.try_reserve(extra).is_err() {
-                uncharge(extra);
+                uncharge(&self.node.quota, extra);
                 return Err(ENOMEM);
             }
             data.resize(end, 0);
@@ -429,7 +469,13 @@ impl File {
 /// The root itself is not returned, so neither handle can name the other
 /// subtree. That is the property the ring-3 probe relies on.
 pub fn seed() -> (Arc<Node>, Arc<Node>) {
-    let root = Node::dir(b"xero");
+    seed_with(current_quota())
+}
+
+/// Build a demo tree charged to `quota`. The quota self-test uses this to
+/// simulate two competing jobs without spawning them.
+fn seed_with(quota: Arc<FsQuota>) -> (Arc<Node>, Arc<Node>) {
+    let root = Node::dir(b"xero", quota);
     let base = root.add_dir(b"base");
     base.add_file(b"hello", b"hello from tmpfs\n", false);
     let docs = base.add_dir(b"docs");
@@ -518,6 +564,48 @@ pub fn self_test() {
         Some(EACCES),
         "fs: unlink directory"
     );
+
+    // Per-job storage accounting. One job may fill its own share, but it cannot
+    // drain the mount-wide ceiling and starve a sibling. Once `a` is full one
+    // more byte is refused; `b` still writes a maximum-size file.
+    let a = Arc::new(FsQuota::new());
+    let b = Arc::new(FsQuota::new());
+    let block = [0u8; MAX_FILE_BYTES];
+    {
+        let (_, tmp) = seed_with(a.clone());
+        let dir = Dir::new(tmp).expect("fs: quota a directory");
+        for index in 0..4u8 {
+            let name = [b'q', b'0' + index];
+            let node = dir.create(&name).expect("fs: quota a create");
+            let file = File::open(node, true).expect("fs: quota a open");
+            assert_eq!(
+                file.write(&block),
+                Ok(MAX_FILE_BYTES),
+                "fs: quota a fill"
+            );
+        }
+        assert_eq!(a.used(), crate::job::MAX_JOB_FS_BYTES, "fs: quota a full");
+        let node = dir.create(b"q4").expect("fs: quota a create q4");
+        let file = File::open(node, true).expect("fs: quota a open q4");
+        assert_eq!(
+            file.write(b"x"),
+            Err(ENOMEM),
+            "fs: job quota refused one more byte"
+        );
+    }
+    assert_eq!(a.used(), 0, "fs: quota a refunded on drop");
+    {
+        let (_, tmp) = seed_with(b.clone());
+        let dir = Dir::new(tmp).expect("fs: quota b directory");
+        let node = dir.create(b"q0").expect("fs: quota b create");
+        let file = File::open(node, true).expect("fs: quota b open");
+        assert_eq!(
+            file.write(&block),
+            Ok(MAX_FILE_BYTES),
+            "fs: sibling job still has its share"
+        );
+    }
+    assert_eq!(b.used(), 0, "fs: quota b refunded on drop");
 
     println!("  fs              : ok (tmpfs, containment, read-only)");
 }

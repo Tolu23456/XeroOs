@@ -966,7 +966,11 @@ climbing, so a domain that holds one subtree cannot name a sibling. The installe
 handle carries exactly the directions the open flags asked for, `SYS_READ`
 validates its destination before it moves the offset, and both the directory
 size and the file size are bounded so a ring-3 loop cannot grow the kernel heap
-without limit. A per-domain namespace binds a subtree under a name and resolves
+without limit. Bytes are charged to the mount-wide ceiling and to the job that
+created the node, with a 64 KiB per-job share, so a shared writable subtree
+cannot let one workload consume the allowance every other job needs; a node
+keeps that owner until its last reference drops. A per-domain namespace binds a
+subtree under a name and resolves
 it to a fresh handle, so the mount view is a name-to-capability table inside the
 domain rather than a kernel path table. Unlinking a file drops the name while an
 open description keeps the bytes alive; a directory needs a recursive policy

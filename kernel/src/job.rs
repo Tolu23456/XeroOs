@@ -74,6 +74,62 @@ impl Limits {
     };
 }
 
+/// Most tmpfs bytes one job may own at once.
+///
+/// The mount-wide ceiling in [`crate::fs`] bounds total storage; this per-job
+/// share stops one workload from draining that ceiling through a shared
+/// writable subtree and starving every sibling. It is deliberately smaller
+/// than the mount ceiling so at least two jobs always fit.
+pub const MAX_JOB_FS_BYTES: usize = 64 * 1024;
+
+/// The tmpfs bytes charged to one job.
+///
+/// A filesystem node holds an `Arc` of this object rather than the job itself,
+/// so an open description keeps paying for its bytes after the job's domains
+/// are gone, and a shared node keeps a stable owner. Nothing here points back
+/// at a node, so the capability graph cannot grow a cycle through it.
+pub struct FsQuota {
+    used: AtomicUsize,
+}
+
+impl FsQuota {
+    pub fn new() -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    /// Reserve `bytes` against this job's share, or refuse at the ceiling.
+    pub fn reserve(&self, bytes: usize) -> bool {
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = used.checked_add(bytes) else {
+                return false;
+            };
+            if next > MAX_JOB_FS_BYTES {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                used,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(current) => used = current,
+            }
+        }
+    }
+
+    pub fn release(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+}
+
 /// The spend counters and lifecycle state of one job.
 ///
 /// Domains and threads hold this through an `Arc` so the hot paths (a frame
@@ -84,6 +140,8 @@ pub struct Budget {
     frames: AtomicUsize,
     threads: AtomicUsize,
     children: AtomicUsize,
+    /// Tmpfs bytes owned by this job's filesystem nodes.
+    fs: Arc<FsQuota>,
     state: AtomicU8,
     /// Live thread records belonging to this job, as raw pointers.
     ///
@@ -99,9 +157,15 @@ impl Budget {
             frames: AtomicUsize::new(0),
             threads: AtomicUsize::new(0),
             children: AtomicUsize::new(0),
+            fs: Arc::new(FsQuota::new()),
             state: AtomicU8::new(State::Running as u8),
             members: SpinLock::new(Vec::new()),
         }
+    }
+
+    /// The storage share this job's filesystem nodes charge.
+    pub fn fs_quota(&self) -> Arc<FsQuota> {
+        self.fs.clone()
     }
 
     fn reserve(counter: &AtomicUsize, limit: usize) -> bool {

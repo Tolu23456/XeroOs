@@ -14,7 +14,10 @@ The source paths and failure handling described below were confirmed by inspecti
 
 No suspicious backdoor behavior was confirmed in the inspected files. `prototype/` and `tools/visual/` were excluded by repository instructions. The review did not run a build, boot, QEMU test, stress test, or hardware test.
 
-The user changed the requested deliverable to a Markdown report and commit. This branch therefore contains no implementation fixes; the report records evidence and recommended fixes for follow-up.
+The user changed the requested deliverable to a Markdown report and commit. This
+report is the original static snapshot. Remediation was applied in the follow-up
+`security/audit-fixes` commits (`fdc9c17`, `d2b5cb3`) and the per-job tmpfs
+increment (ADR-0057); see [Remediation status](#remediation-status).
 
 ## Standards used
 
@@ -255,3 +258,37 @@ The following were not established:
 4. Test shared file reads with an induced copy failure, and cross-job tmpfs quota behavior.
 5. Test xpm oversized inputs, dangling output symlinks, symlinked store components, and peer cleanup on QEMU failure.
 6. Run `make build`, `make test`, and SMP/QEMU fault and timing tests. Test firmware/IOMMU variations where available. Do not claim the 250 ms invariant until timing covers full resource reclaim.
+
+## Remediation status
+
+Every finding in the original snapshot has code remediation. The table records
+where it landed; it does not claim hardware fault injection or timing proof
+that the audit itself could not run.
+
+| # | Remediation |
+|---:|---|
+| 1 | IRQ dispatch keeps the waiter-list lock through each wake, and a returning waiter synchronizes on that lock, so a reaped record cannot be dereferenced. |
+| 2 | Revoked mappings are quarantined until a generation-tagged shootdown succeeds; a timeout retains the mapping and backing frames instead of reclaiming them. |
+| 3 | TLB acknowledgements are per-APIC-ID and generation-tagged; only one broadcast may be active, and contenders fail closed. |
+| 4 | PCI discovery clears the bus-master bit on every enumerated function before BAR probing; only an attached DMA domain re-enables it. |
+| 5 | A partial IOMMU enable disables translation and queued invalidation before freeing tables; if quiescence is not proven the frames are retained and later attaches fail closed. |
+| 6 | DMA attach requires both context and domain invalidation to succeed before returning a domain; failure withdraws the context and quarantines the DID and root. |
+| 7 | Child creation prunes dead weak entries and uses fallible capacity, so create/drop churn stays bounded. |
+| 8 | A non-root parent reserves a child's granted frame and thread ceilings at admission and releases them on child drop. |
+| 9 | Namespace and endpoint edge insertion hold a graph transaction across reachability check and commit; a parked sender releases it before blocking. |
+| 10 | Kill and freeze traverse children under the tree lock with no allocation. |
+| 11 | Timeout scanning uses fixed-capacity interrupt-stack storage sized to `MAX_THREADS`. |
+| 12 | A failed partial DMA map releases its IOVA only after confirmed invalidation; otherwise it retains the mapping and quarantines the range. |
+| 13 | DMA mapping and table growth use fallible reservations with per-device mapping and page caps. |
+| 14 | Queued-invalidation waits use the PM timer with a 50 ms bound per operation; timeout paths disable bus mastering and quarantine hardware-visible state. |
+| 15 | Tmpfs bytes are charged to the mount ceiling and to the job that owns the node, with a 64 KiB per-job share. See [ADR-0057](adr/0057-per-job-tmpfs-accounting.md). |
+| 16 | Read/copy/rollback runs under the shared cursor lock, so a failed copy restores that read's exact start without rewinding a later reader. |
+| 17 | Manifest, package-file, and metadata reads use bounded readers and account aggregate capacity before reading. |
+| 18 | Store initialization and every operation validate each component with `symlink_metadata` and refuse symlinked or mistyped entries before GC. |
+| 19 | Pack inspects the output with `symlink_metadata` regardless of existence and publishes through a same-directory temporary plus rename. |
+| 20 | The Makefile captures the console peer PID and traps cleanup on every exit path; peer FIFO waits are bounded. |
+
+Remaining verification, not code, gaps: concurrent opposite-edge insertion under
+load, forced IOMMU/QI failure injection on hardware, a scheduler-level 250 ms
+reclaim measurement, and QEMU firmware variations. The ordinary boot monitors,
+KVM and TCG runs, and `tools/xpm` tests cover the successful paths.

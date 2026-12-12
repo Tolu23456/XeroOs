@@ -96,6 +96,17 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Threads whose record is still allocated. Drops when a dead thread is reaped.
 static LIVE: AtomicU64 = AtomicU64::new(0);
+/// Set once the bootstrap thread exists and `cpu::current()` is safe.
+static RUNTIME_READY: AtomicBool = AtomicBool::new(false);
+
+/// Whether `current_job` may read this CPU's current thread.
+///
+/// Boot self-tests run before `thread::init` installs the per-CPU self-pointer.
+/// Callers that need a job before then use a one-off accounting owner instead
+/// of dereferencing GS.
+pub fn runtime_ready() -> bool {
+    RUNTIME_READY.load(Ordering::Acquire)
+}
 
 /// Number of threads whose record is still allocated.
 pub fn live_count() -> u64 {
@@ -307,6 +318,7 @@ pub fn init() {
     let idle = create(0, domain::kernel(), "idle", idle_entry, 0, None)
         .expect("thread: boot idle");
     cpu.idle.store(idle, Ordering::Relaxed);
+    RUNTIME_READY.store(true, Ordering::Release);
 }
 
 /// Prepare a non-boot CPU: create its idle thread. `cpu::init` must already have

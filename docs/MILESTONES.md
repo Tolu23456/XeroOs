@@ -30,7 +30,10 @@ M9 is in progress: the kernel now has open file descriptions and a bounded
 tmpfs addressed through directory capabilities. `SYS_OPEN`, `SYS_READ`,
 `SYS_FILE_WRITE`, `SYS_SEEK`, and `SYS_CREATE` work on relative paths inside a
 granted subtree, `..` is refused rather than clamped, and a read-only file or a
-read-only handle cannot be written. The ring-3 `files` probe proves open, read,
+read-only handle cannot be written. File bytes are charged to the mount-wide
+ceiling and to the job that created the node, with a 64 KiB per-job share, so a
+shared writable subtree cannot let one workload starve every sibling. The
+ring-3 `files` probe proves open, read,
 EOF, seek, short read, create, `EEXIST`, `ENOENT`, containment, the read-only
 rules, and `EBADF` after close, while a sibling subtree is unnameable. A
 per-domain namespace then binds the subtree under a name and resolves a fresh
