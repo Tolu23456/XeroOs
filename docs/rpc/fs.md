@@ -15,8 +15,9 @@ server receives a global filesystem root.
 There is **one filesystem server per mount**, not one server for the whole
 machine and not one server per namespace. A mount is a server-owned root plus a
 server epoch. A supervisor starts the server and gives it a control endpoint,
-then gives each client a separate RPC endpoint and a per-client shared-memory
-ring. A `Dir` capability for the mount is a kernel proxy capability whose
+then gives each attachment a separate RPC endpoint and a per-attachment
+shared-memory ring pair. A `Dir` capability for the mount is a kernel proxy
+capability whose
 lineage identifies the granted subtree and whose server token identifies the
 same subtree inside that mount.
 
@@ -42,11 +43,11 @@ converted into a filesystem right by the server.
 
 ### Transport choice
 
-Each client has:
+Each attachment has:
 
 1. a kernel endpoint for notifications and lifecycle control; and
-2. a bidirectional shared `MemoryObject` containing a request ring and a reply
-   ring, transferred with `SYS_SEND_CAP` and mapped by both parties.
+2. two one-way shared `MemoryObject`s, a request ring and a reply ring, each
+   transferred with `SYS_SEND_CAP` and mapped read-only for its consumer.
 
 The existing endpoint is a bounded queue of eight messages, each containing four
 `u64` words. It is the right control and wakeup primitive, but not a file-data
@@ -54,6 +55,12 @@ transport. The existing M6 design already uses a shared page for a user-space
 ring and sends only a small endpoint notification through the kernel. This
 protocol uses that same pattern rather than expanding the endpoint ABI or
 pretending that a four-word message is a bulk channel.
+
+In a server-backed mount the client side of the ring is the kernel proxy for
+that attachment, not the application. The application issues the existing
+filesystem syscalls; the kernel proxy validates rights, produces requests, and
+consumes replies. In the ring protocol below, "client" means that kernel proxy
+unless the text explicitly says application. The application maps neither ring.
 
 A notification contains four little-endian words:
 
@@ -65,29 +72,30 @@ word 3: epoch low 64 bits
 ```
 
 The full identifiers in the slot are authoritative; the notification is only a
-wake hint and may be coalesced. A client must scan the indicated ring after a
-wake, and a server may send one notification for several completed slots.
+wake hint and may be coalesced. The consumer must scan the indicated ring after
+a wake, and a server may send one notification for several completed slots.
 
 ### Shared-memory layout and bounds
 
-The initial negotiated ring is one `MemoryObject` of 17 pages (68 KiB): a
-32-byte ring control area followed by two eight-slot rings. Every slot is 4096
-bytes and starts at an 8-byte boundary. There are eight request slots and eight
-reply slots; a slot is not reused until its owner observes the matching reply
-or cancellation. The maximum single message, including its header, is 4096
-bytes. The extra page is what makes the 32-byte control area fit: eight request
-slots and eight reply slots alone consume exactly 64 KiB. A future negotiation
-may choose a larger object, but it must not exceed 64 slots or 256 KiB of slot
-space plus the control area without a new protocol version.
+The attachment uses two independent `MemoryObject`s, one per direction, as
+decided by ADR-0053. Each is 9 pages (36 KiB): one control page followed by
+eight 4 KiB slots. Every slot starts at an 8-byte boundary, and the maximum
+single message, including its header, is 4096 bytes. The request object is
+produced by the kernel proxy and mapped read-only by the server; the reply
+object is produced by the server and mapped read-only by the kernel proxy.
+Total ring storage is 18 pages (72 KiB) per attachment, charged to the caller's
+job. The application maps neither object.
 
-The control area contains little-endian `u32` producer and consumer cursors for
-each ring, a negotiated slot count, and the mount epoch. Cursors use monotonic
+Each control page contains that ring's little-endian producer and consumer
+cursors, a negotiated slot count, and the mount epoch. Cursors use monotonic
 sequence numbers, not wrapping slot indexes, so full and empty are
-unambiguous. Producer ownership is single-writer per ring: the client produces
-requests and the server produces replies. A release-store of the complete slot
-precedes the cursor update; the consumer acquire-loads the cursor before
-reading the slot. Slots and fields are naturally 8-byte aligned. There are no
-pointers in the wire format.
+unambiguous. Producer ownership is single-writer per object: the kernel proxy
+alone produces requests and the server alone produces replies. A release-store
+of the complete slot precedes the cursor update; the consumer acquire-loads
+the cursor before reading the slot. Slots and fields are naturally 8-byte
+aligned. There are no pointers in the wire format. A future negotiation may
+choose more slots, but it must not exceed 64 slots or 256 KiB of slot space per
+object without a new protocol version.
 
 ### 64-byte request/reply header
 
@@ -98,7 +106,7 @@ payload.
 | Offset | Size | Request/reply field |
 |---:|---:|---|
 | 0 | 4 | magic `XFS1` |
-| 4 | 2 | protocol version, currently `1` |
+| 4 | 2 | protocol version, currently `2` |
 | 6 | 1 | kind: `0` request, `1` reply |
 | 7 | 1 | operation code |
 | 8 | 4 | flags |
@@ -268,12 +276,12 @@ of 256. A client with a full request ring receives `-ENOMEM` or must wait for a
 credit. The server must schedule across clients, not drain one client's ring
 forever. A stuck client consumes only its own credits and endpoint waiters.
 
-A client death closes its endpoint and revokes its transferred ring capability.
-The proxy marks its requests canceled; the server drains queued requests for
-that client without executing them and releases tokens and open descriptions.
-An operation already at its commit point may complete internally, but no reply
-is delivered to the dead client. A server must not retain a client memory
-mapping after endpoint teardown.
+An application or job death closes its attachment endpoint and revokes the
+transferred ring capabilities. The proxy marks its requests canceled; the
+server drains queued requests for that attachment without executing them and
+releases tokens and open descriptions. An operation already at its commit point
+may complete internally, but no reply is delivered to the dead attachment. A
+server must not retain a ring mapping after endpoint teardown.
 
 Reads, lookup, stat, enumerate, and sync-status queries are retryable when the
 same request ID is replayed in the same epoch. `CLOSE` is logically idempotent
@@ -365,57 +373,58 @@ There is no current kernel syscall for the following operations:
   durability level; returns the committed sequence. Requires `CONTROL`.
   Not implemented.
 - **Server bootstrap/mount:** no current syscall creates a server-backed `Dir`
-  proxy, installs an epoch, or attaches a per-client ring. ADR-0053 proposes
-  `SYS_FS_MOUNT` 35 and `SYS_FS_ATTACH` 36, subject to owner approval. The
-  proposal uses a distinct boot-issued `FsManager`, kernel-checked mount epochs,
-  and per-attachment capabilities; descendant revocation also needs a proxy
-  lineage tree because current `SYS_OPEN` creates fresh lineages. It is not
-  implemented and must not be hidden in `SYS_OPEN`. Delivering reduced
-  server-side rights also needs a kernel-internal attenuated-transfer helper:
-  current `SYS_SEND_CAP` and `SYS_SPAWN_FDS` preserve the transferred rights.
+  proxy, installs an epoch, or attaches a per-client ring pair. ADR-0053 assigns
+  `SYS_FS_MOUNT` 35 and `SYS_FS_ATTACH` 36. The decision uses a distinct
+  boot-issued `FsManager`, kernel-checked mount epochs, and per-attachment
+  capabilities; descendant revocation also needs a proxy lineage tree because
+  current `SYS_OPEN` creates fresh lineages. It is not implemented and must not
+  be hidden in `SYS_OPEN`. Delivering reduced server-side rights also needs a
+  kernel-internal attenuated-transfer helper: current `SYS_SEND_CAP` and
+  `SYS_SPAWN_FDS` preserve the transferred rights.
 - **File bulk mapping:** no current syscall maps a file range into a client.
-  The shared-memory ring described here is explicit I/O bulk transport, not
+  The shared-memory rings described here are explicit I/O bulk transport, not
   file `mmap`; file-backed mappings remain an open M9 item.
-- **Ring ownership for a kernel proxy:** this document specifies one 17-page
-  bidirectional object with client-produced requests and server-produced replies.
-  ADR-0053 instead recommends a kernel-produced request ring and a server-
-  produced reply ring, each with producer-only write access. With current
-  object-wide mapping rights, that requires two directionally restricted
-  `MemoryObject`s (9 pages each) rather than the current combined layout. The
-  owner must reconcile the layouts before implementation. Existing 1024-byte
-  syscall I/O still copies through the kernel; this proposal does not claim
+- **Ring ownership for a kernel proxy:** ADR-0053 selects two 9-page one-way
+  `MemoryObject`s: a kernel-proxy-produced request ring and a server-produced
+  reply ring. Each producer has write access and the consumer has read-only
+  access. This replaces the earlier 17-page bidirectional/client-produced
+  layout and raises the protocol version to 2. Existing 1024-byte syscall I/O
+  still copies through the kernel; this document does not claim
   application-to-server zero-copy or file `mmap`.
 - **Atomic transaction/recovery:** no current syscall exposes a transaction or
   journal. Atomic rename and block recovery are server protocol guarantees and
   need no user-visible transaction syscall for the initial slice.
 
-Numbers 31–34 remain proposals for rename/stat/enumerate/sync. ADR-0053 proposes
-35–36 for mount/attach. None of these numbers is implemented or reserved by
-these documents. The owner must approve and implement any new syscall; T5 adds
-no kernel code or ABI number.
+Numbers 31–34 remain proposals for rename/stat/enumerate/sync and are not
+assigned by these documents. ADR-0053 assigns 35–36 for mount/attach; they are
+not implemented until the kernel mount slice lands. This document adds no
+kernel code and does not itself change the implemented ABI (0–30 and 40–42).
 
 ## 10. Worked traces
 
 ### Trace A: open, read, close
 
-Assume the client holds a live `Dir` proxy for `base`, with `LOOKUP`, and the
-mount is epoch 7.
+Assume the application holds a live `Dir` proxy handle for `base`, with
+`LOOKUP`, and the mount is epoch 7.
 
-1. The client reserves request slot 3 and writes `OPEN` request ID 41:
-   `epoch=7`, `client_token=base-token`, flags `READ`, path `hello`.
-2. It publishes slot 3 and sends endpoint notification `(request, 3, 41, 7)`.
+1. `SYS_OPEN` validates the handle and copies `hello`; the kernel proxy reserves
+   request slot 3 and writes `OPEN` request ID 41: `epoch=7`,
+   `client_token=base-token`, flags `READ`, path `hello`.
+2. The kernel proxy publishes slot 3 and sends endpoint notification
+   `(request, 3, 41, 7)`.
 3. The server consumes the slot, resolves `hello` below `base-token`, creates
    open-description ID `od-900`, and replies in reply slot 2 with status 0,
    `arg0=od-900`, rights `READ|GRANT|CONTROL`.
-4. The client receives the reply and the kernel proxy installs a generation-tagged
-   `File` handle `h=0x...` tied to `od-900` and the original lineage.
-5. The client sends `READ` request ID 42 with `client_token=od-900` and
+4. The kernel proxy consumes the reply, installs a generation-tagged `File`
+   handle `h=0x...` tied to `od-900` and the original lineage, and returns `h`.
+5. `SYS_READ(h, 17)` sends `READ` request ID 42 with `client_token=od-900` and
    `arg0=17`. The request has no path and uses an inline or ring data result.
 6. The server reads at offset 0, copies `hello from tmpfs\n` into the reply
    data area, advances the shared description offset to 17, and replies
    `status=0, arg0=17`.
-7. The client copies or maps the result and returns 17 to its caller.
-8. The client invokes `SYS_CLOSE(h)`. The kernel first invalidates the local
+7. The kernel proxy copies the reply bytes into the application's validated
+   buffer and returns 17 from the syscall. The application maps neither ring.
+8. The application invokes `SYS_CLOSE(h)`. The kernel first invalidates the local
    generation and sends `CLOSE` request ID 43 for `od-900`.
 9. The server drops its open-description reference and replies status 0. If an
    unlink had removed the name before step 8, the node is freed only now.
@@ -447,7 +456,7 @@ The client has `CREATE` on both directory proxies. It sends request ID 88:
    rename under a new request ID.
 7. The supervisor explicitly rebinds the mount name to a new epoch-8 `Dir`
    capability. That rebind revokes old namespace-derived capabilities.
-8. The client reopens the mount and enumerates `active`. It observes either the
+8. The application reopens the mount and enumerates `active`. It observes either the
    pre-rename state (rollback) or the complete post-rename state (commit), never
    a state in which `current` is absent because the operation crashed halfway.
 
