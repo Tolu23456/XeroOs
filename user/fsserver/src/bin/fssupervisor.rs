@@ -1,0 +1,278 @@
+//! T6 filesystem supervisor.
+//!
+//! The kernel execs this image in the `init` domain after the ring-3 init probe
+//! finishes, so the single boot `FsManager` capability is still in the handle
+//! table. The kernel also prepared three server processes, each with a private
+//! bootstrap endpoint. This supervisor drives the authority handshakes and the
+//! positive path only through syscalls; it never sees the server's rings.
+//!
+//! Handle order from the kernel: manager, (bootstrap, process) for mount A,
+//! mount B, and the restarted mount A, then the in-flight client's endpoint,
+//! process, and job.
+
+#![no_std]
+#![no_main]
+
+use libxero::{
+    attenuate, close, create, exit, file_write, fs_attach, fs_mount, job_kill, open, ping, println,
+    read, recv, revoke, rights, seek, send_cap, unlink, wait, BootInfo, EACCES, ESTALE,
+};
+
+const MODE_CREATE: u64 = 0;
+const MODE_RESTART: u64 = 1;
+const READ: u64 = 1;
+const WRITE: u64 = 2;
+const READ_WRITE: u64 = READ | WRITE;
+const TIMEOUT_MS: u64 = 5_000;
+
+const HELLO: &[u8] = b"hello from fs server\n";
+const README: &[u8] = b"xero filesystem server v2\n";
+const TAG_ABOUT_TO_READ: u64 = 0x534C4F57;
+/// Kernel round trips burned between the client's report and the kill, so the
+/// child reaches its slow read before the job dies. The server's stall is much
+/// longer than this delay.
+const KILL_DELAY_PINGS: usize = 2_000;
+/// Status the kernel records when a job kill stops a process.
+const KILLED_STATUS: u64 = 0x4B11_0000;
+
+struct Handles {
+    manager: u64,
+    bootstrap_a: u64,
+    server_a: u64,
+    bootstrap_b: u64,
+    server_b: u64,
+    bootstrap_c: u64,
+    server_c: u64,
+    client_endpoint: u64,
+    client_process: u64,
+    client_job: u64,
+}
+
+fn read_exact(dir: u64, path: &[u8], expected: &[u8]) -> bool {
+    let Ok(handle) = open(dir, path, READ) else {
+        return false;
+    };
+    let mut buffer = [0u8; 64];
+    let ok = match read(handle, &mut buffer) {
+        Ok(count) => count == expected.len() && &buffer[..count] == expected,
+        Err(_) => false,
+    };
+    let _ = close(handle);
+    ok
+}
+
+fn fail(step: &str) -> i32 {
+    println!("fs-mount: FAIL {}", step);
+    1
+}
+
+fn fail_code(step: &str, code: i64) -> i32 {
+    println!("fs-mount: FAIL {} code={}", step, code);
+    1
+}
+
+fn run(boot: &BootInfo) -> i32 {
+    let Some(manager) = boot.handle(0) else {
+        return fail("no manager handle");
+    };
+    let Some(bootstrap_a) = boot.handle(1) else {
+        return fail("no bootstrap A");
+    };
+    let Some(server_a) = boot.handle(2) else {
+        return fail("no server A");
+    };
+    let Some(bootstrap_b) = boot.handle(3) else {
+        return fail("no bootstrap B");
+    };
+    let Some(server_b) = boot.handle(4) else {
+        return fail("no server B");
+    };
+    let Some(bootstrap_c) = boot.handle(5) else {
+        return fail("no bootstrap C");
+    };
+    let Some(server_c) = boot.handle(6) else {
+        return fail("no server C");
+    };
+    let Some(client_endpoint) = boot.handle(7) else {
+        return fail("no client endpoint");
+    };
+    let Some(client_process) = boot.handle(8) else {
+        return fail("no client process");
+    };
+    let Some(client_job) = boot.handle(9) else {
+        return fail("no client job");
+    };
+    let handles = Handles {
+        manager,
+        bootstrap_a,
+        server_a,
+        bootstrap_b,
+        server_b,
+        bootstrap_c,
+        server_c,
+        client_endpoint,
+        client_process,
+        client_job,
+    };
+
+    // Mount A: create, attach, read the read-only tree, then write through the
+    // writable directory.
+    let mount_a = match fs_mount(
+        MODE_CREATE,
+        handles.manager,
+        0,
+        handles.server_a,
+        handles.bootstrap_a,
+        TIMEOUT_MS,
+    ) {
+        Ok(handle) => handle,
+        Err(code) => return fail_code("create A", code),
+    };
+    println!("fs-mount: created mount=A epoch=1");
+
+    let client_a = match fs_attach(mount_a, TIMEOUT_MS) {
+        Ok(handle) => handle,
+        Err(code) => return fail_code("attach A", code),
+    };
+    println!("fs-mount: attached client=A");
+
+    if !read_exact(client_a, b"hello", HELLO) {
+        return fail("read hello");
+    }
+    if !read_exact(client_a, b"docs/readme", README) {
+        return fail("read docs/readme");
+    }
+
+    let Ok(tmp) = open(client_a, b"tmp", READ_WRITE) else {
+        return fail("open tmp");
+    };
+    let Ok(note) = create(tmp, b"note") else {
+        return fail("create note");
+    };
+    if file_write(note, b"xero").is_err() {
+        return fail("write note");
+    }
+    if seek(note, 0, 0).is_err() {
+        return fail("seek note");
+    }
+    let mut buffer = [0u8; 8];
+    match read(note, &mut buffer) {
+        Ok(4) if &buffer[..4] == b"xero" => {}
+        _ => return fail("read back note"),
+    }
+    if unlink(tmp, b"note").is_err() {
+        return fail("unlink note");
+    }
+    let _ = close(note);
+    let _ = close(tmp);
+    println!("fs-mount: read-write ok");
+    println!("fs-rpc: ok (protocol v2, rings, credit)");
+
+    // Restart: the replacement server completes MOUNT_READY before the epoch
+    // advances. The old root handle must now be stale, not silently remapped.
+    let Ok(_mount_a2) = fs_mount(
+        MODE_RESTART,
+        handles.manager,
+        mount_a,
+        handles.server_b,
+        handles.bootstrap_b,
+        TIMEOUT_MS,
+    ) else {
+        return fail("restart A");
+    };
+    println!("fs-mount: restart epoch=2");
+    match open(mount_a, b"hello", READ) {
+        Err(code) if code == ESTALE => println!("fs-mount: stale=ESTALE"),
+        _ => return fail("stale check"),
+    }
+
+    // Mount B is a separate mount and a separate server process. Revoking A's
+    // attachment must not touch B.
+    let mount_b = match fs_mount(
+        MODE_CREATE,
+        handles.manager,
+        0,
+        handles.server_c,
+        handles.bootstrap_c,
+        TIMEOUT_MS,
+    ) {
+        Ok(handle) => handle,
+        Err(code) => return fail_code("create B", code),
+    };
+    let client_b = match fs_attach(mount_b, TIMEOUT_MS) {
+        Ok(handle) => handle,
+        Err(code) => return fail_code("attach B", code),
+    };
+    if revoke(client_a).is_err() {
+        return fail("revoke A");
+    }
+    match open(client_a, b"hello", READ) {
+        Err(code) if code == EACCES => println!("fs-mount: revoke=EACCES"),
+        _ => return fail("revoke check"),
+    }
+    if !read_exact(client_b, b"hello", HELLO) {
+        return fail("mount B read");
+    }
+    println!("fs-mount: mount-b-isolated");
+
+    // A read-only open cannot be widened by the handle table: the kernel checks
+    // WRITE before it would send anything to the server.
+    let Ok(hello) = open(client_b, b"hello", READ) else {
+        return fail("open hello read-only");
+    };
+    match file_write(hello, b"x") {
+        Err(code) if code == EACCES => println!("fs-mount: forged-widened=EACCES"),
+        _ => return fail("widened check"),
+    }
+    let _ = close(hello);
+
+    // In-flight kill. The client receives a narrowed copy of B's directory
+    // capability, opens the deliberately slow file, and reports before it
+    // blocks. The supervisor kills its job while that read is outstanding.
+    // The kernel request is already published, so the server still finishes
+    // it; the stale reply must be drained by the next request on B, not
+    // mis-delivered as that request's result.
+    let Ok(duplicate) = attenuate(client_b, rights::LOOKUP | rights::GRANT) else {
+        return fail("attenuate client dir");
+    };
+    if send_cap(
+        handles.client_endpoint,
+        duplicate,
+        [TAG_ABOUT_TO_READ, 0, 0, 0],
+    )
+    .is_err()
+    {
+        return fail("hand client dir");
+    }
+    match recv(handles.client_endpoint, 5_000) {
+        Ok(message) if message.words[0] == TAG_ABOUT_TO_READ => {}
+        _ => return fail("client never reported"),
+    }
+    // Give the client time to enter the slow read, then kill its whole job.
+    for _ in 0..KILL_DELAY_PINGS {
+        let _ = ping();
+    }
+    if job_kill(handles.client_job).is_err() {
+        return fail("kill client job");
+    }
+    match wait(handles.client_process, 5_000) {
+        Ok(status) if status == KILLED_STATUS => {}
+        // A client that finished the read and exited normally was not killed
+        // in flight, so this test proved nothing.
+        Ok(status) => {
+            return fail_code("client finished before kill", status as i64);
+        }
+        Err(code) => return fail_code("reap client", code),
+    }
+    if !read_exact(client_b, b"hello", HELLO) {
+        return fail("mount B after in-flight kill");
+    }
+    println!("fs-mount: in-flight-killed");
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn xero_main(boot: &BootInfo) -> i32 {
+    println!("fs-supervisor: starting");
+    exit(run(boot))
+}

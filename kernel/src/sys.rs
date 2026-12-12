@@ -159,6 +159,9 @@ const CHILD_HARD_FRAMES: usize = 256;
 /// Largest single file read or write, in bytes. Keeps the kernel-side bounce
 /// buffer small; a caller loops for more, and POSIX short reads are legal.
 const MAX_FILE_IO: usize = 1024;
+/// The largest single `SYS_READ`/`SYS_FILE_WRITE` a proxy request carries.
+pub(crate) const PROXY_FILE_IO: usize = crate::fsproxy::MAX_IO;
+const _: () = assert!(PROXY_FILE_IO == MAX_FILE_IO);
 
 const CODE_VIRT: usize = 0x40_0000;
 const STACK_VIRT: usize = 0x80_0000;
@@ -1974,30 +1977,39 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             frame.rax = match domain.cap(frame.rdi, Rights::LOOKUP) {
                 Ok(cap) => match cap.object.dir() {
                     Some(dir) => {
-                        if dir.is_server_proxy() {
-                            EIO
-                        } else {
-                            let parent = cap.rights;
-                            match crate::user::copy_from_user(
-                                frame.rsi as usize,
-                                frame.rdx as usize,
-                                &mut path,
-                            ) {
-                                Ok(len) => {
-                                    let flags = frame.r10 as u32;
-                                    let read = flags & 1 != 0;
-                                    let write = flags & 2 != 0;
-                                    if !read && !write {
-                                        EINVAL
-                                    } else {
-                                        match dir.resolve(&path[..len]) {
-                                            Ok(node) => open_node(&domain, node, read, write, parent),
-                                            Err(code) => code,
-                                        }
+                        let parent = cap.rights;
+                        match crate::user::copy_from_user(
+                            frame.rsi as usize,
+                            frame.rdx as usize,
+                            &mut path,
+                        ) {
+                            Ok(len) => {
+                                let flags = frame.r10 as u32;
+                                let read = flags & 1 != 0;
+                                let write = flags & 2 != 0;
+                                if !read && !write {
+                                    EINVAL
+                                } else if let Some(proxy) = dir.server_proxy() {
+                                    match crate::fsproxy::open(
+                                        &domain,
+                                        dir,
+                                        proxy,
+                                        &path[..len],
+                                        read,
+                                        write,
+                                        parent,
+                                    ) {
+                                        Ok(handle) => handle,
+                                        Err(code) => code,
+                                    }
+                                } else {
+                                    match dir.resolve(&path[..len]) {
+                                        Ok(node) => open_node(&domain, node, read, write, parent),
+                                        Err(code) => code,
                                     }
                                 }
-                                Err(code) => code,
                             }
+                            Err(code) => code,
                         }
                     }
                     None => EBADF,
@@ -2020,15 +2032,32 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             }
             frame.rax = match domain.cap(frame.rdi, Rights::READ) {
                 Ok(cap) => match cap.object.file() {
-                    Some(file) => {
-                        let mut buf = [0u8; MAX_FILE_IO];
-                        match file.read_transaction(&mut buf[..len], |bytes| {
-                            crate::user::copy_to_user(frame.rsi as usize, bytes)
-                        }) {
-                            Ok(count) => count as u64,
-                            Err(code) => code,
+                    Some(file) => match file.server_proxy_ref() {
+                        Some(proxy) => {
+                            let mut buf = [0u8; MAX_FILE_IO];
+                            match crate::fsproxy::read(file, proxy, &mut buf[..len]) {
+                                Ok(count) => {
+                                    match crate::user::copy_to_user(
+                                        frame.rsi as usize,
+                                        &buf[..count],
+                                    ) {
+                                        Ok(()) => count as u64,
+                                        Err(code) => code,
+                                    }
+                                }
+                                Err(code) => code,
+                            }
                         }
-                    }
+                        None => {
+                            let mut buf = [0u8; MAX_FILE_IO];
+                            match file.read_transaction(&mut buf[..len], |bytes| {
+                                crate::user::copy_to_user(frame.rsi as usize, bytes)
+                            }) {
+                                Ok(count) => count as u64,
+                                Err(code) => code,
+                            }
+                        }
+                    },
                     None => EBADF,
                 },
                 Err(code) => code,
@@ -2043,9 +2072,15 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             ) {
                 Ok(len) => match current_domain().cap(frame.rdi, Rights::WRITE) {
                     Ok(cap) => match cap.object.file() {
-                        Some(file) => match file.write(&buf[..len]) {
-                            Ok(count) => count as u64,
-                            Err(code) => code,
+                        Some(file) => match file.server_proxy_ref() {
+                            Some(proxy) => match crate::fsproxy::write(file, proxy, &buf[..len]) {
+                                Ok(count) => count as u64,
+                                Err(code) => code,
+                            },
+                            None => match file.write(&buf[..len]) {
+                                Ok(count) => count as u64,
+                                Err(code) => code,
+                            },
                         },
                         None => EBADF,
                     },
@@ -2059,9 +2094,18 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             // the handle rights, owns the offset.
             frame.rax = match current_domain().cap(frame.rdi, Rights::NONE) {
                 Ok(cap) => match cap.object.file() {
-                    Some(file) => match file.seek(frame.rsi as i64, frame.rdx as u8) {
-                        Ok(offset) => offset,
-                        Err(code) => code,
+                    Some(file) => match file.server_proxy_ref() {
+                        Some(proxy) => {
+                            match crate::fsproxy::seek(file, proxy, frame.rsi as i64, frame.rdx as u8)
+                            {
+                                Ok(offset) => offset,
+                                Err(code) => code,
+                            }
+                        }
+                        None => match file.seek(frame.rsi as i64, frame.rdx as u8) {
+                            Ok(offset) => offset,
+                            Err(code) => code,
+                        },
                     },
                     None => EBADF,
                 },
@@ -2079,7 +2123,6 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             let mut name = [0u8; crate::fs::NAME_MAX];
             frame.rax = match domain.cap(frame.rdi, Rights::CREATE) {
                 Ok(cap) => match cap.object.dir() {
-                    Some(dir) if dir.is_server_proxy() => EIO,
                     Some(dir) => match crate::user::copy_from_user(
                         frame.rsi as usize,
                         frame.rdx as usize,
@@ -2087,11 +2130,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     ) {
                         Ok(len) => {
                             let name = &name[..len];
-                            // The name is created only when a handle can hold it,
-                            // and any later failure removes it again. A refused
-                            // create therefore never leaves a name no handle can
-                            // reach.
-                            if !domain.has_free_handle() {
+                            if let Some(proxy) = dir.server_proxy() {
+                                match crate::fsproxy::create(&domain, dir, proxy, name) {
+                                    Ok(handle) => handle,
+                                    Err(code) => code,
+                                }
+                            } else if !domain.has_free_handle() {
                                 ENOMEM
                             } else {
                                 match dir.create(name) {
@@ -2138,16 +2182,22 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             let mut name = [0u8; crate::fs::NAME_MAX];
             frame.rax = match domain.cap(frame.rdi, Rights::CREATE) {
                 Ok(cap) => match cap.object.dir() {
-                    Some(dir) if dir.is_server_proxy() => EIO,
                     Some(dir) => match crate::user::copy_from_user(
                         frame.rsi as usize,
                         frame.rdx as usize,
                         &mut name,
                     ) {
-                        Ok(len) => match dir.unlink(&name[..len]) {
-                            Ok(()) => 0,
-                            Err(code) => code,
-                        },
+                        Ok(len) => {
+                            let name = &name[..len];
+                            let outcome = match dir.server_proxy() {
+                                Some(proxy) => crate::fsproxy::unlink(dir, proxy, name),
+                                None => dir.unlink(name),
+                            };
+                            match outcome {
+                                Ok(()) => 0,
+                                Err(code) => code,
+                            }
+                        }
                         Err(code) => code,
                     },
                     None => EBADF,
@@ -2156,64 +2206,71 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             };
         }
         SYS_FS_MOUNT => {
-            // CREATE and RESTART have distinct handle shapes.  Validate local
-            // handles before any future handshake so F1 cannot publish state.
+            // CREATE and RESTART have distinct handle shapes. Validate every
+            // local handle before any handshake can publish state.
             if frame.rdi > 1 || frame.r9 == 0 || frame.r9 > 60_000 {
                 frame.rax = EINVAL;
             } else {
                 let domain = current_domain();
-                frame.rax = (|| match domain.cap(frame.rsi, Rights::NONE) {
-                    Err(code) => code,
-                    Ok(manager_cap) => match manager_cap.object.fs_manager() {
-                        None => EACCES,
-                        Some(_) if !manager_cap.allows(Rights::MOUNT) => EACCES,
-                        Some(manager) if manager.owner_domain() != domain.id => EACCES,
-                        Some(_) => {
-                            let restart_root = if frame.rdi == 1 {
-                                match domain.cap(frame.rdx, Rights::NONE) {
-                                    Err(code) => return code,
-                                    Ok(cap) => match cap.object.dir() {
-                                        Some(dir) if dir.is_server_proxy() => Some(cap),
-                                        Some(_) => return EACCES,
-                                        None => return EACCES,
-                                    },
-                                }
-                            } else { None };
-                            let server = match domain.cap(frame.r10, Rights::WAIT) {
-                                Ok(cap) => match cap.object.process() {
-                                    Some(process) if process.status().is_none() => cap,
-                                    Some(_) => return EIO,
-                                    None => return EACCES,
-                                },
-                                Err(code) => return code,
-                            };
-                            let endpoint = match domain.cap(frame.r8, Rights::SEND | Rights::RECV | Rights::GRANT) {
-                                Ok(cap) if cap.object.endpoint().is_some() => cap,
-                                Ok(_) => return EACCES,
-                                Err(code) => return code,
-                            };
-                            let _ = (restart_root, server, endpoint);
-                            EIO
+                let result = (|| -> Result<u64, u64> {
+                    let manager_cap = domain.cap(frame.rsi, Rights::NONE)?;
+                    let manager = manager_cap.object.fs_manager().ok_or(EACCES)?;
+                    if !manager_cap.allows(Rights::MOUNT) {
+                        return Err(EACCES);
+                    }
+                    if manager.owner_domain() != domain.id {
+                        return Err(EACCES);
+                    }
+                    let server_cap = domain.cap(frame.r10, Rights::WAIT)?;
+                    let server = server_cap.object.process().ok_or(EACCES)?.clone();
+                    if server.status().is_some() {
+                        return Err(EIO);
+                    }
+                    let bootstrap =
+                        domain.cap(frame.r8, Rights::SEND | Rights::RECV | Rights::GRANT)?;
+                    if bootstrap.object.endpoint().is_none() {
+                        return Err(EACCES);
+                    }
+                    let deadline = crate::thread::deadline_after_ms(frame.r9);
+                    let root = if frame.rdi == 1 {
+                        let restart_cap = domain.cap(frame.rdx, Rights::NONE)?;
+                        let dir = restart_cap.object.dir().ok_or(EACCES)?;
+                        let mount = crate::fsproxy::restart_target(dir).ok_or(EACCES)?;
+                        if mount.manager_domain() != domain.id {
+                            return Err(EACCES);
                         }
-                    },
+                        crate::fsproxy::restart_mount(&mount, &server, &bootstrap, deadline)?
+                    } else {
+                        crate::fsproxy::create_mount(domain.id, &server, &bootstrap, deadline)?
+                    };
+                    let object = Object::try_arc(|| Object::Dir(root)).ok_or(ENOMEM)?;
+                    domain.install_cap(object, Rights::DIR).ok_or(ENOMEM)
                 })();
+                frame.rax = match result {
+                    Ok(handle) => handle,
+                    Err(code) => code,
+                };
             }
         }
         SYS_FS_ATTACH => {
             let domain = current_domain();
-            frame.rax = match domain.cap(frame.rdi, Rights::NONE) {
+            let result = (|| -> Result<u64, u64> {
+                let dir_cap = domain.cap(frame.rdi, Rights::LOOKUP)?;
+                let dir = dir_cap.object.dir().ok_or(EACCES)?;
+                let proxy = dir.server_proxy().ok_or(EINVAL)?;
+                if frame.rsi == 0 || frame.rsi > 60_000 {
+                    return Err(EINVAL);
+                }
+                let deadline = crate::thread::deadline_after_ms(frame.rsi);
+                let arc = crate::thread::current_domain_arc();
+                let attached =
+                    crate::fsproxy::attach(dir, proxy, dir_cap.rights, &arc, deadline)?;
+                let object = Object::try_arc(|| Object::Dir(attached)).ok_or(ENOMEM)?;
+                domain.install_cap(object, dir_cap.rights).ok_or(ENOMEM)
+            })();
+            frame.rax = match result {
+                Ok(handle) => handle,
                 Err(code) => code,
-                Ok(cap) if !cap.allows(Rights::LOOKUP) => EACCES,
-                Ok(cap) => match cap.object.dir() {
-                    None => EACCES,
-                    Some(dir) if !dir.is_server_proxy() => EINVAL,
-                    Some(dir)
-                        if dir
-                            .authority()
-                            .is_some_and(|node| node.is_revoked()) => EACCES,
-                    Some(_) if frame.rsi == 0 || frame.rsi > 60_000 => EINVAL,
-                    Some(_) => EIO,
-                },
             };
         }
         SYS_EXIT => {
@@ -2921,8 +2978,101 @@ pub extern "C" fn mountprobe(_arg: usize) -> ! {
     run_image2(MOUNTPROBE_IMAGE, 0, handle as usize)
 }
 
-/// Run the exec and inherited-handle probe.
+static FSSERVER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fsserver.elf"));
+static FSSUPERVISOR_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fssupervisor.elf"));
+static FSCLIENT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fsclient.elf"));
+
+/// Prepare the filesystem-server processes and exec the T6 supervisor.
 ///
+/// This thread runs in the `init` domain, so the one boot-installed `FsManager`
+/// capability is visible. It waits for the ring-3 init image to finish, spawns
+/// three server processes with a bootstrap endpoint each, then replaces the
+/// domain image with the Rust supervisor. The supervisor receives the manager,
+/// and one bootstrap/process pair per mount, in that order.
+///
+/// Mounts are created by the supervisor, not here: the authority handshakes and
+/// the positive path are ring-3 work that must be provable through syscalls.
+pub extern "C" fn fs_supervisor(_arg: usize) -> ! {
+    let start = crate::time::ticks();
+    while !INIT_DONE.load(Ordering::Acquire) && !INIT_FAILED.load(Ordering::Acquire) {
+        if crate::time::ticks().wrapping_sub(start) > 500 {
+            panic!("fs-supervisor: init did not finish");
+        }
+        crate::thread::yield_now();
+    }
+    if INIT_FAILED.load(Ordering::Acquire) {
+        // A failed init already reports its own marker; do not replace it with
+        // an unrelated filesystem failure or unmount a running image.
+        println!("fs-supervisor: skipped (init failed)");
+        loop {
+            crate::thread::yield_now();
+        }
+    }
+
+    let domain = current_domain();
+    let mut live = [0u64; crate::domain::MAX_HANDLES];
+    let count = domain.live_handles(&mut live);
+    let manager = live[..count]
+        .iter()
+        .copied()
+        .find(|&handle| {
+            domain
+                .cap(handle, Rights::NONE)
+                .map(|cap| cap.object.fs_manager().is_some())
+                .unwrap_or(false)
+        })
+        .expect("fs-supervisor: no FsManager handle");
+
+    let job = crate::thread::current_job();
+    let mut handles = alloc::vec::Vec::new();
+    handles.push(manager);
+    for _ in 0..3 {
+        let endpoint =
+            Object::try_arc(|| Object::Endpoint(Endpoint::new(8))).expect("fs-server endpoint");
+        let bootstrap = crate::cap::Cap::new(endpoint, Rights::SEND | Rights::RECV | Rights::GRANT);
+        let handle = domain
+            .install(bootstrap.clone())
+            .expect("fs-server bootstrap handle");
+        let server = spawn_elf_fds(FSSERVER_IMAGE, job.clone(), &[bootstrap], &Args::new())
+            .expect("fs-server spawn");
+        handles.push(handle);
+        handles.push(server);
+    }
+
+    // In-flight kill probe: one client in its own job. The supervisor hands it
+    // a narrowed directory capability over this endpoint, waits for the client
+    // to enter a slow read, then kills the job.
+    let limits = crate::job::Limits {
+        frames: 256,
+        threads: 2,
+        children: 0,
+    };
+    let client_job = job
+        .child(b"fs-client", limits)
+        .expect("fs-client job admission");
+    let notify =
+        Object::try_arc(|| Object::Endpoint(Endpoint::new(8))).expect("fs-client endpoint");
+    let notify_cap = crate::cap::Cap::new(notify, Rights::SEND | Rights::RECV);
+    let client_endpoint = domain
+        .install(notify_cap.clone())
+        .expect("fs-client endpoint handle");
+    let client_process = spawn_elf_fds(FSCLIENT_IMAGE, client_job.clone(), &[notify_cap], &Args::new())
+        .expect("fs-client spawn");
+    let job_object = Object::try_arc(|| Object::Job(client_job)).expect("fs-client job object");
+    let client_job_handle = domain
+        .install_cap(job_object, Rights::JOB)
+        .expect("fs-client job handle");
+    handles.push(client_endpoint);
+    handles.push(client_process);
+    handles.push(client_job_handle);
+
+    let no_args: [&[u8]; 0] = [];
+    let (entry, _) = crate::elf::exec(domain, FSSUPERVISOR_IMAGE, &handles, &no_args)
+        .expect("fs-supervisor: exec");
+    enter_user(entry, crate::elf::STACK_BOOTSTRAP_BASE, 0)
+}
+
+/// Run the exec and inherited-handle probe.
 /// The probe gets the same two directory capabilities as the files probe: a
 /// read-only subtree and a writable one. It opens and creates the file
 /// descriptions it later passes to a child, then replaces its own image with an

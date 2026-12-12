@@ -1,10 +1,15 @@
 # xero filesystem server RPC
 
 This document specifies the protocol for moving the M9 filesystem storage out of
-the kernel and into a restarted ring-3 server. It is a design for a future
-implementation; it does not claim that the current `SYS_OPEN` through
-`SYS_UNLINK` ABI already speaks RPC. Today `kernel/src/fs.rs` contains the
-bounded tmpfs and `kernel/src/sys.rs` resolves `Dir` and `File` directly.
+the kernel and into a restarted ring-3 server. Version 2 is implemented for T6
+phases A and B: `SYS_FS_MOUNT`/`SYS_FS_ATTACH` publish real mounts, and
+`SYS_OPEN` through `SYS_UNLINK` dispatch through a kernel proxy when the `Dir`
+carries the trusted `ServerProxy` tag. The kernel tmpfs remains the default
+backend for handles that do not. `RENAME`, `STAT`, `ENUMERATE`, and `SYNC` are
+specified but not assigned syscall numbers.
+
+See [`../adr/0058-fs-server-implementation.md`](../adr/0058-fs-server-implementation.md)
+for the implemented layout, its limits, and the verification markers.
 
 The protocol preserves the existing object model: a `Dir` capability names a
 subtree, a `File` capability names an open file description, and no client or
@@ -14,9 +19,10 @@ server receives a global filesystem root.
 
 There is **one filesystem server per mount**, not one server for the whole
 machine and not one server per namespace. A mount is a server-owned root plus a
-server epoch. A supervisor starts the server and gives it a control endpoint,
-then gives each attachment a separate RPC endpoint and a per-attachment
-shared-memory ring pair. A `Dir` capability for the mount is a kernel proxy
+server epoch. A supervisor starts the server with two one-way control
+endpoints, then gives each attachment a per-attachment shared-memory ring pair.
+Two endpoints are required because an endpoint has one queue and one consumer:
+the kernel proxy and the server never receive on the same object. A `Dir` capability for the mount is a kernel proxy
 capability whose
 lineage identifies the granted subtree and whose server token identifies the
 same subtree inside that mount.
@@ -43,11 +49,22 @@ converted into a filesystem right by the server.
 
 ### Transport choice
 
-Each attachment has:
+Each mount has two one-way control endpoints, and each attachment has two
+one-way shared `MemoryObject`s:
 
-1. a kernel endpoint for notifications and lifecycle control; and
-2. two one-way shared `MemoryObject`s, a request ring and a reply ring, each
-   transferred with `SYS_SEND_CAP` and mapped read-only for its consumer.
+1. `control_in` carries kernel-produced records and requests to the server;
+   `control_out` carries server-produced records and reply notifications back;
+   and
+2. a request ring and a reply ring, each transferred with `SYS_SEND_CAP` and
+   mapped read-only for its consumer.
+
+The current server implementation supports one attachment per mount. Its
+request/reply rings have eight slots, and each published request takes one of
+eight non-blocking credits; a full ring is refused rather than queued without a
+bound. The kernel serializes one request in flight per attachment even though
+the credit bound allows more, and it drains a reply whose request ID is not the
+one it is waiting for. That drain is how a late reply to a killed client is
+observed rather than mis-delivered.
 
 The existing endpoint is a bounded queue of eight messages, each containing four
 `u64` words. It is the right control and wakeup primitive, but not a file-data
@@ -57,7 +74,8 @@ protocol uses that same pattern rather than expanding the endpoint ABI or
 pretending that a four-word message is a bulk channel.
 
 In a server-backed mount the client side of the ring is the kernel proxy for
-that attachment, not the application. The application issues the existing
+that attachment, not the application. `control_in` and `control_out` are the
+only endpoint queues: one is consumed by the server, the other by the kernel. The application issues the existing
 filesystem syscalls; the kernel proxy validates rights, produces requests, and
 consumes replies. In the ring protocol below, "client" means that kernel proxy
 unless the text explicitly says application. The application maps neither ring.

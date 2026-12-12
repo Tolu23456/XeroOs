@@ -11,13 +11,16 @@ DISK       := $(BUILD)/disk.img
 # kernel's cargo lock. The embedded images are stripped of debug sections but
 # keep their exact loadable bytes.
 USER_TARGET := user/target/x86_64-xero-user/debug
-USER_ELFS   := $(BUILD)/rust_hello.elf $(BUILD)/xsh.elf $(BUILD)/xsh_child.elf
+USER_ELFS   := $(BUILD)/rust_hello.elf $(BUILD)/xsh.elf $(BUILD)/xsh_child.elf \
+	$(BUILD)/fsserver.elf $(BUILD)/fssupervisor.elf $(BUILD)/fsclient.elf
 USER_STAMP  := $(BUILD)/user.stamp
 USER_SOURCES := user/Cargo.toml user/Cargo.lock user/.cargo/config.toml \
 	x86_64-xero-user.json user/libxero/Cargo.toml user/libxero/src/lib.rs \
 	user/rust_hello/Cargo.toml user/rust_hello/src/main.rs \
 	user/xsh/Cargo.toml user/xsh/src/main.rs \
-	user/xsh_child/Cargo.toml user/xsh_child/src/main.rs
+	user/xsh_child/Cargo.toml user/xsh_child/src/main.rs \
+	user/fsserver/Cargo.toml user/fsserver/src/bin/fsserver.rs \
+	user/fsserver/src/bin/fssupervisor.rs user/fsserver/src/bin/fsclient.rs
 
 ACCEL ?= $(shell test -w /dev/kvm && echo kvm || echo tcg)
 CPUFLAG := $(if $(filter kvm,$(ACCEL)),-cpu host,-cpu max)
@@ -63,7 +66,7 @@ user: $(USER_STAMP)
 $(USER_STAMP): $(USER_SOURCES)
 	cd user && cargo build --offline
 	@mkdir -p $(BUILD)
-	@for elf in rust_hello xsh xsh_child; do \
+	@for elf in rust_hello xsh xsh_child fsserver fssupervisor fsclient; do \
 		objcopy --strip-debug $(USER_TARGET)/$$elf $(BUILD)/$$elf.elf || exit 1; \
 	done
 	@touch $@
@@ -116,7 +119,7 @@ test: build
 		sh $(CONSOLE_PEER) $(CONSOLE_PIPE).out $(CONSOLE_PIPE).in - $(BUILD)/vc0.log & peer_pid=$$!; \
 		timeout 30 $(QEMU) $(QEMUFLAGS) -accel $(ACCEL) $(CPUFLAG) $(LOADFLAGS) -serial file:serial.log -kernel $(BOOT_ELF) || true
 	@cat serial.log
-	@for probe in "xero: alive" "kernel base     :" "running at      :" "identity map    : dropped" "hardening       :" "frames : ok" "paging : ok" "split  : ok" "range  : ok" "heap   : ok" "quota  : ok" "domain : ok" "handles: ok" "process: ok" "memobj : ok (zero-copy)" "names  : ok" "userptr: ok" "idt    : ok" "syscall: ok (fast path benchmark)" "caps   : ok (attenuation and revocation)" "fsproxy: ok (lineage, revoke)" "mmio   : ok" "ring3  : ok" "teardown: ok" "userfault: ok" "nx     : ok" "init   : ok" "hello from ring 3" "user-pointer checks passed" "endpoint handle ok" "xero: namespace ok" "xero: supervisor ok" "ipc    : ok (queue, attenuated transfer)" "ipc    : ok (client -> server)" "ipc    : ok (blocking)" "acpi            :" "ioapic          :" "pci             : ok" "pci virtio      : ok" "iommu           : ok" "iommu dma       : ok" "dev             : ok" "dma    : ok (slpt, refusal, revoke)" "edu    : ok (bus-master isolation)" "virtio : ok (console tx+rx)" "virtio : ok (block transfer)" "irq    : ok (vector routed)" "jobs   : ok (fork bomb killed" "files  : ok (tmpfs, containment, read-only)" "fs-read-txn     : ok (shared cursor rollback serialized)" "fs              : ok" "signals: ok (handler, page repair, sigreturn)" "signals-eintr: ok (blocked wait interrupted)" "signals-async: ok (post, delivery, mask)" "signals-altstack: ok (onstack, nesting, clear)" "fs-mount: refusals ok" "elf    : ok (entry, w^x, bad header)" "hello from ELF" "fds    : ok (child reads, parent sees write)" "exec   : ok (image replaced, handles kept)" "xero: exec ok" "rust   : ok (libxero, static ELF)" "xero: rust userland ok" "xero: shell argv ok" "xero: shell ok" "xsh-child: argc=3 argv: child alpha beta" "shell  : ok (argv, exec child)" "xero: ipc server received" "xero: ipc capability transferred" "xero: ipc capability moved" "xero: shared memory ok" "xero: channel ok (4 records)" "xero: ipc timeout ok" "reap   : ok" "timer  : ok" "smp    : ok" "threads: ok" "apwork : ok" "preempt: ok" "bench  :"; do \
+	@for probe in "xero: alive" "kernel base     :" "running at      :" "identity map    : dropped" "hardening       :" "frames : ok" "paging : ok" "split  : ok" "range  : ok" "heap   : ok" "quota  : ok" "domain : ok" "handles: ok" "process: ok" "memobj : ok (zero-copy)" "names  : ok" "userptr: ok" "idt    : ok" "syscall: ok (fast path benchmark)" "caps   : ok (attenuation and revocation)" "fsproxy: ok (lineage, revoke" "mmio   : ok" "ring3  : ok" "teardown: ok" "userfault: ok" "nx     : ok" "init   : ok" "hello from ring 3" "user-pointer checks passed" "endpoint handle ok" "xero: namespace ok" "xero: supervisor ok" "ipc    : ok (queue, attenuated transfer)" "ipc    : ok (client -> server)" "ipc    : ok (blocking)" "acpi            :" "ioapic          :" "pci             : ok" "pci virtio      : ok" "iommu           : ok" "iommu dma       : ok" "dev             : ok" "dma    : ok (slpt, refusal, revoke)" "edu    : ok (bus-master isolation)" "virtio : ok (console tx+rx)" "virtio : ok (block transfer)" "irq    : ok (vector routed)" "jobs   : ok (fork bomb killed" "files  : ok (tmpfs, containment, read-only)" "fs-read-txn     : ok (shared cursor rollback serialized)" "fs              : ok" "signals: ok (handler, page repair, sigreturn)" "signals-eintr: ok (blocked wait interrupted)" "signals-async: ok (post, delivery, mask)" "signals-altstack: ok (onstack, nesting, clear)" "fs-mount: refusals ok" "fs-mount: created mount=A epoch=1" "fs-mount: attached client=A" "fs-mount: read-write ok" "fs-rpc: ok (protocol v2, rings, credit)" "fs-mount: restart epoch=2" "fs-mount: stale=ESTALE" "fs-mount: revoke=EACCES" "fs-mount: mount-b-isolated" "fs-mount: forged-widened=EACCES" "fs-mount: in-flight-killed" "fsproxy: stale reply drained" "elf    : ok (entry, w^x, bad header)" "hello from ELF" "fds    : ok (child reads, parent sees write)" "exec   : ok (image replaced, handles kept)" "xero: exec ok" "rust   : ok (libxero, static ELF)" "xero: rust userland ok" "xero: shell argv ok" "xero: shell ok" "xsh-child: argc=3 argv: child alpha beta" "shell  : ok (argv, exec child)" "xero: ipc server received" "xero: ipc capability transferred" "xero: ipc capability moved" "xero: shared memory ok" "xero: channel ok (4 records)" "xero: ipc timeout ok" "reap   : ok" "timer  : ok" "smp    : ok" "threads: ok" "apwork : ok" "preempt: ok" "bench  :"; do \
 		grep -q "$$probe" serial.log || { echo "FAIL: missing '$$probe'"; exit 1; }; \
 	done
 	@if [ -f $(BUILD)/vc0.log ]; then grep -q "hello from virtio console" $(BUILD)/vc0.log || { echo "FAIL: console chardev did not receive output"; exit 1; }; else echo "FAIL: console chardev log missing"; exit 1; fi

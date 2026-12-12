@@ -1,0 +1,20 @@
+[package]
+name = "fsserver"
+version = "0.0.1"
+edition = "2021"
+publish = false
+
+[dependencies]
+libxero = { path = "../libxero" }
+
+[[bin]]
+name = "fsserver"
+path = "src/bin/fsserver.rs"
+
+[[bin]]
+name = "fssupervisor"
+path = "src/bin/fssupervisor.rs"
+
+[[bin]]
+name = "fsclient"
+path = "src/bin/fsclient.rs"
