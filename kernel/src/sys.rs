@@ -1151,30 +1151,27 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             let domain = current_domain();
             frame.rax = match domain.cap(frame.rdi, Rights::SEND) {
                 Ok(endpoint_cap) => match endpoint_cap.object.endpoint() {
-                    Some(endpoint) => match domain.cap(frame.rsi, Rights::GRANT) {
-                        // Adding this edge must not close a strong-reference
-                        // cycle: an endpoint may hold a namespace that already
-                        // reaches the endpoint, for example. The direct
-                        // endpoint-through-itself case is one instance of that
-                        // check.
-                        Ok(peek) if crate::cap::reaches(&peek.object, &endpoint_cap.object) => EACCES,
-                        Ok(_) => match domain.take_cap(frame.rsi, Rights::GRANT) {
-                            Ok(cap) => {
-                                let message = ipc::Message {
-                                    words: [frame.rdx, frame.r10, frame.r8, frame.r9],
-                                    cap: Some(cap),
-                                };
-                                match ipc::send(
-                                    endpoint,
-                                    message,
-                                    crate::thread::deadline_after_ms(0),
-                                ) {
-                                    Ok(()) => 0,
-                                    Err(code) => code,
+                    Some(endpoint) => match domain.take_cap(frame.rsi, Rights::GRANT) {
+                        Ok(cap) => {
+                            let message = ipc::Message {
+                                words: [frame.rdx, frame.r10, frame.r8, frame.r9],
+                                cap: Some(cap),
+                            };
+                            match ipc::send_cap(
+                                endpoint,
+                                &endpoint_cap.object,
+                                message,
+                                crate::thread::deadline_after_ms(0),
+                            ) {
+                                Ok(()) => 0,
+                                Err((code, message)) => {
+                                    if let Some(cap) = message.cap {
+                                        let _ = domain.install(cap);
+                                    }
+                                    code
                                 }
                             }
-                            Err(code) => code,
-                        },
+                        }
                         Err(code) => code,
                     },
                     None => EBADF,
@@ -1205,7 +1202,7 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             };
         }
         SYS_MAP => {
-            let domain = current_domain();
+            let domain = crate::thread::current_domain_arc();
             let flags = frame.rdx;
             frame.rax = match domain.cap(frame.rdi, Rights::MAP | Rights::READ) {
                 Ok(cap) => match cap.object.memory() {
@@ -1270,6 +1267,7 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                                 // cycle: the cap may already reach this
                                 // namespace through entries in another table.
                                 // The direct self-bind case is one instance.
+                                let transaction = crate::cap::graph_transaction();
                                 match domain.cap(frame.r10, Rights::GRANT) {
                                     Ok(peek)
                                         if crate::cap::reaches(
@@ -1280,9 +1278,16 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                                         EACCES
                                     }
                                     Ok(_) => match domain.take_cap(frame.r10, Rights::GRANT) {
-                                        Ok(cap) => match namespace.bind(&name[..len], cap) {
-                                            Ok(()) => 0,
+                                        Ok(cap) => match namespace.bind_in_graph(&name[..len], cap) {
+                                            Ok(replaced) => {
+                                                drop(transaction);
+                                                if let Some(old) = replaced {
+                                                    old.revoke();
+                                                }
+                                                0
+                                            }
                                             Err((code, cap)) => {
+                                                drop(transaction);
                                                 // Give the capability back rather
                                                 // than losing it on a bad bind.
                                                 // Keep its revocation lineage.
@@ -1665,7 +1670,7 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             };
         }
         SYS_MMIO_MAP => {
-            let domain = current_domain();
+            let domain = crate::thread::current_domain_arc();
             frame.rax = match domain.cap(frame.rdi, Rights::MAP | Rights::READ) {
                 Ok(cap) => match cap.object.device() {
                     Some(grant) => {
@@ -1856,16 +1861,11 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 Ok(cap) => match cap.object.file() {
                     Some(file) => {
                         let mut buf = [0u8; MAX_FILE_IO];
-                        let count = file.read(&mut buf[..len]);
-                        match crate::user::copy_to_user(frame.rsi as usize, &buf[..count]) {
-                            Ok(()) => count as u64,
-                            Err(code) => {
-                                // Another thread in this domain could have
-                                // unmapped the destination after validation.
-                                // Do not consume bytes the caller never got.
-                                file.rollback(count);
-                                code
-                            }
+                        match file.read_transaction(&mut buf[..len], |bytes| {
+                            crate::user::copy_to_user(frame.rsi as usize, bytes)
+                        }) {
+                            Ok(count) => count as u64,
+                            Err(code) => code,
                         }
                     }
                     None => EBADF,

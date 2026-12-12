@@ -86,6 +86,10 @@ struct Mapping {
     virt: usize,
     pages: usize,
     _owner: MappingOwner,
+    /// Revoked mappings remain here until all remote CR3 reloads acknowledge.
+    quarantined: bool,
+    /// Earliest generation whose acknowledgement can safely reclaim this map.
+    quarantine_generation: u64,
 }
 
 /// Size of a domain's capability table.
@@ -154,6 +158,10 @@ pub struct Domain {
     reclaimed: AtomicUsize,
     kernel: bool,
 }
+
+/// Domains whose stale translations were not acknowledged. Their mapping owners
+/// stay in `mappings`, and this strong reference keeps their page tables alive.
+static TLB_QUARANTINE: SpinLock<Vec<Arc<Domain>>> = SpinLock::new(Vec::new());
 
 impl Domain {
     /// Create a user domain with a soft fair share and a hard cap.
@@ -430,7 +438,7 @@ impl Domain {
     /// shadow code or another object. Returns false on a bad address, a clash,
     /// or a page-table allocation failure.
     pub fn map_object(
-        &self,
+        self: &Arc<Self>,
         object: &Arc<MemoryObject>,
         virt: usize,
         writable: bool,
@@ -492,6 +500,8 @@ impl Domain {
                 _object: object.clone(),
                 lineage,
             },
+            quarantined: false,
+            quarantine_generation: 0,
         });
         // Close the map/revoke race: the rights check in the syscall and the
         // pre-check above are not atomic with installing the PTE. If the
@@ -500,9 +510,7 @@ impl Domain {
         // PTE for a capability that was revoked. A concurrent revoke that
         // records the mapping first removes it from the other side instead.
         if check.is_some_and(|lineage| lineage.is_revoked()) {
-            if self.prune_revoked_mappings() != 0 {
-                crate::smp::tlb_shootdown();
-            }
+            finish_mapping_revoke(self);
             return false;
         }
         true
@@ -516,7 +524,7 @@ impl Domain {
     /// of two, which PCI sizing guarantees. Returns false on a bad BAR, an
     /// address outside the user half, or a clash with an existing mapping.
     pub fn map_mmio(
-        &self,
+        self: &Arc<Self>,
         grant: &Arc<crate::device::DeviceGrant>,
         index: usize,
         virt: usize,
@@ -576,13 +584,13 @@ impl Domain {
                 _grant: grant.clone(),
                 lineage,
             },
+            quarantined: false,
+            quarantine_generation: 0,
         });
         // See `map_object`: a revoke that raced the install must not leave a
         // device BAR mapped after `SYS_MMIO_MAP` returns success.
         if check.is_some_and(|lineage| lineage.is_revoked()) {
-            if self.prune_revoked_mappings() != 0 {
-                crate::smp::tlb_shootdown();
-            }
+            finish_mapping_revoke(self);
             return false;
         }
         true
@@ -596,7 +604,9 @@ impl Domain {
         let mut mappings = self.mappings.lock();
         let Some(index) = mappings
             .iter()
-            .position(|mapping| mapping.virt == virt && mapping.pages == pages)
+            .position(|mapping| {
+                !mapping.quarantined && mapping.virt == virt && mapping.pages == pages
+            })
         else {
             return false;
         };
@@ -747,39 +757,72 @@ impl Domain {
         self.kernel || self.charged() == self.owned_frames()
     }
 
-    /// Remove every mapping whose capability lineage has been revoked.
+    /// Remove the PTEs for revoked mappings but retain their owners in-place
+    /// until a generation-specific shootdown succeeds.
     ///
-    /// Revocation happens after the PTEs were installed, so a plain rights
-    /// check is not enough: without this, a revoked driver would keep the BAR
-    /// mapped and continue to touch the device. The mappings are detached from
-    /// the list under the lock, then unmapped after it is released so the
-    /// paging lock is never taken under `mappings`.
-    ///
-    /// Returns the number of pages removed.
+    /// The mapping lock is released before taking the paging lock. If any remote
+    /// CPU misses the acknowledgement deadline, these entries continue to pin
+    /// their objects/grants and the domain can be retained in quarantine.
     pub fn prune_revoked_mappings(&self) -> usize {
-        let revoked: Vec<Mapping> = {
-            let mut mappings = self.mappings.lock();
-            let mut revoked = Vec::new();
-            let mut index = 0;
-            while index < mappings.len() {
-                if mappings[index]._owner.is_revoked() {
-                    revoked.push(mappings.remove(index));
-                } else {
-                    index += 1;
-                }
-            }
-            revoked
-        };
-
         let mut removed = 0;
-        for mapping in revoked {
-            for i in 0..mapping.pages {
-                self.unmap_user_page(mapping.virt + i * 4096);
+        loop {
+            let pending = {
+                let mut mappings = self.mappings.lock();
+                if let Some(mapping) = mappings
+                    .iter_mut()
+                    .find(|mapping| !mapping.quarantined && mapping._owner.is_revoked())
+                {
+                    mapping.quarantined = true;
+                    Some((mapping.virt, mapping.pages))
+                } else {
+                    None
+                }
+            };
+            let Some((virt, pages)) = pending else {
+                break;
+            };
+            for page in 0..pages {
+                self.unmap_user_page(virt + page * 4096);
             }
-            removed += mapping.pages;
-            drop(mapping);
+            removed += pages;
         }
         removed
+    }
+
+    fn has_quarantined_mappings(&self) -> bool {
+        self.mappings
+            .lock()
+            .iter()
+            .any(|mapping| mapping.quarantined)
+    }
+
+    fn tag_quarantined_mappings(&self, generation: u64) {
+        let mut mappings = self.mappings.lock();
+        for mapping in mappings.iter_mut().filter(|mapping| mapping.quarantined) {
+            if mapping.quarantine_generation == 0 || mapping.quarantine_generation < generation {
+                mapping.quarantine_generation = generation;
+            }
+        }
+    }
+
+    fn reclaim_quarantined_mappings(&self, generation: u64) {
+        loop {
+            let mapping = {
+                let mut mappings = self.mappings.lock();
+                mappings
+                    .iter()
+                    .position(|mapping| {
+                        mapping.quarantined
+                            && mapping.quarantine_generation != 0
+                            && mapping.quarantine_generation <= generation
+                    })
+                    .map(|index| mappings.swap_remove(index))
+            };
+            let Some(mapping) = mapping else {
+                break;
+            };
+            drop(mapping);
+        }
     }
 
     /// Allocate, map, and record a run of `pages` user pages at `virt`.
@@ -1001,6 +1044,12 @@ impl Domain {
         if self.kernel {
             return;
         }
+        // A missing remote acknowledgement means stale translations may still
+        // reference this domain's mappings and tables. Keep the whole domain
+        // intact until a later successful shootdown clears its quarantine.
+        if self.has_quarantined_mappings() {
+            return;
+        }
 
         let regions = {
             let mut regions = self.regions.lock();
@@ -1076,6 +1125,56 @@ pub fn kernel() -> Arc<Domain> {
 
 /// Live domains, held weakly so a registry scan never keeps an address space
 /// alive. A domain is registered before its first thread can run.
+fn finish_mapping_revoke(domain: &Arc<Domain>) {
+    let removed = domain.prune_revoked_mappings();
+    if removed == 0 && !domain.has_quarantined_mappings() {
+        return;
+    }
+    quarantine_domain(domain);
+    if let Some(generation) = crate::smp::tlb_shootdown() {
+        reclaim_tlb_quarantine(generation);
+    }
+}
+
+fn quarantine_domain(domain: &Arc<Domain>) {
+    if !domain.has_quarantined_mappings() {
+        return;
+    }
+    let required = crate::smp::quarantine_after_generation();
+    domain.tag_quarantined_mappings(required);
+    let mut quarantine = TLB_QUARANTINE.lock();
+    if quarantine
+        .iter()
+        .any(|entry| Arc::ptr_eq(entry, domain))
+    {
+        return;
+    }
+    if quarantine.try_reserve(1).is_ok() {
+        quarantine.push(domain.clone());
+    } else {
+        // If even quarantine metadata cannot grow, leak one strong reference
+        // without allocating so the page tables and pinned owners remain alive.
+        let _retained = Arc::into_raw(domain.clone());
+    }
+}
+
+/// Bind all quarantines already published to the next shootdown. A concurrent
+/// quarantine observes the active generation and requires the following one.
+pub(crate) fn tag_tlb_quarantine(generation: u64) {
+    let quarantine = TLB_QUARANTINE.lock();
+    for domain in quarantine.iter() {
+        domain.tag_quarantined_mappings(generation);
+    }
+}
+
+fn reclaim_tlb_quarantine(generation: u64) {
+    let mut quarantine = TLB_QUARANTINE.lock();
+    for domain in quarantine.iter() {
+        domain.reclaim_quarantined_mappings(generation);
+    }
+    quarantine.retain(|domain| domain.has_quarantined_mappings());
+}
+
 static DOMAINS: SpinLock<Vec<Weak<Domain>>> = SpinLock::new(Vec::new());
 
 /// Add `domain` to the registry used by revocation.
@@ -1106,11 +1205,17 @@ pub fn revoke_mappings() -> usize {
     };
 
     let mut removed = 0;
-    for domain in domains {
-        removed += domain.prune_revoked_mappings();
+    for domain in &domains {
+        let pages = domain.prune_revoked_mappings();
+        removed += pages;
+        if pages != 0 {
+            quarantine_domain(domain);
+        }
     }
-    if removed != 0 {
-        crate::smp::tlb_shootdown();
+    if removed != 0 || !TLB_QUARANTINE.lock().is_empty() {
+        if let Some(generation) = crate::smp::tlb_shootdown() {
+            reclaim_tlb_quarantine(generation);
+        }
     }
     removed
 }

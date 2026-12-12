@@ -308,6 +308,11 @@ impl Scanner {
                 };
             }
 
+            // Firmware may leave arbitrary functions bus-master-enabled.
+            // Disable DMA before probing BARs and keep it disabled until a
+            // verified DMA grant explicitly enables this function.
+            let command = u16_at(cfg, 0x04);
+            write_u16(cfg, 0x04, clear_bus_master(command));
             let header_type = cfg[0x0E];
             let bars = [
                 u32_at(cfg, 0x10),
@@ -438,6 +443,10 @@ pub fn set_enabled(address: u16, master: bool) -> bool {
 /// directions: a function without a DMA domain must have it cleared, not merely
 /// left at whatever firmware set, or an uncovered device could master host
 /// memory after the kernel decided it had no translation.
+fn clear_bus_master(current: u16) -> u16 {
+    current & !(1 << 2)
+}
+
 fn command_bits(current: u16, master: bool) -> u16 {
     let mut command = current | (1 << 1); // memory space
     if master {
@@ -534,6 +543,7 @@ pub fn self_test() -> bool {
 
     // A function without a DMA domain must have bus mastering cleared, not
     // merely left at the firmware value.
+    assert_eq!(clear_bus_master(0xFFFF) & (1 << 2), 0, "pci: discovery cleared master");
     assert_eq!(command_bits(0, false), 1 << 1, "pci: master clear");
     assert_eq!(command_bits(0, true) & (1 << 2), 1 << 2, "pci: master set");
     assert_eq!(command_bits(0xFFFF, false) & (1 << 2), 0, "pci: master survived");

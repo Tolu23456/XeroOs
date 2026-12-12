@@ -25,14 +25,17 @@ from a child created a new domain outside any accountability chain.
   job; only the root uses `usize::MAX` limits.
 - **Three spend counters, one admission rule.** A job bounds frames, thread
   records, and child jobs. A charge is a CAS against the ceiling before the
-  resource is taken and is released when the resource is freed. A child job's
-  requested limits are clamped to what the parent has left, so a supervisor
-  cannot grant a child more than it was given.
-- **The tree is weak in both directions.** A job holds its children weakly and a
-  child holds its parent weakly; handles, domains, and threads keep a job alive.
-  `MAX_JOBS` (64) bounds admission, and a job releases its parent's child slot
-  when it is dropped. Killing a job walks the live children and kills them too,
-  so an application cannot outlive its tree.
+  resource is taken and is released when the resource is freed. A child's
+  granted frame and thread ceilings are reserved against its parent at admission
+  and released when the child is dropped, so sibling grants cannot amplify the
+  parent's remaining budget. A live child retains its parent while that
+  reservation exists; the parent-to-child edge remains weak, so the tree cannot
+  form an `Arc` cycle.
+- **The tree is weak from parent to child.** A job holds its children weakly;
+  handles, domains, threads, and live children keep a job alive. Dead weak entries
+  are pruned on insertion and traversal, and `MAX_JOBS` (64) bounds admission and
+  the stored child metadata. Killing a job walks children without allocating and
+  kills them too, so an application cannot outlive its tree.
 - **Kill is terminal; freeze is not.** State is `Running`, `Frozen`, or `Killed`.
   `kill` is a store that no later `thaw` can reverse. `freeze` and `thaw` are a
   CAS pair, so a killed job stays killed and a frozen one is simply paused.

@@ -17,7 +17,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::cap::{EACCES, ENOMEM, ENOENT};
 use crate::sync::SpinLock;
@@ -357,20 +357,33 @@ impl File {
         Ok(target as u64)
     }
 
-    /// Give back `count` bytes after a read whose destination copy failed.
-    ///
-    /// The bounce buffer is filled before the user copy, so a concurrent
-    /// unmap of the destination can fail the copy after the offset moved. The
-    /// rollback keeps a failed syscall from consuming bytes the caller never
-    /// received.
-    pub fn rollback(&self, count: usize) {
+    /// Read and commit the user copy while the shared open-description cursor
+    /// remains serialized. If `copy_out` fails, restore this read's exact start
+    /// offset before another delegated reader can make progress.
+    pub fn read_transaction(
+        &self,
+        out: &mut [u8],
+        copy_out: impl FnOnce(&[u8]) -> Result<(), u64>,
+    ) -> Result<usize, u64> {
         let Some(data) = self.node.data() else {
-            return;
+            return Ok(0);
         };
-        let _data = data.lock();
-        let offset = self.offset.load(Ordering::Relaxed);
-        let target = offset.saturating_sub(count as u64);
-        self.offset.store(target, Ordering::Relaxed);
+        let data = data.lock();
+        let start = self.offset.load(Ordering::Relaxed) as usize;
+        if start >= data.len() {
+            return Ok(0);
+        }
+        let count = out.len().min(data.len() - start);
+        out[..count].copy_from_slice(&data[start..start + count]);
+        self.offset
+            .store((start + count) as u64, Ordering::Relaxed);
+        match copy_out(&out[..count]) {
+            Ok(()) => Ok(count),
+            Err(error) => {
+                self.offset.store(start as u64, Ordering::Relaxed);
+                Err(error)
+            }
+        }
     }
 }
 
@@ -402,6 +415,13 @@ pub fn self_test() {
     assert_eq!(file.read(&mut buf), 17, "fs: hello length");
     assert_eq!(&buf[..17], b"hello from tmpfs\n", "fs: hello contents");
     assert_eq!(file.read(&mut buf), 0, "fs: hello eof");
+    assert_eq!(file.seek(0, 0), Ok(0), "fs: transaction rewind");
+    assert_eq!(
+        file.read_transaction(&mut buf, |_| Err(EINVAL)),
+        Err(EINVAL),
+        "fs: failed read transaction"
+    );
+    assert_eq!(file.read(&mut buf), 17, "fs: failed read consumed bytes");
     assert_eq!(file.seek(6, 0), Ok(6), "fs: seek");
     assert_eq!(file.read(&mut buf), 11, "fs: seek read");
     assert_eq!(&buf[..11], b"from tmpfs\n", "fs: seek contents");
@@ -463,4 +483,82 @@ pub fn self_test() {
     );
 
     println!("  fs              : ok (tmpfs, containment, read-only)");
+}
+
+static READ_TXN_SHARED: SpinLock<Option<Arc<File>>> = SpinLock::new(None);
+static READ_TXN_FAIL_ENTERED: AtomicBool = AtomicBool::new(false);
+static READ_TXN_B_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+static READ_TXN_B_DONE: AtomicBool = AtomicBool::new(false);
+static READ_TXN_OK: AtomicBool = AtomicBool::new(false);
+
+/// Race a failed user-copy transaction with another reader over the same open
+/// description. The second reader must wait for rollback, then read the same
+/// initial bytes rather than having its progress rewound afterward.
+pub fn concurrent_read_transaction_self_test() -> bool {
+    if crate::cpu::online_count() < 2 {
+        println!("  fs-read-txn     : skipped (needs two online CPUs)");
+        return true;
+    }
+    let (base, _) = seed();
+    let base = Dir::new(base).expect("fs read test directory");
+    let Some(file) = File::open(base.resolve(b"hello").expect("fs read test file"), false).ok() else {
+        return false;
+    };
+    *READ_TXN_SHARED.lock() = Some(Arc::new(file));
+    READ_TXN_FAIL_ENTERED.store(false, Ordering::Release);
+    READ_TXN_B_ATTEMPTED.store(false, Ordering::Release);
+    READ_TXN_B_DONE.store(false, Ordering::Release);
+    READ_TXN_OK.store(false, Ordering::Release);
+
+    crate::thread::spawn_on(0, crate::domain::kernel(), "fs-read-fail", read_txn_fail_entry, 0);
+    crate::thread::spawn_on(1, crate::domain::kernel(), "fs-read-peer", read_txn_peer_entry, 0);
+
+    let start = crate::time::ticks();
+    while !READ_TXN_B_DONE.load(Ordering::Acquire) {
+        if crate::time::ticks().wrapping_sub(start) > 1000 {
+            return false;
+        }
+        crate::thread::yield_now();
+    }
+    let ok = READ_TXN_OK.load(Ordering::Acquire);
+    *READ_TXN_SHARED.lock() = None;
+    if ok {
+        println!("  fs-read-txn     : ok (shared cursor rollback serialized)");
+    }
+    ok
+}
+
+fn shared_read_test_file() -> Arc<File> {
+    READ_TXN_SHARED
+        .lock()
+        .as_ref()
+        .expect("fs read transaction test file missing")
+        .clone()
+}
+
+extern "C" fn read_txn_fail_entry(_arg: usize) -> ! {
+    let file = shared_read_test_file();
+    let mut buffer = [0u8; 4];
+    let result = file.read_transaction(&mut buffer, |_| {
+        READ_TXN_FAIL_ENTERED.store(true, Ordering::Release);
+        while !READ_TXN_B_ATTEMPTED.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        Err(crate::user::EFAULT)
+    });
+    assert_eq!(result, Err(crate::user::EFAULT), "fs read transaction failure");
+    crate::thread::exit()
+}
+
+extern "C" fn read_txn_peer_entry(_arg: usize) -> ! {
+    let file = shared_read_test_file();
+    while !READ_TXN_FAIL_ENTERED.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    READ_TXN_B_ATTEMPTED.store(true, Ordering::Release);
+    let mut buffer = [0u8; 4];
+    let result = file.read_transaction(&mut buffer, |_| Ok(()));
+    READ_TXN_OK.store(result == Ok(4) && &buffer == b"hell", Ordering::Release);
+    READ_TXN_B_DONE.store(true, Ordering::Release);
+    crate::thread::exit()
 }

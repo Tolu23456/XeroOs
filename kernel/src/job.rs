@@ -105,14 +105,21 @@ impl Budget {
     }
 
     fn reserve(counter: &AtomicUsize, limit: usize) -> bool {
+        Self::reserve_amount(counter, limit, 1)
+    }
+
+    fn reserve_amount(counter: &AtomicUsize, limit: usize, amount: usize) -> bool {
         let mut current = counter.load(Ordering::Relaxed);
         loop {
-            if current >= limit {
+            let Some(next) = current.checked_add(amount) else {
+                return false;
+            };
+            if next > limit {
                 return false;
             }
             match counter.compare_exchange_weak(
                 current,
-                current + 1,
+                next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
@@ -133,6 +140,14 @@ impl Budget {
         Self::reserve(&self.frames, self.limits.frames)
     }
 
+    fn reserve_frames(&self, count: usize) -> bool {
+        Self::reserve_amount(&self.frames, self.limits.frames, count)
+    }
+
+    pub fn reserve_threads(&self, count: usize) -> bool {
+        Self::reserve_amount(&self.threads, self.limits.threads, count)
+    }
+
     pub fn release_frames(&self, count: usize) {
         Self::release(&self.frames, count);
     }
@@ -144,6 +159,10 @@ impl Budget {
 
     pub fn release_thread(&self) {
         Self::release(&self.threads, 1);
+    }
+
+    fn release_threads(&self, count: usize) {
+        Self::release(&self.threads, count);
     }
 
     /// Charge one child job, or refuse at the job's ceiling.
@@ -259,7 +278,9 @@ impl Budget {
 }
 
 struct Children {
-    parent: Option<Weak<Job>>,
+    // Children retain the parent while their granted resource reservation is
+    // live. The reverse edge remains weak, so the tree cannot form an Arc cycle.
+    parent: Option<Arc<Job>>,
     list: SpinLock<Vec<Weak<Job>>>,
 }
 
@@ -270,13 +291,20 @@ pub struct Job {
     name_len: usize,
     budget: Arc<Budget>,
     tree: Children,
+    parent_reservation: Option<(usize, usize)>,
     root: bool,
 }
 
 static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
 
 impl Job {
-    fn new(name: &[u8], limits: Limits, parent: Option<Weak<Job>>, root: bool) -> Option<Arc<Self>> {
+    fn new(
+        name: &[u8],
+        limits: Limits,
+        parent: Option<Arc<Job>>,
+        parent_reservation: Option<(usize, usize)>,
+        root: bool,
+    ) -> Option<Arc<Self>> {
         // Admission is charged before the object is built, so a refused job
         // never has to be torn down.
         if LIVE_JOBS.try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
@@ -300,6 +328,7 @@ impl Job {
                 parent,
                 list: SpinLock::new(Vec::new()),
             },
+            parent_reservation,
             root,
         }))
     }
@@ -311,7 +340,8 @@ impl Job {
         if let Some(job) = root.as_ref() {
             return job.clone();
         }
-        let job = Job::new(b"root", Limits::UNLIMITED, None, true).expect("job: root admission");
+        let job = Job::new(b"root", Limits::UNLIMITED, None, None, true)
+            .expect("job: root admission");
         *root = Some(job.clone());
         job
     }
@@ -331,8 +361,8 @@ impl Job {
     /// under the children lock that a kill takes, so a child either appears
     /// before a kill (and is killed with the tree) or is refused.
     pub fn child(self: &Arc<Self>, name: &[u8], request: Limits) -> Option<Arc<Job>> {
-        // Read what is left before charging this child, so its ceilings describe
-        // the parent's budget and not the parent's budget minus one slot.
+        // Snapshot before charging the child slot so the child ceiling describes
+        // the parent's remaining resource budget, not its remaining child count.
         let remaining = Limits {
             frames: self.remaining_frames(),
             threads: self.remaining_threads(),
@@ -347,19 +377,46 @@ impl Job {
             threads: clamp(request.threads, remaining.threads),
             children: clamp(request.children, remaining.children),
         };
+        let reservation = if self.root {
+            None
+        } else {
+            if !self.budget.reserve_frames(limits.frames) {
+                self.budget.release_child();
+                return None;
+            }
+            if !self.budget.reserve_threads(limits.threads) {
+                self.budget.release_frames(limits.frames);
+                self.budget.release_child();
+                return None;
+            }
+            Some((limits.frames, limits.threads))
+        };
 
-        let child = match Job::new(name, limits, Some(Arc::downgrade(self)), false) {
+        let child = match Job::new(
+            name,
+            limits,
+            Some(self.clone()),
+            reservation,
+            false,
+        ) {
             Some(child) => child,
             None => {
+                if let Some((frames, threads)) = reservation {
+                    self.budget.release_frames(frames);
+                    self.budget.release_threads(threads);
+                }
                 self.budget.release_child();
                 return None;
             }
         };
 
         let mut list = self.tree.list.lock();
-        if self.budget.killed() {
+        // Dead weak entries must not accumulate across create/drop churn. The
+        // live-job ceiling bounds this vector's retained maximum capacity.
+        list.retain(|entry| entry.strong_count() != 0);
+        if self.budget.killed() || list.try_reserve(1).is_err() {
             drop(list);
-            self.budget.release_child();
+            drop(child); // Drop releases the parent slot and resource reservation.
             return None;
         }
         list.push(Arc::downgrade(&child));
@@ -391,17 +448,13 @@ impl Job {
     pub fn kill(self: &Arc<Self>) {
         self.budget.kill();
         self.budget.wake_members();
-        for child in self.live_children() {
-            child.kill();
-        }
+        self.visit_children(|child| child.kill());
     }
 
     /// Pause this job and its descendants without losing their memory.
     pub fn freeze(self: &Arc<Self>) {
         self.budget.freeze();
-        for child in self.live_children() {
-            child.freeze();
-        }
+        self.visit_children(|child| child.freeze());
     }
 
     /// Resume a frozen job tree. A killed branch stays dead.
@@ -411,14 +464,19 @@ impl Job {
         if !self.budget.killed() {
             self.budget.unpark_members();
         }
-        for child in self.live_children() {
-            child.thaw();
-        }
+        self.visit_children(|child| child.thaw());
     }
 
-    fn live_children(&self) -> Vec<Arc<Job>> {
-        let list = self.tree.list.lock();
-        list.iter().filter_map(Weak::upgrade).collect()
+    /// Visit live children without allocating. The tree lock prevents creation
+    /// from racing the snapshot; pruning keeps dead weak entries bounded.
+    fn visit_children(&self, mut visit: impl FnMut(&Arc<Job>)) {
+        let mut list = self.tree.list.lock();
+        list.retain(|entry| entry.strong_count() != 0);
+        for entry in list.iter() {
+            if let Some(child) = entry.upgrade() {
+                visit(&child);
+            }
+        }
     }
 
     pub fn killed(&self) -> bool {
@@ -436,8 +494,12 @@ impl Drop for Job {
         if self.root {
             return;
         }
-        if let Some(parent) = self.tree.parent.as_ref().and_then(Weak::upgrade) {
+        if let Some(parent) = self.tree.parent.as_ref() {
             parent.budget.release_child();
+            if let Some((frames, threads)) = self.parent_reservation {
+                parent.budget.release_frames(frames);
+                parent.budget.release_threads(threads);
+            }
         }
     }
 }
@@ -498,6 +560,59 @@ pub fn self_test() {
     assert!(!bomb.budget().reserve_frame(), "job: frame ceiling");
     bomb.budget().release_frames(8);
 
+    // Granted child ceilings reserve aggregate capacity, including nested
+    // grants, rather than copying the parent's remaining counters.
+    let aggregate = root
+        .child(
+            b"aggregate",
+            Limits {
+                frames: 4,
+                threads: 4,
+                children: 2,
+            },
+        )
+        .expect("job: aggregate admission");
+    let first = aggregate
+        .child(
+            b"first",
+            Limits {
+                frames: 3,
+                threads: 3,
+                children: 1,
+            },
+        )
+        .expect("job: first aggregate child");
+    let second = aggregate
+        .child(
+            b"second",
+            Limits {
+                frames: 3,
+                threads: 3,
+                children: 0,
+            },
+        )
+        .expect("job: second aggregate child");
+    assert_eq!(first.budget().limits().frames, 3, "job: first reservation");
+    assert_eq!(second.budget().limits().frames, 1, "job: sibling frame bound");
+    assert_eq!(second.budget().limits().threads, 1, "job: sibling thread bound");
+    assert!(!aggregate.budget().reserve_frame(), "job: reservation not charged");
+    let nested = first
+        .child(
+            b"nested",
+            Limits {
+                frames: 3,
+                threads: 3,
+                children: 0,
+            },
+        )
+        .expect("job: nested reservation");
+    assert!(!first.budget().reserve_frame(), "job: nested reservation not charged");
+    drop(first);
+    assert_eq!(aggregate.remaining_frames(), 0, "job: live descendant lost reservation");
+    drop(nested);
+    assert_eq!(aggregate.remaining_frames(), 3, "job: reservation not released");
+    drop(second);
+
     // A child cannot ask for more than the parent has left.
     let tight = root
         .child(
@@ -551,6 +666,32 @@ pub fn self_test() {
         drop(scratch);
     }
     assert_eq!(root.budget().children(), before, "job: child not released");
+
+    let churn = root
+        .child(
+            b"churn",
+            Limits {
+                frames: 0,
+                threads: 0,
+                children: 1,
+            },
+        )
+        .expect("job: churn parent");
+    for _ in 0..200 {
+        let short_lived = churn
+            .child(
+                b"short",
+                Limits {
+                    frames: 0,
+                    threads: 0,
+                    children: 0,
+                },
+            )
+            .expect("job: churn child");
+        drop(short_lived);
+        churn.visit_children(|_| {});
+        assert!(churn.tree.list.lock().len() <= MAX_JOBS, "job: weak list bound");
+    }
 
     println!("    job    : ok");
 }

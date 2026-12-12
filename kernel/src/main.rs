@@ -157,6 +157,10 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
 
     thread::spawn("worker-a", bench::worker, 0);
     thread::spawn("worker-b", bench::worker, 1);
+    assert!(
+        fs::concurrent_read_transaction_self_test(),
+        "fs read transaction concurrency test failed"
+    );
 
     // Each ring-3 test gets its own address space and KPTI root. The thread
     // owns the domain, so reaping it frees the user pages and page tables.

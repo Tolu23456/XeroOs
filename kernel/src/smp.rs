@@ -11,12 +11,18 @@
 //! the single real-mode landing page is never shared. When no MADT is present
 //! the BSP falls back to the QEMU convention of one AP at APIC ID 1.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::arch::x86_64::apic;
 use crate::cpu::MAX_CPUS;
 use crate::memory;
 use crate::thread;
+
+/// Exactly one CPU may initiate a broadcast at a time. Contenders fail
+/// immediately and quarantine their mappings; this gate never disables IRQs.
+static TLB_SHOOTDOWN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NEXT_TLB_GENERATION: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_TLB_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 const TRAMP_BASE: usize = 0x7000;
 const TRAMP_VECTOR: u8 = (TRAMP_BASE >> 12) as u8;
@@ -193,16 +199,9 @@ fn start_ap(cpu_id: usize, target: u32, start: usize) {
 /// reaches physical memory only through the higher-half direct map.
 pub fn drop_identity() {
     crate::memory::drop_identity();
-    apic::broadcast_tlb_shootdown();
-
-    let expected = crate::cpu::online_count().saturating_sub(1) as u32;
-    let start = apic::pm_ticks();
-    while apic::tlb_acks() < expected {
-        if apic::pm_elapsed(start) > apic::PM_FREQ as u32 {
-            println!("  identity map    : shootdown timeout");
-            return;
-        }
-        core::hint::spin_loop();
+    if tlb_shootdown().is_none() {
+        println!("  identity map    : shootdown unavailable; low mappings retained remotely");
+        return;
     }
 
     assert_eq!(
@@ -213,27 +212,67 @@ pub fn drop_identity() {
     println!("  identity map    : dropped");
 }
 
-/// Flush stale translations on every other online CPU and wait for them to
-/// acknowledge.
-///
-/// The caller has already changed the calling CPU's page tables and invalidated
-/// its own TLB entries; `broadcast_tlb_shootdown` skips the sender, so only the
-/// other CPUs are counted. Waiting is bounded: a CPU stuck with interrupts
-/// masked cannot lose the kernel here, it only risks a stale view until its
-/// next CR3 reload, which is no worse than before the call.
-pub fn tlb_shootdown() {
-    let expected = crate::cpu::online_count().saturating_sub(1) as u32;
-    if expected == 0 {
-        return;
+/// Flush stale translations on every other online CPU and return the
+/// acknowledged generation. The initiator gate is atomic and nonblocking: a
+/// concurrent caller fails closed without holding an IRQ-disabling lock.
+pub fn tlb_shootdown() -> Option<u64> {
+    if TLB_SHOOTDOWN_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
     }
-    apic::broadcast_tlb_shootdown();
 
+    let generation = NEXT_TLB_GENERATION.fetch_add(1, Ordering::AcqRel);
+    if generation == 0 || generation == u64::MAX {
+        TLB_SHOOTDOWN_ACTIVE.store(false, Ordering::Release);
+        return None;
+    }
+    ACTIVE_TLB_GENERATION.store(generation, Ordering::Release);
+    let sender = apic::id();
+    let mut targets = [0u32; MAX_CPUS];
+    let mut target_count = 0;
+    for id in 0..MAX_CPUS {
+        let cpu = crate::cpu::by_id(id);
+        let apic_id = cpu.apic_id.load(Ordering::Acquire);
+        if cpu.online.load(Ordering::Acquire) && apic_id != sender {
+            targets[target_count] = apic_id;
+            target_count += 1;
+        }
+    }
+    crate::domain::tag_tlb_quarantine(generation);
+    if target_count == 0 {
+        TLB_SHOOTDOWN_ACTIVE.store(false, Ordering::Release);
+        return Some(generation);
+    }
+
+    apic::broadcast_tlb_shootdown(generation);
     let start = apic::pm_ticks();
-    while apic::tlb_acks() < expected {
-        if apic::pm_elapsed(start) > apic::PM_FREQ as u32 {
-            return;
+    loop {
+        let complete = targets[..target_count]
+            .iter()
+            .all(|&target| apic::tlb_ack_generation(target) >= generation);
+        if complete {
+            TLB_SHOOTDOWN_ACTIVE.store(false, Ordering::Release);
+            return Some(generation);
+        }
+        if apic::pm_elapsed(start) > (apic::PM_FREQ / 10) as u32 {
+            TLB_SHOOTDOWN_ACTIVE.store(false, Ordering::Release);
+            return None;
         }
         core::hint::spin_loop();
+    }
+}
+
+/// Generation that a mapping quarantined during an active request must wait
+/// beyond. Zero means no request is currently active.
+pub fn quarantine_after_generation() -> u64 {
+    if TLB_SHOOTDOWN_ACTIVE.load(Ordering::Acquire) {
+        ACTIVE_TLB_GENERATION
+            .load(Ordering::Acquire)
+            .saturating_add(1)
+    } else {
+        0
     }
 }
 

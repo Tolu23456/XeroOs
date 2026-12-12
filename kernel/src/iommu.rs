@@ -86,6 +86,11 @@ const IOVA_START: usize = 0x1_0000_0000;
 /// A second-level domain can address 512 GiB at 39 bits. Keep allocations below
 /// that even if the unit advertises a wider AGAW.
 const IOVA_LIMIT: usize = 1 << 39;
+/// Per-device limits keep user-controlled DMA metadata and table growth bounded.
+const MAX_DMA_MAPPINGS: usize = 256;
+const MAX_DMA_PAGES: usize = 1024;
+/// Bound root frames and DIDs leaked after unprovable attach cleanup, per unit.
+const MAX_ATTACH_QUARANTINE: u8 = 32;
 
 /// Invalidation descriptors are 16 bytes and the queue holds 256 of them.
 const QI_ENTRIES: usize = 256;
@@ -115,6 +120,8 @@ struct Unit {
     gcmd: u32,
     coherent: bool,
     dids: [u64; 1024],
+    /// Failed attach cleanups whose hardware references could not be disproven.
+    quarantined_attaches: u8,
     /// Context table physical address for each PCI bus, or zero.
     context: [usize; BUS_ENTRIES],
 }
@@ -172,6 +179,15 @@ impl Unit {
         self.gcmd |= GCMD_TE;
         self.write32(GCMD_REG, self.gcmd);
         self.wait_status(GSTS_TES, true, 1_000_000)
+    }
+
+    /// Disable translation and queued invalidation after a partial enable.
+    /// Callers may free root/queue frames only when both active status bits clear.
+    fn disable(&mut self) -> bool {
+        self.gcmd &= !(GCMD_TE | GCMD_QIE);
+        self.write32(GCMD_REG, self.gcmd);
+        self.wait_status(GSTS_TES, false, 1_000_000)
+            && self.wait_status(GSTS_QIES, false, 1_000_000)
     }
 
     fn alloc_did(&mut self) -> Option<u16> {
@@ -259,7 +275,12 @@ impl Unit {
         self.qi_tail = (start + descs.len() + 1) & (QI_ENTRIES - 1);
         self.write32(IQT_REG, (self.qi_tail * 16) as u32);
 
-        let mut spins = 0u64;
+        let start = crate::arch::x86_64::apic::pm_ticks();
+        // Bound each hardware completion wait to 50 ms. On timeout, callers
+        // retain the DID, IOVA, and tables; they never reclaim on an uncertain
+        // invalidation. The PM timer provides a wall-clock bound independent of
+        // host CPU speed, unlike an iteration count.
+        let timeout = (crate::arch::x86_64::apic::PM_FREQ / 20) as u32;
         loop {
             if QI_STATUS.load(Ordering::Acquire) == QI_DONE {
                 return true;
@@ -267,10 +288,9 @@ impl Unit {
             if self.read32(FSTS_REG) & FSTS_ERRORS != 0 {
                 return false;
             }
-            if spins >= 10_000_000 {
+            if crate::arch::x86_64::apic::pm_elapsed(start) >= timeout {
                 return false;
             }
-            spins += 1;
             core::hint::spin_loop();
         }
     }
@@ -405,6 +425,7 @@ pub fn init() -> bool {
             gcmd: 0,
             coherent,
             dids: [0; 1024],
+            quarantined_attaches: 0,
             context: [0; BUS_ENTRIES],
         };
 
@@ -416,8 +437,14 @@ pub fn init() -> bool {
         }
 
         if !unit.enable() {
-            free_frame(root);
-            free_frame(qi);
+            if unit.disable() {
+                free_frame(root);
+                free_frame(qi);
+            } else {
+                // The unit may still reference either frame. Keep bus mastering
+                // disabled globally and quarantine the hardware-visible tables
+                // when disable completion cannot be proven.
+            }
             continue;
         }
 
@@ -481,6 +508,7 @@ pub struct DmaDomain {
     free: Vec<(usize, usize)>,
     tables: Vec<usize>,
     mappings: Vec<DmaMapping>,
+    mapped_pages: usize,
     attached: bool,
 }
 
@@ -502,6 +530,9 @@ impl DmaDomain {
         let index = crate::acpi::dmar_unit_for(bus, devfn)?;
         let mut guard = UNITS.lock();
         let unit = guard.iter_mut().find(|unit| unit.index == index)?;
+        if unit.quarantined_attaches >= MAX_ATTACH_QUARANTINE {
+            return None;
+        }
         let context_table = unit.context_table(bus)?;
         let root = alloc_frame()?;
         clflush_range(phys_to_virt(root), 4096);
@@ -525,8 +556,32 @@ impl DmaDomain {
         clflush_range(context, 16);
 
         let sid = (bus as u16) << 8 | devfn as u16;
-        unit.invalidate_context_device(sid, did);
-        unit.invalidate_domain(did);
+        let context_ok = unit.invalidate_context_device(sid, did);
+        let domain_ok = unit.invalidate_domain(did);
+        if !context_ok || !domain_ok {
+            // Fail closed: withdraw the context and prove that both cached
+            // requester state and translations are gone before reusing the DID
+            // or root frame. If cleanup cannot be confirmed, intentionally
+            // retain both resources; the caller will keep bus mastering off.
+            // SAFETY: this is the owned 16-byte context entry installed above.
+            unsafe {
+                core::ptr::write_volatile(context as *mut u64, 0);
+                core::ptr::write_volatile((context + 8) as *mut u64, 0);
+            }
+            clflush_range(context, 16);
+            let cleanup_context = unit.invalidate_context_device(sid, did);
+            let cleanup_domain = unit.invalidate_domain(did);
+            if cleanup_context && cleanup_domain {
+                unit.free_did(did);
+                free_frame(root);
+            } else {
+                // The root frame and DID remain hardware-visible. Count this
+                // permanent quarantine so later attaches fail before allocating
+                // another root; the per-unit cap bounds the leak.
+                unit.quarantined_attaches += 1;
+            }
+            return None;
+        }
 
         Some(Self {
             unit: index,
@@ -539,6 +594,7 @@ impl DmaDomain {
             free: Vec::new(),
             tables: alloc::vec![root],
             mappings: Vec::new(),
+            mapped_pages: 0,
             attached: true,
         })
     }
@@ -562,7 +618,8 @@ impl DmaDomain {
         if end > object.pages() {
             return Err(EINVAL);
         }
-        let mut frames = Vec::with_capacity(pages);
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(pages).map_err(|_| ENOMEM)?;
         for page in 0..pages {
             let Some(phys) = object.frame(offset + page) else {
                 return Err(EINVAL);
@@ -585,6 +642,19 @@ impl DmaDomain {
         if pages == 0 {
             return Err(EINVAL);
         }
+        if self.mappings.len() >= MAX_DMA_MAPPINGS
+            || self
+                .mapped_pages
+                .checked_add(pages)
+                .is_none_or(|total| total > MAX_DMA_PAGES)
+        {
+            return Err(ENOMEM);
+        }
+        self.mappings.try_reserve(1).map_err(|_| ENOMEM)?;
+        let table_budget = pages
+            .checked_mul(self.levels as usize - 1)
+            .ok_or(ENOMEM)?;
+        self.tables.try_reserve(table_budget).map_err(|_| ENOMEM)?;
         let iova = self.alloc_iova(pages)?;
 
         for (page, &phys) in frames.iter().enumerate() {
@@ -594,8 +664,19 @@ impl DmaDomain {
                 for done in 0..page {
                     self.clear_page(iova + done * 4096);
                 }
-                self.flush();
-                self.release_iova(iova, pages);
+                if self.flush() {
+                    self.release_iova(iova, pages);
+                } else {
+                    // A stale translation may still reach any frame in the
+                    // requested object. Retain its reference and permanently
+                    // quarantine the IOVA rather than allowing reuse.
+                    self.mappings.push(DmaMapping {
+                        iova,
+                        pages,
+                        _object: object.cloned(),
+                    });
+                    self.mapped_pages += pages;
+                }
                 return Err(ENOMEM);
             }
         }
@@ -605,6 +686,7 @@ impl DmaDomain {
             pages,
             _object: object.cloned(),
         });
+        self.mapped_pages += pages;
         self.flush();
         Ok(iova)
     }
@@ -688,6 +770,7 @@ impl DmaDomain {
             return false;
         }
         self.mappings.swap_remove(index);
+        self.mapped_pages = self.mapped_pages.saturating_sub(pages);
         self.release_iova(iova, pages);
         true
     }
@@ -826,6 +909,7 @@ impl DmaDomain {
         // The domain is drained; now it is safe to release the objects whose
         // frames the leaves reached.
         self.mappings.clear();
+        self.mapped_pages = 0;
         self.free.clear();
         for table in self.tables.drain(..) {
             free_frame(table);

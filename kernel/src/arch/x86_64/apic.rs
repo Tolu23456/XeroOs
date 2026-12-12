@@ -5,7 +5,7 @@
 //! the kernel decides the next deadline, which is the skeleton a real tickless
 //! scheduler will use.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::x86_64::port::{inl, outb};
 use crate::arch::x86_64::{rdmsr, wrmsr};
@@ -50,7 +50,8 @@ pub fn pm_per_tick() -> u32 {
 }
 
 static TICKS_PER_MS: AtomicU64 = AtomicU64::new(0);
-static TLB_ACKS: AtomicU32 = AtomicU32::new(0);
+static TLB_GENERATION: AtomicU64 = AtomicU64::new(0);
+static TLB_ACK_GENERATIONS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 
 fn read(offset: usize) -> u32 {
     // SAFETY: `offset` is a valid APIC register and the page is mapped.
@@ -103,18 +104,27 @@ fn send_ipi(dest: u32, low: u32) {
     }
 }
 
-/// Ask every other online CPU to reload CR3. Returns once the IPI has been
-/// handed to the bus; callers that need the flush to finish wait on
-/// `tlb_acks`.
-pub fn broadcast_tlb_shootdown() {
-    TLB_ACKS.store(0, Ordering::Release);
+/// Ask every other online CPU to reload CR3 for `generation`.
+pub fn broadcast_tlb_shootdown(generation: u64) {
+    TLB_GENERATION.store(generation, Ordering::Release);
     // Fixed delivery, all-excluding-self destination shorthand.
     send_ipi(0, 0x000C_0000 | TLB_VECTOR);
 }
 
-/// Acknowledge a TLB shootdown IPI. Called from the interrupt dispatcher.
+/// Acknowledge this CPU's active generation after the handler reloads CR3.
 pub fn tlb_ack() {
-    TLB_ACKS.fetch_add(1, Ordering::AcqRel);
+    let apic_id = id() as usize;
+    if apic_id < TLB_ACK_GENERATIONS.len() {
+        TLB_ACK_GENERATIONS[apic_id].store(TLB_GENERATION.load(Ordering::Acquire), Ordering::Release);
+    }
+}
+
+/// Generation last flushed by the CPU with APIC ID `id`.
+pub fn tlb_ack_generation(id: u32) -> u64 {
+    TLB_ACK_GENERATIONS
+        .get(id as usize)
+        .map(|generation| generation.load(Ordering::Acquire))
+        .unwrap_or(0)
 }
 
 /// Ask `dest` to reschedule. The target's handler runs the scheduler.
@@ -136,11 +146,6 @@ pub fn send_self(vector: u32) {
             break;
         }
     }
-}
-
-/// Number of CPUs that have acknowledged the current shootdown.
-pub fn tlb_acks() -> u32 {
-    TLB_ACKS.load(Ordering::Acquire)
 }
 
 /// Enable the LAPIC, calibrate the timer, and start the first one-shot.

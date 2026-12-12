@@ -188,13 +188,16 @@ pub fn dispatch(vector: u64) {
     }
 
     line.fired.fetch_add(1, Ordering::Release);
-    let waiters = {
-        let mut waiters = line.waiters.lock();
-        core::mem::take(&mut *waiters)
-    };
-    for waiter in waiters {
-        // SAFETY: a registered waiter is a live, blocked thread; the list lock
-        // serialized us with its removal.
+    let mut waiters = line.waiters.lock();
+    // Keep the waiter-list lock through each wake. `wake` does not acquire this
+    // lock; it only removes the thread from BLOCKED and enqueues it. The waiter
+    // cannot finish its syscall's list cleanup and be reaped until it can take
+    // this lock, and the pointer is removed before wake can make it runnable.
+    // This closes the detach-then-wake lifetime gap without allocating or
+    // retaining raw pointers beyond the protected list operation.
+    while let Some(waiter) = waiters.pop() {
+        // SAFETY: the live waiter remains protected by the list lock until it is
+        // removed immediately above and `wake` finishes using the pointer.
         unsafe { thread::wake(waiter) };
     }
 }
@@ -237,6 +240,14 @@ pub fn wait(line: &IrqLine, deadline: u64) -> Result<u64, u64> {
 
         let now = line.fired.load(Ordering::Acquire);
         if now != start {
+            // Synchronize with dispatch even though it may already have
+            // detached this entry. This prevents the syscall from returning
+            // and its thread record from being reaped while dispatch is still
+            // using the waiter pointer under the line lock.
+            let mut waiters = line.waiters.lock();
+            if let Some(index) = waiters.iter().position(|&thread| thread == current) {
+                waiters.swap_remove(index);
+            }
             return Ok(now);
         }
 

@@ -208,8 +208,22 @@ impl DeviceGrant {
     /// Called by revocation so a revoked driver cannot keep bus-mastering into
     /// buffers it mapped before the revoke.
     pub fn revoke_dma(&self) {
+        if !self.synthetic && self.vendor != 0 && self.address != 0 {
+            // Stop new bus transactions before waiting for IOMMU teardown. If
+            // invalidation times out, detach deliberately leaks the hardware-
+            // visible tables and mappings, while the device remains quiesced.
+            crate::pci::set_enabled(self.address, false);
+        }
         let removed = { self.dma.lock().take() };
         drop(removed);
+    }
+}
+
+impl Drop for DeviceGrant {
+    fn drop(&mut self) {
+        if !self.synthetic && self.vendor != 0 && self.address != 0 {
+            crate::pci::set_enabled(self.address, false);
+        }
     }
 }
 

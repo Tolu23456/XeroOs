@@ -35,6 +35,14 @@ pub const NAME_MAX: usize = 32;
 /// bound.
 pub const NAMESPACE_CAPACITY: usize = 64;
 
+/// Serializes strong-reference graph checks with edge commits in namespaces and
+/// endpoint queues. Callers must release it before any operation can block.
+static GRAPH_TRANSACTION: SpinLock<()> = SpinLock::new(());
+
+pub fn graph_transaction() -> crate::sync::SpinLockGuard<'static, ()> {
+    GRAPH_TRANSACTION.lock()
+}
+
 /// A set of permissions on an object.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Rights(u32);
@@ -395,43 +403,48 @@ impl Namespace {
     /// On failure the capability is handed back so the caller can keep it; a
     /// failed bind must never silently drop authority the caller still owns.
     pub fn bind(&self, name: &[u8], cap: Cap) -> Result<(), (u64, Cap)> {
-        if name.is_empty() || name.len() > NAME_MAX {
-            return Err((crate::user::EINVAL, cap));
-        }
-
-        // Take the old capability out under the lock, then revoke it after the
-        // lock is released. Revocation prunes page tables and performs a TLB
-        // shootdown; holding the namespace lock across an IPI wait can deadlock
-        // against a CPU spinning on that lock with interrupts disabled.
-        let replaced = {
-            let mut entries = self.entries.lock();
-            if let Some(entry) = entries
-                .iter_mut()
-                .find(|entry| &entry.name[..entry.len] == name)
-            {
-                // Replacing a name revokes the old lineage. Handles already
-                // resolved from that entry stop working, which is what makes a
-                // service re-registration a real revocation point.
-                Some(core::mem::replace(&mut entry.cap, cap))
-            } else {
-                if entries.len() >= NAMESPACE_CAPACITY {
-                    return Err((ENOMEM, cap));
-                }
-                let mut stored = [0u8; NAME_MAX];
-                stored[..name.len()].copy_from_slice(name);
-                entries.push(NamespaceEntry {
-                    name: stored,
-                    len: name.len(),
-                    cap,
-                });
-                None
-            }
+        let transaction = graph_transaction();
+        let replaced = match self.bind_in_graph(name, cap) {
+            Ok(replaced) => replaced,
+            Err(error) => return Err(error),
         };
-
+        drop(transaction);
         if let Some(old) = replaced {
             old.revoke();
         }
         Ok(())
+    }
+
+    /// Commit a namespace edge while the caller holds `graph_transaction()`.
+    /// The replaced capability is returned so its potentially blocking revoke
+    /// runs only after the graph lock is released.
+    pub(crate) fn bind_in_graph(
+        &self,
+        name: &[u8],
+        cap: Cap,
+    ) -> Result<Option<Cap>, (u64, Cap)> {
+        if name.is_empty() || name.len() > NAME_MAX {
+            return Err((crate::user::EINVAL, cap));
+        }
+
+        let mut entries = self.entries.lock();
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| &entry.name[..entry.len] == name)
+        {
+            return Ok(Some(core::mem::replace(&mut entry.cap, cap)));
+        }
+        if entries.len() >= NAMESPACE_CAPACITY {
+            return Err((ENOMEM, cap));
+        }
+        let mut stored = [0u8; NAME_MAX];
+        stored[..name.len()].copy_from_slice(name);
+        entries.push(NamespaceEntry {
+            name: stored,
+            len: name.len(),
+            cap,
+        });
+        Ok(None)
     }
 
     /// Clone the objects this namespace strongly references, for cycle checks.

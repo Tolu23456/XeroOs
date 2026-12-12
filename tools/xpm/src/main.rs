@@ -4,6 +4,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt;
 
 const MAGIC: &[u8; 4] = b"XPM\0";
 const FORMAT_VERSION: u16 = 1;
@@ -98,22 +102,7 @@ fn pack_command(args: &[String]) -> Result<(), XpmError> {
     let output = Path::new(&args[2]);
     let bundle = collect_bundle(source)?;
     let bytes = encode_bundle(&bundle)?;
-    if output.exists() {
-        let metadata = fs::symlink_metadata(output)?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(XpmError::new(format!(
-                "output is not a regular file: {}",
-                output.display()
-            )));
-        }
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(output)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
+    atomic_pack_write(output, &bytes)?;
     println!(
         "packed {} (root {})",
         output.display(),
@@ -237,18 +226,38 @@ fn store_init(root: &Path) -> Result<(), XpmError> {
     for dir in ["objects", "bundles", "names", "active"] {
         fs::create_dir_all(root.join(dir))?;
     }
+    ensure_store(root)?;
     println!("initialized {}", root.display());
     Ok(())
 }
 
 fn ensure_store(root: &Path) -> Result<(), XpmError> {
-    if !root.join("xero.store").is_file() {
-        return Err(XpmError::new("store is not initialized"));
-    }
-    if read_meta(&root.join("xero.store"))? != STORE_MARKER {
+    validate_directory(root, "store root")?;
+    let marker = root.join("xero.store");
+    validate_store_file(&marker, "store marker")?;
+    if read_meta(&marker)? != STORE_MARKER {
         return Err(XpmError::new("invalid store marker"));
     }
-    Ok(())
+    validate_store_layout(root)
+}
+
+fn temporary_path(path: &Path) -> Result<PathBuf, XpmError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| XpmError::new("path has no parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| XpmError::new("path has no file name"))?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    Ok(parent.join(format!(
+        ".{}.tmp-{}-{}",
+        name.to_string_lossy(),
+        std::process::id(),
+        stamp
+    )))
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), XpmError> {
@@ -256,35 +265,98 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), XpmError> {
         .parent()
         .ok_or_else(|| XpmError::new("path has no parent"))?;
     fs::create_dir_all(parent)?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}-{}",
-        path.file_name().unwrap().to_string_lossy(),
-        std::process::id(),
-        stamp
-    ));
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    file.write_all(data)?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)?;
+    let tmp = temporary_path(path)?;
+    let result = (|| {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok::<(), io::Error>(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(XpmError::from)
+}
+
+fn atomic_pack_write(path: &Path, data: &[u8]) -> Result<(), XpmError> {
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(XpmError::new(format!(
+                "output is not a regular file: {}",
+                path.display()
+            )));
+        }
+    }
+    let tmp = temporary_path(path)?;
+    let result = (|| {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        // rename replaces a destination symlink itself rather than following it.
+        fs::rename(&tmp, path)?;
+        Ok::<(), io::Error>(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(XpmError::from)
+}
+
+fn open_regular(path: &Path, label: &str, reject_hardlinks: bool) -> Result<File, XpmError> {
+    let before = fs::symlink_metadata(path)?;
+    validate_regular_metadata(&before, path, label, reject_hardlinks)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    options.custom_flags(0x20000); // Linux O_NOFOLLOW
+    let file = options.open(path)?;
+    let after = file.metadata()?;
+    validate_regular_metadata(&after, path, label, reject_hardlinks)?;
+    Ok(file)
+}
+
+fn validate_regular_metadata(
+    metadata: &fs::Metadata,
+    path: &Path,
+    label: &str,
+    reject_hardlinks: bool,
+) -> Result<(), XpmError> {
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(XpmError::new(format!("{label} is not a regular file: {}", path.display())));
+    }
+    #[cfg(unix)]
+    if reject_hardlinks && metadata.nlink() != 1 {
+        return Err(XpmError::new(format!("{label} has multiple hard links: {}", path.display())));
+    }
     Ok(())
 }
 
-fn read_bounded(path: &Path) -> Result<Vec<u8>, XpmError> {
-    let mut file = File::open(path)?;
+fn validate_store_file(path: &Path, label: &str) -> Result<(), XpmError> {
+    let metadata = fs::symlink_metadata(path)?;
+    validate_regular_metadata(&metadata, path, label, true)
+}
+
+fn validate_directory(path: &Path, label: &str) -> Result<(), XpmError> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(XpmError::new(format!("{label} is not a real directory: {}", path.display())));
+    }
+    Ok(())
+}
+
+fn read_limited(path: &Path, limit: u64, label: &str, reject_hardlinks: bool) -> Result<Vec<u8>, XpmError> {
+    let mut file = open_regular(path, label, reject_hardlinks)?;
     let mut bytes = Vec::new();
-    // Cap the read itself, so a file that grows after any size check still
-    // cannot make the tool allocate without limit.
-    (&mut file)
-        .take(MAX_BUNDLE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BUNDLE_BYTES {
-        return Err(XpmError::new("file exceeds size limit"));
+    (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(XpmError::new(format!("{label} exceeds size limit of {limit} bytes")));
     }
     Ok(bytes)
+}
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>, XpmError> {
+    read_limited(path, MAX_BUNDLE_BYTES, "file", false)
 }
 
 /// A pointer or name mapping is one hash. Bound its read so a planted file
@@ -292,18 +364,74 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, XpmError> {
 const MAX_METADATA_BYTES: u64 = 256;
 
 fn read_meta(path: &Path) -> Result<Vec<u8>, XpmError> {
-    let mut file = File::open(path)?;
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(MAX_METADATA_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_METADATA_BYTES {
-        return Err(XpmError::new(format!(
-            "metadata file is too large: {}",
-            path.display()
-        )));
+    read_limited(path, MAX_METADATA_BYTES, "metadata file", true)
+}
+
+fn is_atomic_temp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let Some((target, suffix)) = rest.rsplit_once(".tmp-") else {
+        return false;
+    };
+    let Some((pid, stamp)) = suffix.split_once('-') else {
+        return false;
+    };
+    !target.is_empty()
+        && !target.contains('/')
+        && !pid.is_empty()
+        && !stamp.is_empty()
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && stamp.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn validate_store_layout(root: &Path) -> Result<(), XpmError> {
+    for component in ["objects", "bundles", "names", "active"] {
+        validate_directory(&root.join(component), "store component")?;
     }
-    Ok(bytes)
+    for entry in fs::read_dir(root.join("objects"))? {
+        let entry = entry?;
+        validate_store_file(&entry.path(), "object")?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_atomic_temp_name(&name) {
+            parse_hash(&name)?;
+        }
+    }
+    for entry in fs::read_dir(root.join("bundles"))? {
+        let entry = entry?;
+        validate_store_file(&entry.path(), "bundle")?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_atomic_temp_name(&name) {
+            let hash = name.strip_suffix(".xpm").ok_or_else(|| XpmError::new("invalid bundle filename"))?;
+            parse_hash(hash)?;
+        }
+    }
+    for entry in fs::read_dir(root.join("names"))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        validate_component(&name, "package name")?;
+        validate_directory(&entry.path(), "name mapping directory")?;
+        for mapping in fs::read_dir(entry.path())? {
+            let mapping = mapping?;
+            let version = mapping.file_name().to_string_lossy().into_owned();
+            validate_store_file(&mapping.path(), "name mapping")?;
+            if !is_atomic_temp_name(&version) {
+                validate_component(&version, "package version")?;
+                read_meta(&mapping.path())?;
+            }
+        }
+    }
+    for entry in fs::read_dir(root.join("active"))? {
+        let entry = entry?;
+        validate_store_file(&entry.path(), "active pointer")?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_atomic_temp_name(&name) {
+            let base = name.strip_suffix(".prev").unwrap_or(&name);
+            validate_component(base, "active name")?;
+            read_meta(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn checked_object(root: &Path, hash: &[u8; 32]) -> Result<Vec<u8>, XpmError> {
@@ -413,6 +541,9 @@ fn store_list(root: &Path) -> Result<(), XpmError> {
         for version_entry in fs::read_dir(entry.path())? {
             let version_entry = version_entry?;
             let version = version_entry.file_name().to_string_lossy().into_owned();
+            if is_atomic_temp_name(&version) {
+                continue;
+            }
             let text = String::from_utf8(read_meta(&version_entry.path())?)
                 .map_err(|_| XpmError::new("mapping is not UTF-8"))?;
             let active = read_ptr(&root.join("active").join(&name))?
@@ -439,6 +570,9 @@ fn store_info(name: &str, root: &Path) -> Result<(), XpmError> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let version = entry.file_name().to_string_lossy().into_owned();
+            if is_atomic_temp_name(&version) {
+                continue;
+            }
             let text = String::from_utf8(read_meta(&entry.path())?)
                 .map_err(|_| XpmError::new("mapping is not UTF-8"))?;
             println!("version: {} root: {}", version, text.trim());
@@ -577,6 +711,9 @@ fn collect_reachable(
         }
         for version in fs::read_dir(entry.path())? {
             let version = version?;
+            if is_atomic_temp_name(&version.file_name().to_string_lossy()) {
+                continue;
+            }
             let text = String::from_utf8(read_meta(&version.path())?)
                 .map_err(|_| XpmError::new("bad mapping"))?;
             visit(parse_hash(text.trim())?)?;
@@ -584,6 +721,9 @@ fn collect_reachable(
     }
     for entry in fs::read_dir(root.join("active"))? {
         let entry = entry?;
+        if is_atomic_temp_name(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
         if let Some(hash) = read_ptr(&entry.path())? {
             visit(hash)?;
         }
@@ -591,9 +731,35 @@ fn collect_reachable(
     Ok((objects, bundles))
 }
 
+fn remove_atomic_temps(directory: &Path) -> Result<(), XpmError> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_atomic_temp_name(&name) {
+            validate_store_file(&entry.path(), "atomic temporary file")?;
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn clean_store_temps(root: &Path) -> Result<(), XpmError> {
+    for component in ["objects", "bundles", "active"] {
+        remove_atomic_temps(&root.join(component))?;
+    }
+    for name in fs::read_dir(root.join("names"))? {
+        let name = name?;
+        remove_atomic_temps(&name.path())?;
+    }
+    Ok(())
+}
+
 fn store_gc(root: &Path) -> Result<(), XpmError> {
     ensure_store(root)?;
     let (objects, bundles) = collect_reachable(root)?;
+    // Only the exact create_new temp naming scheme is removable. Reachability is
+    // validated before cleaning so unrelated/corrupt metadata still blocks GC.
+    clean_store_temps(root)?;
     let mut removed_objects = 0;
     for entry in fs::read_dir(root.join("objects"))? {
         let entry = entry?;
@@ -627,6 +793,9 @@ fn store_verify(root: &Path) -> Result<(), XpmError> {
     for entry in fs::read_dir(root.join("bundles"))? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
+        if is_atomic_temp_name(&name) {
+            continue;
+        }
         if !name.ends_with(".xpm") || name.len() != 68 {
             return Err(XpmError::new("invalid bundle filename"));
         }
@@ -645,6 +814,9 @@ fn store_verify(root: &Path) -> Result<(), XpmError> {
         for version in fs::read_dir(entry.path())? {
             let version = version?;
             let label = version.file_name().to_string_lossy().into_owned();
+            if is_atomic_temp_name(&label) {
+                continue;
+            }
             validate_component(&label, "package version")?;
             let text = String::from_utf8(read_meta(&version.path())?)
                 .map_err(|_| XpmError::new("bad mapping"))?;
@@ -660,13 +832,22 @@ fn store_verify(root: &Path) -> Result<(), XpmError> {
     }
     for entry in fs::read_dir(root.join("active"))? {
         let name = entry?.file_name().to_string_lossy().into_owned();
+        if is_atomic_temp_name(&name) {
+            continue;
+        }
         let base = name.strip_suffix(".prev").unwrap_or(&name);
         validate_component(base, "active name")?;
         if let Some(hash) = read_ptr(&root.join("active").join(&name))? {
             stored_bundle(root, &hash)?;
         }
     }
-    let objects = fs::read_dir(root.join("objects"))?.count();
+    let mut objects = 0;
+    for entry in fs::read_dir(root.join("objects"))? {
+        let entry = entry?;
+        if !is_atomic_temp_name(&entry.file_name().to_string_lossy()) {
+            objects += 1;
+        }
+    }
     println!("verified {bundles} bundles, {mappings} mappings, {objects} objects");
     Ok(())
 }
@@ -686,14 +867,20 @@ fn collect_bundle(source: &Path) -> Result<Bundle, XpmError> {
     if manifest_metadata.file_type().is_symlink() || !manifest_metadata.is_file() {
         return Err(XpmError::new("xero.pkg must be a regular file"));
     }
-    let manifest_text = fs::read_to_string(&manifest_path).map_err(|error| {
-        XpmError::new(format!("cannot read {}: {error}", manifest_path.display()))
-    })?;
-    let mut manifest = parse_manifest(&manifest_text)?;
+    let manifest_bytes = read_limited(
+        &manifest_path,
+        MAX_MANIFEST_BYTES as u64,
+        "manifest",
+        false,
+    )?;
+    let manifest_text = std::str::from_utf8(&manifest_bytes)
+        .map_err(|_| XpmError::new("manifest is not UTF-8"))?;
+    let mut manifest = parse_manifest(manifest_text)?;
     validate_rel_path(&manifest.entry, "manifest entry")?;
 
     let mut records = Vec::new();
-    collect_tree(source, source, &mut records)?;
+    let mut total_bytes = 0u64;
+    collect_tree(source, source, &mut records, &mut total_bytes)?;
     records.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
     if records.len() > MAX_ENTRIES {
         return Err(XpmError::new(format!(
@@ -716,7 +903,12 @@ fn collect_bundle(source: &Path) -> Result<Bundle, XpmError> {
     Ok(Bundle { manifest, records })
 }
 
-fn collect_tree(root: &Path, directory: &Path, records: &mut Vec<Record>) -> Result<(), XpmError> {
+fn collect_tree(
+    root: &Path,
+    directory: &Path,
+    records: &mut Vec<Record>,
+    total_bytes: &mut u64,
+) -> Result<(), XpmError> {
     let mut children = Vec::new();
     for item in fs::read_dir(directory)? {
         children.push(item?);
@@ -750,9 +942,15 @@ fn collect_tree(root: &Path, directory: &Path, records: &mut Vec<Record>) -> Res
                 data: Vec::new(),
                 hash: sha256(&[]),
             });
-            collect_tree(root, &path, records)?;
+            collect_tree(root, &path, records, total_bytes)?;
         } else if metadata.is_file() {
-            let data = fs::read(&path)?;
+            let remaining = MAX_TOTAL_BYTES
+                .checked_sub(*total_bytes)
+                .ok_or_else(|| XpmError::new("total data size overflow"))?;
+            let data = read_limited(&path, remaining, "package file", false)?;
+            *total_bytes = (*total_bytes)
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| XpmError::new("total data size overflow"))?;
             records.push(Record {
                 path: relative.replace(std::path::MAIN_SEPARATOR, "/"),
                 mode: MODE_FILE,
@@ -767,17 +965,6 @@ fn collect_tree(root: &Path, directory: &Path, records: &mut Vec<Record>) -> Res
         if records.len() > MAX_ENTRIES {
             return Err(XpmError::new(format!(
                 "entry count exceeds limit of {MAX_ENTRIES}"
-            )));
-        }
-        let total = records
-            .iter()
-            .try_fold(0u64, |sum, record| {
-                sum.checked_add(record.data.len() as u64)
-            })
-            .ok_or_else(|| XpmError::new("total data size overflow"))?;
-        if total > MAX_TOTAL_BYTES {
-            return Err(XpmError::new(format!(
-                "total data exceeds limit of {MAX_TOTAL_BYTES} bytes"
             )));
         }
     }
@@ -1292,6 +1479,56 @@ mod tests {
         assert!(collect_bundle(&dir).is_err());
         cleanup(&dir, &out);
     }
+
+    #[test]
+    fn pack_rejects_oversized_manifest_before_full_read() {
+        let (dir, out) = fixture("large-manifest");
+        let file = File::create(dir.join("xero.pkg")).unwrap();
+        file.set_len(MAX_MANIFEST_BYTES as u64 + 1).unwrap();
+        assert!(collect_bundle(&dir).is_err());
+        cleanup(&dir, &out);
+    }
+
+    #[test]
+    fn pack_rejects_oversized_file_during_bounded_read() {
+        let (dir, out) = fixture("large-file");
+        let file = File::create(dir.join("bin/start")).unwrap();
+        file.set_len(MAX_TOTAL_BYTES + 1).unwrap();
+        assert!(collect_bundle(&dir).is_err());
+        cleanup(&dir, &out);
+    }
+
+    #[test]
+    fn pack_rejects_aggregate_overflow_during_bounded_reads() {
+        let (dir, out) = fixture("aggregate-overflow");
+        let file_a = File::create(dir.join("bin/start")).unwrap();
+        file_a.set_len(MAX_TOTAL_BYTES / 2 + 1).unwrap();
+        let file_b = File::create(dir.join("readme")).unwrap();
+        file_b.set_len(MAX_TOTAL_BYTES / 2 + 1).unwrap();
+        assert!(collect_bundle(&dir).is_err());
+        cleanup(&dir, &out);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pack_refuses_live_and_dangling_output_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("output-symlink");
+        let payload = b"bundle bytes";
+        let target = dir.join("target");
+        fs::write(&target, b"preserve me").unwrap();
+        let live_link = dir.join("live-link");
+        symlink(&target, &live_link).unwrap();
+        assert!(atomic_pack_write(&live_link, payload).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"preserve me");
+
+        let dangling_target = dir.join("not-created");
+        let dangling_link = dir.join("dangling-link");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        assert!(atomic_pack_write(&dangling_link, payload).is_err());
+        assert!(!dangling_target.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 
@@ -1335,6 +1572,79 @@ mod store_tests {
         .unwrap();
         assert!(store_verify(&store).is_err());
         assert!(store_gc(&store).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_store_operation_refuses_symlinked_internal_directories() {
+        use std::os::unix::fs::symlink;
+        for component in ["objects", "bundles", "names", "active"] {
+            let root = td(component);
+            let store = root.join("store");
+            store_init(&store).unwrap();
+            let external = root.join("external");
+            fs::create_dir(&external).unwrap();
+            let protected = external.join("keep");
+            fs::write(&protected, b"outside data").unwrap();
+            let real = store.join(component);
+            let backup = store.join(format!("{component}.real"));
+            fs::rename(&real, &backup).unwrap();
+            symlink(&external, &real).unwrap();
+
+            assert!(ensure_store(&store).is_err(), "{component}");
+            assert!(store_gc(&store).is_err(), "{component}");
+            assert_eq!(fs::read(&protected).unwrap(), b"outside data");
+
+            fs::remove_file(&real).unwrap();
+            fs::rename(&backup, &real).unwrap();
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_refuses_hardlinked_internal_files() {
+        let root = td("hardlink");
+        let store = root.join("store");
+        store_init(&store).unwrap();
+        let bundle = bundle_file(&root, "1", b"linked object");
+        store_import(&bundle, &store).unwrap();
+        let object = store.join("objects").join(hex(&sha256(b"linked object")));
+        let outside_link = root.join("outside-link");
+        fs::hard_link(&object, &outside_link).unwrap();
+        assert!(ensure_store(&store).is_err());
+        assert!(store_gc(&store).is_err());
+        assert_eq!(fs::read(&outside_link).unwrap(), b"linked object");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn gc_cleans_only_generated_stale_temporary_files() {
+        let root = td("stale-temp");
+        let store = root.join("store");
+        store_init(&store).unwrap();
+        let bundle = bundle_file(&root, "1", b"kept object");
+        store_import(&bundle, &store).unwrap();
+        store_activate("demo", "1", &store).unwrap();
+
+        let object_temp = store.join("objects/.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp-123-456");
+        let bundle_temp = store.join("bundles/.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.xpm.tmp-123-456");
+        let mapping_temp = store.join("names/demo/.1.tmp-123-456");
+        let active_temp = store.join("active/.demo.tmp-123-456");
+        for path in [&object_temp, &bundle_temp, &mapping_temp, &active_temp] {
+            fs::write(path, b"partial publication").unwrap();
+        }
+
+        assert!(ensure_store(&store).is_ok());
+        store_gc(&store).unwrap();
+        for path in [&object_temp, &bundle_temp, &mapping_temp, &active_temp] {
+            assert!(!path.exists(), "stale temp remained: {}", path.display());
+        }
+        assert_eq!(
+            fs::read(store.join("objects").join(hex(&sha256(b"kept object")))).unwrap(),
+            b"kept object"
+        );
         let _ = fs::remove_dir_all(root);
     }
 }

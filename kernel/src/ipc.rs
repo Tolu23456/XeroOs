@@ -99,25 +99,61 @@ impl Endpoint {
 /// from the wait list first, so a later receiver cannot deliver into a call
 /// that has already returned.
 pub fn send(endpoint: &Endpoint, message: Message, deadline: u64) -> Result<(), u64> {
+    send_inner(endpoint, message, deadline, None).map_err(|(code, _)| code)
+}
+
+/// Transfer a capability only at a graph-serialized queue commit. A full queue
+/// releases the graph transaction before parking the sender.
+pub fn send_cap(
+    endpoint: &Endpoint,
+    endpoint_object: &Arc<crate::cap::Object>,
+    message: Message,
+    deadline: u64,
+) -> Result<(), (u64, Message)> {
+    send_inner(endpoint, message, deadline, Some(endpoint_object))
+}
+
+fn send_inner(
+    endpoint: &Endpoint,
+    message: Message,
+    deadline: u64,
+    graph_target: Option<&Arc<crate::cap::Object>>,
+) -> Result<(), (u64, Message)> {
+    let message = message;
     loop {
+        let graph = graph_target.map(|_| crate::cap::graph_transaction());
+        if let Some(target) = graph_target {
+            if message
+                .cap
+                .as_ref()
+                .is_some_and(|cap| crate::cap::reaches(&cap.object, target))
+            {
+                return Err((crate::cap::EACCES, message));
+            }
+        }
         let mut state = endpoint.state.lock();
 
         // Fast path: hand the message directly to a blocked receiver.
         if let Some(receiver) = state.receivers.pop_front() {
             // SAFETY: the receiver is a live, blocked thread; `deliver` wakes it.
             unsafe { thread::deliver(receiver, message) };
+            drop(graph);
             return Ok(());
         }
 
         if state.queue.len() < endpoint.capacity {
             state.queue.push_back(message);
+            drop(graph);
             return Ok(());
         }
 
+        // A full queue is not an edge commit. Release the graph transaction
+        // before blocking so an unrelated bind/send cannot be held hostage.
+        drop(graph);
         let current = thread::current();
         // SAFETY: `current` is the calling thread, which is running right now.
         if !unsafe { thread::block_until(current, deadline) } {
-            return Err(crate::job::EKILLED);
+            return Err((crate::job::EKILLED, message));
         }
         state.senders.push_back(current);
         drop(state);
@@ -135,14 +171,14 @@ pub fn send(endpoint: &Endpoint, message: Message, deadline: u64) -> Result<(), 
             if let Some(index) = state.senders.iter().position(|&thread| thread == current) {
                 state.senders.remove(index);
             }
-            return Err(crate::job::EKILLED);
+            return Err((crate::job::EKILLED, message));
         }
 
         if thread::take_timeout() {
             let mut state = endpoint.state.lock();
             if let Some(index) = state.senders.iter().position(|&thread| thread == current) {
                 state.senders.remove(index);
-                return Err(crate::cap::ETIMEDOUT);
+                return Err((crate::cap::ETIMEDOUT, message));
             }
             // A receiver already popped us and made room; retry the send.
         }

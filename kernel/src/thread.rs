@@ -452,7 +452,11 @@ pub unsafe fn block_until(thread: *mut Thread, deadline: u64) -> bool {
 /// Called from the timer tick. Threads are collected under the list lock and
 /// woken after it is released, so `wake` can remove its own entry.
 pub fn check_timeouts(now: u64) {
-    let mut expired: Vec<*mut Thread> = Vec::new();
+    // The global live-thread cap bounds the number of expired records. Keep
+    // this scratch space on the interrupt stack instead of allocating in IRQ
+    // context, where allocator exhaustion would halt the kernel.
+    let mut expired = [core::ptr::null_mut(); MAX_THREADS as usize];
+    let mut expired_len = 0;
     {
         let mut blocked = BLOCKED.lock();
         let mut index = 0;
@@ -473,6 +477,13 @@ pub fn check_timeouts(now: u64) {
             if state == State::Blocked as u8 {
                 let deadline = unsafe { (*thread).deadline.load(Ordering::Relaxed) };
                 if deadline != 0 && now >= deadline {
+                    // If the global invariant is ever violated, leave this
+                    // waiter registered for the next tick rather than claiming
+                    // a wake we cannot retain in the bounded scratch array.
+                    if expired_len == expired.len() {
+                        index += 1;
+                        continue;
+                    }
                     // Claim the wake while the list lock is held. A sender or
                     // receiver may be racing to wake the same thread; only the
                     // CAS winner owns the transition, and only the winner may
@@ -497,7 +508,8 @@ pub fn check_timeouts(now: u64) {
                             (*thread).timed_out.store(true, Ordering::Release);
                         }
                         blocked.swap_remove(index);
-                        expired.push(thread);
+                        expired[expired_len] = thread;
+                        expired_len += 1;
                         continue;
                     }
                 }
@@ -505,7 +517,7 @@ pub fn check_timeouts(now: u64) {
             index += 1;
         }
     }
-    for thread in expired {
+    for &thread in &expired[..expired_len] {
         // The thread is already Ready and not yet in a run queue; we are its
         // only enqueuer. Do not call `wake`, which would race the state check.
         // SAFETY: each thread was blocked and is now owned by its CPU.
