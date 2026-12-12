@@ -28,6 +28,12 @@ pub const ENOMEM: u64 = u64::MAX - 4;
 pub const ETIMEDOUT: u64 = u64::MAX - 5;
 /// A namespace has no entry with that name.
 pub const ENOENT: u64 = u64::MAX - 6;
+/// A validated operation cannot reach a server in the F1 slice.
+#[allow(dead_code)] // Used when F2 starts dispatching to a server proxy.
+pub const EIO: u64 = crate::fsproxy::EIO;
+/// A proxy belongs to an earlier mount epoch.
+#[allow(dead_code)] // Used when F2 starts rejecting stale proxies.
+pub const ESTALE: u64 = crate::fsproxy::ESTALE;
 
 /// Longest name a namespace stores, in bytes.
 pub const NAME_MAX: usize = 32;
@@ -70,12 +76,14 @@ impl Rights {
     pub const KILL: Self = Self(1 << 12);
     /// May create or remove a name in a `Dir`.
     pub const CREATE: Self = Self(1 << 13);
+    /// May create or restart a filesystem mount through the boot manager.
+    pub const MOUNT: Self = Self(1 << 14);
 
     /// No rights. Useful for a liveness check on an existing handle.
     pub const NONE: Self = Self(0);
 
     /// Every right the kernel defines. A mask with any other bit is rejected.
-    pub const ALL: Self = Self((1 << 14) - 1);
+    pub const ALL: Self = Self((1 << 15) - 1);
 
     /// Everything an endpoint handle can carry.
     pub const ENDPOINT: Self = Self::SEND
@@ -142,6 +150,11 @@ impl Rights {
     /// The rights present in both sets.
     pub const fn intersection(self, other: Self) -> Self {
         Self(self.0 & other.0)
+    }
+
+    /// The rights in `self` except those present in `other`.
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 
     pub const fn contains(self, required: Self) -> bool {
@@ -215,6 +228,8 @@ pub enum Object {
     Dir(Arc<crate::fs::Dir>),
     /// An open file description: a shared node plus a private offset.
     File(Arc<crate::fs::File>),
+    /// The one boot-installed authority for filesystem mount setup.
+    FsManager(crate::fsproxy::FsManager),
 }
 
 impl Object {
@@ -290,6 +305,14 @@ impl Object {
         }
     }
 
+    /// The filesystem mount manager behind this object, if it is one.
+    pub fn fs_manager(&self) -> Option<&crate::fsproxy::FsManager> {
+        match self {
+            Object::FsManager(manager) => Some(manager),
+            _ => None,
+        }
+    }
+
     /// Allocate a counted object, or refuse when the live-object budget is full.
     ///
     /// The count is charged before `make` runs, so two CPUs cannot both pass
@@ -355,6 +378,17 @@ pub fn reaches(from: &Arc<Object>, target: &Arc<Object>) -> bool {
         let mut edges: Vec<Arc<Object>> = Vec::new();
         if edges.try_reserve(4).is_err() {
             return true;
+        }
+        // Proxy authority is a parent chain rather than a strong Arc edge.
+        // Treat an authority descendant as reachable for cycle checks while
+        // retaining weak parent links so revocation cannot leak objects.
+        if let (Some(from), Some(to)) = (
+            object.dir().and_then(|dir| dir.authority()),
+            target.dir().and_then(|dir| dir.authority()),
+        ) {
+            if from.descends_from(to) {
+                return true;
+            }
         }
         let ok = match &*object {
             Object::Endpoint(endpoint) => endpoint.strong_edges(&mut edges).is_some(),
@@ -511,6 +545,8 @@ pub fn self_test() {
         !narrow.allows(Rights::SEND),
         "caps: revoked handle still allowed a call"
     );
+    assert!(Rights::ALL.contains(Rights::MOUNT), "caps: MOUNT missing from ALL");
+    assert!(Rights::from_mask(1u64 << 31).is_none(), "caps: unknown right accepted");
     println!("    caps   : ok");
 
     let namespace = Namespace::new();
@@ -818,6 +854,11 @@ impl Cap {
     /// prune performs a TLB shootdown.
     pub fn revoke(&self) -> usize {
         self.revocation.revoke();
+        if let Some(dir) = self.object.dir() {
+            if let Some(node) = dir.authority() {
+                crate::fsproxy::ProxyNode::revoke(node);
+            }
+        }
         if let Some(grant) = self.object.device() {
             if let Some(line) = grant.irq() {
                 crate::irq::disarm(line);

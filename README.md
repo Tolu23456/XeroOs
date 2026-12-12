@@ -120,6 +120,32 @@ reports the status; the child prints
 `shell  : ok (argv, exec child)`. There is still no `SYS_FORK`, environment, or
 ring-3 console input. See ADR-0045.
 
+Signals are now part of the native ABI. `SYS_SIGNAL` (37) installs, clears, or
+queries a handler and manages a per-thread mask, and `SYS_SIGRETURN` (38)
+restores the interrupted frame, so a handler that maps a faulting page makes the
+store retry and succeed. `SIGILL`, `SIGBUS`, `SIGFPE`, and `SIGSEGV` cover
+synchronous faults; a job owner holding `KILL` posts `SIGUSR1`, `SIGUSR2`, or
+`SIGTERM` to the job's members through `SYS_JOB_CONTROL` action 3, with no new
+number and no pid lookup. Pending state is one atomic bitmask per thread that
+coalesces repeats and is never inherited across `SYS_EXEC`; a masked request
+stays pending until it is unmasked, delivery happens at a return-to-user
+boundary, and an uncaught async signal exits with an encoded status. Process
+wait, IPC, and IRQ wait return `EINTR` when a deliverable signal is pending, and
+there is no `SA_RESTART`. The ring-3 probe posts across processes, proves a
+masked request survives 2000 boundaries then delivers, and observes `EINTR` and
+`SIGTERM`. See ADR-0054 and ADR-0055.
+
+The filesystem server boundary is reserved but not yet transportable.
+`SYS_FS_MOUNT` (35) and `SYS_FS_ATTACH` (36) validate a boot-installed
+`FsManager` capability, timeout bounds, a restart root, a live server process,
+and a bootstrap endpoint, then refuse with `EIO` because no server transport
+exists. Directories carry a kernel-owned tmpfs-or-proxy tag, so the existing
+file syscalls refuse a proxy instead of resolving it silently; `ESTALE` is
+reserved for an old mount epoch, and a proxy authority chain with weak parent
+links supports descendant revocation that spares siblings. Mount setup uses a
+kernel-internal attenuated transfer that strips `GRANT`, leaving the public
+transfer calls unchanged. See ADR-0053.
+
 M8 is complete with interrupt routing: device vectors are delivered to an
 `IrqLine`, `SYS_IRQ_WAIT` blocks a driver on the line, and the I/O APIC is mapped
 and programmed. ACPI discovery parses the RSDP, RSDT/XSDT, and MADT, so SMP

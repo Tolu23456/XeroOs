@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::x86_64::interrupts::InterruptFrame;
 use crate::cap::{MemoryObject, Namespace, Object, Rights, EACCES, EBADF, ENOENT, ENOMEM, NAME_MAX};
+use crate::fsproxy::EIO;
 use crate::device::DeviceGrant;
 use crate::domain::Domain;
 use crate::ipc::{self, Endpoint};
@@ -110,6 +111,10 @@ pub const SYS_CREATE: u64 = 29;
 /// Remove a file name: `rdi` directory handle, `rsi` name pointer, `rdx`
 /// length. An open description keeps the file alive.
 pub const SYS_UNLINK: u64 = 30;
+/// Mount or restart a server-backed filesystem; F1 validates then returns EIO.
+pub const SYS_FS_MOUNT: u64 = 35;
+/// Attach to a server-backed directory; F1 validates then returns EIO.
+pub const SYS_FS_ATTACH: u64 = 36;
 
 /// Control a signal action or this thread's mask: `rdi` operation
 /// (0 install, 1 query, 2 set mask, 3 get mask).
@@ -186,6 +191,8 @@ static SIGNALS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/signals.
 /// Ring-3 asynchronous signal probe, with an embedded ELF helper.
 static SIGNALS_ASYNC_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/signals_async.bin"));
+/// Ring-3 deterministic F1 mount/attach refusal probe.
+static MOUNTPROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mountprobe.bin"));
 
 /// Ring-3 ELF loader probe (embeds a real ELF64 payload plus a W^X variant).
 static ELF_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elfprobe.bin"));
@@ -1926,26 +1933,30 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             frame.rax = match domain.cap(frame.rdi, Rights::LOOKUP) {
                 Ok(cap) => match cap.object.dir() {
                     Some(dir) => {
-                        let parent = cap.rights;
-                        match crate::user::copy_from_user(
-                            frame.rsi as usize,
-                            frame.rdx as usize,
-                            &mut path,
-                        ) {
-                            Ok(len) => {
-                                let flags = frame.r10 as u32;
-                                let read = flags & 1 != 0;
-                                let write = flags & 2 != 0;
-                                if !read && !write {
-                                    EINVAL
-                                } else {
-                                    match dir.resolve(&path[..len]) {
-                                        Ok(node) => open_node(&domain, node, read, write, parent),
-                                        Err(code) => code,
+                        if dir.is_server_proxy() {
+                            EIO
+                        } else {
+                            let parent = cap.rights;
+                            match crate::user::copy_from_user(
+                                frame.rsi as usize,
+                                frame.rdx as usize,
+                                &mut path,
+                            ) {
+                                Ok(len) => {
+                                    let flags = frame.r10 as u32;
+                                    let read = flags & 1 != 0;
+                                    let write = flags & 2 != 0;
+                                    if !read && !write {
+                                        EINVAL
+                                    } else {
+                                        match dir.resolve(&path[..len]) {
+                                            Ok(node) => open_node(&domain, node, read, write, parent),
+                                            Err(code) => code,
+                                        }
                                     }
                                 }
+                                Err(code) => code,
                             }
-                            Err(code) => code,
                         }
                     }
                     None => EBADF,
@@ -2027,6 +2038,7 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             let mut name = [0u8; crate::fs::NAME_MAX];
             frame.rax = match domain.cap(frame.rdi, Rights::CREATE) {
                 Ok(cap) => match cap.object.dir() {
+                    Some(dir) if dir.is_server_proxy() => EIO,
                     Some(dir) => match crate::user::copy_from_user(
                         frame.rsi as usize,
                         frame.rdx as usize,
@@ -2085,6 +2097,7 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             let mut name = [0u8; crate::fs::NAME_MAX];
             frame.rax = match domain.cap(frame.rdi, Rights::CREATE) {
                 Ok(cap) => match cap.object.dir() {
+                    Some(dir) if dir.is_server_proxy() => EIO,
                     Some(dir) => match crate::user::copy_from_user(
                         frame.rsi as usize,
                         frame.rdx as usize,
@@ -2099,6 +2112,67 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     None => EBADF,
                 },
                 Err(code) => code,
+            };
+        }
+        SYS_FS_MOUNT => {
+            // CREATE and RESTART have distinct handle shapes.  Validate local
+            // handles before any future handshake so F1 cannot publish state.
+            if frame.rdi > 1 || frame.r9 == 0 || frame.r9 > 60_000 {
+                frame.rax = EINVAL;
+            } else {
+                let domain = current_domain();
+                frame.rax = (|| match domain.cap(frame.rsi, Rights::NONE) {
+                    Err(code) => code,
+                    Ok(manager_cap) => match manager_cap.object.fs_manager() {
+                        None => EACCES,
+                        Some(_) if !manager_cap.allows(Rights::MOUNT) => EACCES,
+                        Some(manager) if manager.owner_domain() != domain.id => EACCES,
+                        Some(_) => {
+                            let restart_root = if frame.rdi == 1 {
+                                match domain.cap(frame.rdx, Rights::NONE) {
+                                    Err(code) => return code,
+                                    Ok(cap) => match cap.object.dir() {
+                                        Some(dir) if dir.is_server_proxy() => Some(cap),
+                                        Some(_) => return EACCES,
+                                        None => return EACCES,
+                                    },
+                                }
+                            } else { None };
+                            let server = match domain.cap(frame.r10, Rights::WAIT) {
+                                Ok(cap) => match cap.object.process() {
+                                    Some(process) if process.status().is_none() => cap,
+                                    Some(_) => return EIO,
+                                    None => return EACCES,
+                                },
+                                Err(code) => return code,
+                            };
+                            let endpoint = match domain.cap(frame.r8, Rights::SEND | Rights::RECV | Rights::GRANT) {
+                                Ok(cap) if cap.object.endpoint().is_some() => cap,
+                                Ok(_) => return EACCES,
+                                Err(code) => return code,
+                            };
+                            let _ = (restart_root, server, endpoint);
+                            EIO
+                        }
+                    },
+                })();
+            }
+        }
+        SYS_FS_ATTACH => {
+            let domain = current_domain();
+            frame.rax = match domain.cap(frame.rdi, Rights::NONE) {
+                Err(code) => code,
+                Ok(cap) if !cap.allows(Rights::LOOKUP) => EACCES,
+                Ok(cap) => match cap.object.dir() {
+                    None => EACCES,
+                    Some(dir) if !dir.is_server_proxy() => EINVAL,
+                    Some(dir)
+                        if dir
+                            .authority()
+                            .is_some_and(|node| node.is_revoked()) => EACCES,
+                    Some(_) if frame.rsi == 0 || frame.rsi > 60_000 => EINVAL,
+                    Some(_) => EIO,
+                },
             };
         }
         SYS_EXIT => {
@@ -2780,6 +2854,19 @@ pub extern "C" fn signals(_arg: usize) -> ! {
 /// Run the asynchronous catchable-signal probe.
 pub extern "C" fn signals_async(_arg: usize) -> ! {
     run_image(SIGNALS_ASYNC_IMAGE, 0)
+}
+
+/// Run the F1 mount/attach refusal probe with a real tmpfs Dir as its second
+/// argument. No FsManager is installed in this domain.
+pub extern "C" fn mountprobe(_arg: usize) -> ! {
+    let (_, tmp) = crate::fs::seed();
+    let domain = current_domain();
+    let tmp = crate::fs::Dir::new(tmp).expect("mountprobe: tmp directory");
+    let object = Object::try_arc(|| Object::Dir(Arc::new(tmp)))
+        .expect("mountprobe: directory object budget");
+    let handle = domain.install_cap(object, Rights::DIR)
+        .expect("mountprobe: directory handle");
+    run_image2(MOUNTPROBE_IMAGE, 0, handle as usize)
 }
 
 /// Run the exec and inherited-handle probe.

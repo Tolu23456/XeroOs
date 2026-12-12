@@ -1,7 +1,8 @@
 # ADR-0053: Filesystem mount and attach ABI
 
-- **Status:** accepted for M9 implementation (owner decision, 2026-12-12);
-  syscalls 35 and 36 are assigned, implementation pending
+- **Status:** accepted for M9 (owner decision, 2026-12-12); syscalls 35 and 36
+  are implemented by the F1 validation slice, which refuses with `EIO` until
+  the F2 server transport lands
 - **Date:** 2026-12-11
 - **Supersedes:** the single 17-page bidirectional ring in ADR-0050 for
   server-backed mounts; see the ring decision below
@@ -10,7 +11,13 @@
 
 M9 currently exposes a bounded kernel tmpfs through `Dir` and `File` capabilities. Syscalls 25–30 resolve paths and operate on kernel `fs::Dir`/`fs::File` objects. ADR-0050 describes a future ring-3 filesystem server per mount, but the current kernel has no operation that constructs a server-backed `Dir`, binds a mount epoch to it, or creates a per-client transport attachment.
 
-This ADR fixes that control boundary. It assigns syscall numbers 35 and 36 but does not implement them, the server, or the proxy in this record. The implemented syscall ABI remains 0–30 and 40–42 until the kernel slice lands. Numbers 31–34 remain separate proposals for `RENAME`, `STAT`, `ENUMERATE`, and `SYNC`; this decision does not assign them.
+This ADR fixes that control boundary. It assigns syscall numbers 35 and 36.
+The F1 kernel slice implements their validation, the `FsManager` object, the
+trusted backend tag, the attenuated-transfer helper, and the proxy authority
+chain; it refuses every validated request with `EIO` because no server transport
+exists yet. The implemented syscall ABI is therefore 0–30, 35, 36, 37, 38, and
+40–42. Numbers 31–34 remain separate proposals for `RENAME`, `STAT`,
+`ENUMERATE`, and `SYNC`; this decision does not assign them.
 
 ## Current kernel boundary
 

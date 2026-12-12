@@ -20,6 +20,7 @@ mod device;
 mod domain;
 mod elf;
 mod fs;
+mod fsproxy;
 mod ipc;
 mod iommu;
 mod irq;
@@ -112,6 +113,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     domain::init();
     domain::self_test();
     cap::self_test();
+    fsproxy::self_test();
     fs::self_test();
     process::self_test();
     job::self_test();
@@ -180,6 +182,10 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     let init = Arc::new(
         domain::Domain::with_address_space(4, "init", 64, 128).expect("init: address space"),
     );
+    // Exactly one manager is kernel-created and boot-installed in init.
+    let manager = cap::Object::try_arc(|| cap::Object::FsManager(fsproxy::FsManager::new(init.id)))
+        .expect("init: fs manager object budget");
+    init.install_cap(manager, cap::Rights::MOUNT).expect("init: fs manager handle");
     let sysbench = Arc::new(
         domain::Domain::with_address_space(7, "sysbench", 64, 128).expect("sysbench: address space"),
     );
@@ -429,6 +435,11 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
             .expect("shell: address space"),
     );
     thread::spawn_in(shell_domain, "shell", sys::shell, 0);
+    let mountprobe_domain = Arc::new(
+        domain::Domain::with_address_space(23, "mountprobe", 64, 128)
+            .expect("mountprobe: address space"),
+    );
+    thread::spawn_in(mountprobe_domain, "mountprobe", sys::mountprobe, 0);
 
     // Two domains share one endpoint through different capabilities: the
     // server gets RECV, the client gets SEND. Neither can do the other's job.

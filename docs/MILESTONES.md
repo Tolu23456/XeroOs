@@ -40,6 +40,24 @@ open for M9: the filesystem as a restarted ring-3 server, the RPC wire protocol,
 `rename`, a per-domain mount view, `mmap` of files, descriptor
 inheritance across `SYS_SPAWN_IN`, and a block-backed filesystem.
 
+The mount/attach boundary is reserved: `SYS_FS_MOUNT` 35 and `SYS_FS_ATTACH` 36
+are assigned by [ADR-0053](adr/0053-mount-attach-abi.md), and the F1 kernel
+slice implements their validation while refusing with `EIO` because no server
+transport exists. A boot-installed `FsManager` held only by `init` carries the
+distinct `MOUNT` right; mount setup validates the operation, manager identity,
+timeout bounds, restart root, live server process, and bootstrap endpoint, and
+attach validates the handle, `LOOKUP`, the trusted backend tag, and the timeout.
+Directories now carry a kernel-owned tmpfs-or-proxy backend tag, so the existing
+file syscalls refuse a proxy with `EIO` instead of resolving it against tmpfs.
+`ESTALE` is reserved for an old mount epoch, and a proxy authority chain with
+weak parent links gives mount-root revocation descendant coverage without
+revoking siblings. Mount setup gets a kernel-internal attenuated capability
+transfer that strips `GRANT`; the public transfer calls are unchanged. The
+ring-3 `mountprobe` proves the refusals and the monitor reports
+`fs-mount: refusals ok`. No rings, server, proxy file description, restart, or
+stale-epoch path exists yet. See
+[ADR-0053](adr/0053-mount-attach-abi.md).
+
 M8 is complete: device vectors `0x50..=0x5F` route through an `IrqLine`
 capability, `SYS_IRQ_WAIT` blocks a driver on the line with deadline semantics,
 and the I/O APIC is mapped and programmed (probe plus a masked read-back). The

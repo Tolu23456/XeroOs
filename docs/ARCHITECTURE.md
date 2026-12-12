@@ -965,6 +965,24 @@ that does not exist yet, so it is refused. The storage is still in the kernel;
 the server split, `rename`, `mmap`, descriptor inheritance, and a block-backed
 filesystem are the rest of M9.
 
+ADR-0053 fixes the boundary that split needs. `SYS_FS_MOUNT` (35) and
+`SYS_FS_ATTACH` (36) are now reserved and their F1 slice is implemented as
+validation only: a boot-installed `FsManager` object owned by `init` carries a
+distinct `MOUNT` right, and mount setup checks the operation, manager identity,
+timeout bounds, restart root, live server process, and bootstrap endpoint
+before returning `EIO` without publishing state. Attach checks the handle,
+`LOOKUP`, the trusted backend tag, and the timeout, and refuses tmpfs with
+`EINVAL`. Directories carry a kernel-owned `DirBackend` tag that no user buffer
+can set, so `SYS_OPEN`, `SYS_CREATE`, and `SYS_UNLINK` refuse a server-proxy
+directory with `EIO` instead of resolving it against tmpfs. `ESTALE` is
+reserved for an old mount epoch, and a proxy authority chain with weak parent
+links lets a mount-root revocation reach descendants without revoking siblings
+or keeping an unreachable object alive. Mount setup uses a kernel-internal
+attenuated capability transfer that strips `GRANT`; the public transfer
+syscalls keep their preserve-rights behavior. No rings, server, or proxy file
+description exists yet, so the `fs-mount: refusals ok` marker proves the
+refusals only. See `kernel/src/fsproxy.rs` and ADR-0053.
+
 ## Efficiency targets
 
 | Path | Target |

@@ -75,6 +75,7 @@ fn main() {
         "shellprobe",
         "signals",
         "signals_async",
+        "mountprobe",
     ] {
         let extra = match name {
             "jobs" => vec![
@@ -191,6 +192,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/signals.S");
     println!("cargo:rerun-if-changed=../user/signals_async.S");
     println!("cargo:rerun-if-changed=../user/signals_async_child.S");
+    println!("cargo:rerun-if-changed=../user/mountprobe.S");
     println!("cargo:rerun-if-changed=../user/hello_elf.S");
     println!("cargo:rerun-if-changed=../user/elfprobe.S");
     println!("cargo:rerun-if-changed=../user/fds_child.S");

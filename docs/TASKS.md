@@ -21,7 +21,7 @@ Rules:
 | T2 | Filesystem server RPC protocol | M9 | `docs/adr/0050-fs-server-rpc.md`, `docs/rpc/fs.md` | merged in `33bc826` |
 | T3 | Linux ABI coverage map | M10/M11 | `docs/linux-abi.md`, `docs/adr/0051-linux-personality.md` | deferred by owner (M11 out of scope for now) |
 | T4 | `xpm` content-addressed store and generations | M9 packaging | `tools/xpm/**`, `docs/adr/0052-xpm-store.md`, `docs/packaging.md` | merged in `3e3224b`, hardened in `74dabb8` |
-| T5 | Filesystem mount/attach ABI (design only) | M9 | `docs/adr/0053-mount-attach-abi.md`, `docs/rpc/fs.md` | design review; docs only |
+| T5 | Filesystem mount/attach ABI | M9 | `docs/adr/0053-mount-attach-abi.md`, `docs/rpc/fs.md` | design accepted; F1 validation slice merged |
 
 T1, T2, and T4 are complete; see the merged commits. T3 is deferred by the
 owner because M11 is out of scope for now. T5 is the open handoff: it decides
