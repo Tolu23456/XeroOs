@@ -1,16 +1,20 @@
 # xeroOS security audit — 2026-12-13
 
 **Repository:** `Tolu23456/XeroOs`<br>
-**Reviewed commit:** `6adac48` (`origin/master`)<br>
+**Reviewed commit:** `8ee63df` (`origin/master`, after #8 and #9)<br>
+**Original review commit:** `6adac48`<br>
 **Review branch:** `security/audit-2026-12-13`<br>
-**Method:** read-only source review across boot/build, x86_64 architecture, memory/address spaces, process/thread/job lifecycle, capabilities/IPC/user pointers, devices/IOMMU/DMA, filesystem, ELF/exec, signals/syscall boundaries, userland, and `tools/xpm`; active guest probes covered xsh input boundaries, malformed filesystem pointers, resource limits, and job kills in isolated QEMU TCG.<br>
-**Changes to OS source:** none. This branch adds only this report.
+**Method:** read-only source review across boot/build, x86_64 architecture, memory/address spaces, process/thread/job lifecycle, capabilities/IPC/user pointers, devices/IOMMU/DMA, filesystem, ELF/exec, signals/syscall boundaries, userland, and `tools/xpm`; active guest probes covered xsh input boundaries, malformed filesystem pointers, resource limits, job kills, and multi-vCPU boot in isolated QEMU TCG.<br>
+**Changes to OS source:** none. This branch adds only this report.<br>
+**Status note:** finding 6 was fixed by PR #8 after the original review. The other findings are reported against `8ee63df` unless marked otherwise.
 
 ## Executive summary
 
-The audit now records **eight security and robustness findings** plus **one test-harness defect**. Four findings have reproducible behavior: an SMP thread-cap panic, an `xpm` directory-replacement race, xsh execution of a truncated over-argument command, and xsh rejection of a script exactly at its buffer limit. The process-exit/waiter lifetime race remains the highest-risk source-derived kernel candidate. The user-memory copy/revocation race, failed `exec` rollback, and x2APIC mode mismatch also remain source-derived.
+The audit records **eight security and robustness findings** plus **one test-harness defect**. At the original review commit, four findings had reproducible behavior: an SMP thread-cap panic, an `xpm` directory-replacement race, xsh execution of a truncated over-argument command, and xsh rejection of a script exactly at its buffer limit. The process-exit/waiter lifetime race remains the highest-risk source-derived kernel candidate. The user-memory copy/revocation race, failed `exec` rollback, and x2APIC mode mismatch also remain source-derived.
 
-The process-wait, user-copy/revocation, `exec` rollback, and x2APIC candidates remain source-derived. The SMP panic, `xpm` traversal race, and both xsh behaviors were reproduced; test conditions are recorded below. The kill tests observed expected process statuses within a 250-ms wait timeout, but did not prove full resource reclaim within 250 ms. No process-wait race harness, user-copy/revocation race, or `exec` rollback fault injection was run. Severity is triage, not a claim of demonstrated exploitation. The test-harness issue is not a guest vulnerability and is listed separately.
+On current `master` (`8ee63df`), finding 6 is fixed: the thread pool is 48 slots with an 8-slot kernel-reserved band, ring-3 spawns stop at 40, and a refused kernel spawn reports `thread: spawn refused (<name>)` and returns null instead of panicking. Six- and eight-vCPU TCG boots no longer panic. The capacity ceiling still binds at those widths, so late boot probes are refused and parts of the boot suite fail; the panic became a reported availability degradation, not a full fix. ADR-0059 and ADR-0060 record the design.
+
+Findings 1–5, 7, and 8 remain open at this commit; the test-harness `|| true` remains. No process-wait race harness, user-copy/revocation race, or `exec` rollback fault injection was run. Severity is triage, not a claim of demonstrated exploitation. The test-harness issue is not a guest vulnerability and is listed separately.
 
 The checkout also contains a security audit dated 2026-12-12 documenting earlier issues and their reported remediation. Those older findings are not repeated here unless a distinct current-source issue was found.
 
@@ -19,7 +23,7 @@ The checkout also contains a security audit dated 2026-12-12 documenting earlier
 | Order | Test result | Assessment |
 |---|---|---|
 | I — Yield | The frozen child and each of six spinning job members reported the kill status within individual 250-ms `SYS_WAIT` timeouts. | The stop path responded in the tested cases. This did not measure full thread, handle, and memory reclaim against one shared 250-ms deadline. The process-wait use-after-free candidate remains untested. |
-| II — Bound | The complete four-vCPU guest suite passed with 64 MiB assigned, including job thread/frame caps and the bounded fork-bomb probe. Separate six- and eight-vCPU runs reproduced a panic at the global 40-thread limit. | Per-job tested limits held, but global thread-cap exhaustion can still panic the kernel during SMP startup. This is a confirmed availability failure under the tested startup configuration. |
+| II — Bound | The complete four-vCPU guest suite passed with 64 MiB assigned, including job thread/frame caps and the bounded fork-bomb probe. At the original review commit, separate six- and eight-vCPU runs panicked at the global 40-thread limit. On current `master`, the pool is 48 slots with an 8-slot kernel band; six- and eight-vCPU TCG boots bring the CPUs online without a panic but refuse late boot probes and fail parts of the suite. | Per-job limits held. The reproduced global thread-cap panic is fixed by converting admission failure into a reported refusal; the pool still cannot run the full suite at six or eight vCPUs, both supported widths (`MAX_CPUS` is 8). |
 | III — Consent | A null `SYS_OPEN` path pointer returned `EFAULT`; existing containment/read-only probes passed. No new unauthorized filesystem or capability access was reproduced. | The xsh over-argument behavior executes a requested child with truncated arguments, but the child received only the shell's existing directory capability. No authority escalation was demonstrated. The remote revocation/user-copy race remains source-derived. |
 
 The reproduced `xpm` traversal issue affects the host packaging utility, not the guest's filesystem capability boundary. The two xsh findings are command-validation defects, not demonstrated kernel Consent violations.
@@ -30,9 +34,10 @@ The reproduced `xpm` traversal issue affects the host packaging utility, not the
 
 **Severity:** High<br>
 **Confidence:** High<br>
-**Locations:** `kernel/src/process.rs:76-88, 118-125`; `kernel/src/thread.rs:189-205`
+**Status at `8ee63df`:** Open (source-derived; unchanged)<br>
+**Locations:** `kernel/src/process.rs:66-78, 104-138`; `kernel/src/thread.rs:248-260`
 
-`Process::exit` takes the waiter pointers out of `State.waiters` while holding the process lock, then releases that lock before iterating the detached vector and calling `thread::wake`. A concurrent job-kill wake can let a waiting thread leave `Process::wait` and be reaped. Its kill cleanup can only remove a pointer from the shared `State.waiters` vector; it cannot remove a pointer already moved into `Process::exit`'s local vector. `reap` frees the `Thread` record, after which the exit path can still dereference the stale pointer.
+`Process::exit` takes the waiter pointers out of `State.waiters` while holding the process lock, then releases that lock before iterating the detached vector and calling `thread::wake`. A concurrent job-kill wake can let a waiting thread leave `Process::wait` and be reaped. Its kill cleanup removes a pointer only from the shared `State.waiters` vector; after `mem::take`, it cannot remove a pointer already moved into `Process::exit`'s local vector. `reap` frees the `Thread` record, after which the exit path can still dereference the stale pointer. The comments at `process.rs:76-78` assume the state lock serializes the wake, but the lock is released before the wake loop runs.
 
 **Trigger:** On separate CPUs, have a thread block in `SYS_WAIT`; let the target exit and detach the waiters; then kill the waiter's job before the target's exit loop reaches that waiter's pointer. The waiter can return and be reaped before the target calls `thread::wake`.
 
@@ -42,9 +47,10 @@ The reproduced `xpm` traversal issue affects the host packaging utility, not the
 
 ### 2. Capability revocation can race a validated user-buffer copy
 
+**Status at `8ee63df`:** Open (source-derived; unchanged)<br>
 **Severity:** Medium<br>
 **Confidence:** High<br>
-**Locations:** `kernel/src/user.rs:61-88, 95-119`; `kernel/src/domain.rs:885-907, 1320-1338`; `kernel/src/arch/x86_64/interrupts.rs:200-245`
+**Locations:** `kernel/src/user.rs:61-90, 95-121`; `kernel/src/domain.rs:885-911, 1316-1338`; `kernel/src/arch/x86_64/interrupts.rs:200-246`
 
 `copy_from_user` and `copy_to_user` validate mappings first and then use raw pointer-copy operations. Disabling interrupts around the copy prevents local interrupt scheduling but does not pin the mapping or serialize against a revocation initiated by another CPU/domain. Revocation removes the PTEs through `prune_revoked_mappings`. If that removal lands after validation but before a page is accessed by the copy, the supervisor-mode copy can fault; the kernel's non-user fault path is fatal rather than returning `EFAULT`.
 
@@ -56,9 +62,10 @@ The reproduced `xpm` traversal issue affects the host packaging utility, not the
 
 ### 3. Failed `exec` rollback can return to a partially unmapped old image
 
+**Status at `8ee63df`:** Open (source-derived; unchanged)<br>
 **Severity:** Medium<br>
 **Confidence:** High<br>
-**Locations:** `kernel/src/elf.rs:438-451`; `kernel/src/domain.rs:793-824`; `kernel/src/sys.rs:1647-1685`
+**Locations:** `kernel/src/elf.rs:438-455`; `kernel/src/domain.rs:793-824`; `kernel/src/sys.rs:1626-1686`
 
 When replacement-image installation fails, `elf::exec` removes partial new mappings and calls `Domain::restore_regions(old)`. If remapping a detached old region fails, `restore_regions` unmaps any pages restored for that region, frees that region's frames, and returns `false`. `elf::exec` then returns `ENOMEM`; the syscall handler handles that as an ordinary failed `exec`, leaves the saved instruction and stack pointers unchanged, and returns to the old image even though some old regions may no longer exist.
 
@@ -70,9 +77,10 @@ When replacement-image installation fails, `elf::exec` removes partial new mappi
 
 ### 4. `xpm pack` can traverse a concurrently substituted directory symlink
 
+**Status at `8ee63df`:** Open (source-derived; unchanged)<br>
 **Severity:** Low<br>
 **Confidence:** High<br>
-**Location:** `tools/xpm/src/main.rs:913-950`
+**Location:** `tools/xpm/src/main.rs:906-959`
 
 `collect_tree` calls `symlink_metadata` and rejects symlinks, but then recursively reopens a directory by pathname with `fs::read_dir` (and reads files later by pathname). The check and the later open are not bound to the same inode. A concurrent local writer with permission to mutate the package tree can replace a checked subdirectory with a symlink before recursion. Because `strip_prefix` is lexical, it does not prove that the opened directory remains under the selected package root.
 
@@ -84,9 +92,10 @@ When replacement-image installation fails, `elf::exec` removes partial new mappi
 
 ### 5. x2APIC inventory is accepted by an xAPIC-only implementation
 
+**Status at `8ee63df`:** Open (source-derived; unchanged)<br>
 **Severity:** Low<br>
 **Confidence:** High<br>
-**Locations:** `kernel/src/acpi.rs:442-459`; `kernel/src/arch/x86_64/apic.rs:56-63, 76-93, 160-180`
+**Locations:** `kernel/src/acpi.rs:441-460`; `kernel/src/arch/x86_64/apic.rs:56-93, 160-180`
 
 The MADT parser records enabled Local x2APIC entries, including 32-bit APIC IDs. The APIC driver accesses registers through the xAPIC MMIO page and writes destinations into the 8-bit xAPIC ICR destination field (`dest << 24`). Initialization checks/sets the APIC global-enable bit but does not detect or switch out of x2APIC mode. The repository's prior audit explicitly left this hypothesis unpromoted; this review reports the concrete mode/ID mismatch as a low-severity compatibility/availability issue, not as a privilege or isolation break.
 
@@ -98,23 +107,29 @@ The MADT parser records enabled Local x2APIC entries, including 32-bit APIC IDs.
 
 ### 6. SMP startup can panic when the global thread limit is reached
 
-**Severity:** Medium<br>
+**Status at `8ee63df`:** Fixed by PR #8 (ADR-0059); the underlying capacity limit remains<br>
+**Severity:** Medium (fixed at `8ee63df`)<br>
 **Confidence:** High<br>
-**Locations:** `kernel/src/thread.rs:27-34, 143-177, 370-380`; `kernel/src/irq.rs:290-299`; `kernel/src/main.rs:485`
+**Locations:** `kernel/src/thread.rs:34, 46, 159-193, 424-484`; `kernel/src/irq.rs:296-301`; `kernel/src/main.rs:487`
 
-The kernel limits all live threads to 40, including per-CPU idle and worker threads. `try_spawn_on_process` returns `None` at the limit or when stack allocation fails. The kernel-only `spawn` wrapper converts either failure into a panic. The boot self-test later calls this wrapper to create the `irq-wait` thread.
+At the original review commit, the kernel limited all live threads to 40, including per-CPU idle and worker threads. `try_spawn_on_process` returned `None` at the limit or when stack allocation failed, and the kernel-only `spawn` wrapper converted either failure into a panic. The boot self-test later called this wrapper to create the `irq-wait` thread.
 
 Under x86_64 QEMU TCG with 512 MiB, the unmodified test worktree panicked during six- and eight-vCPU runs. An instrumented eight-vCPU run identified the failed spawn as `irq-wait` on CPU 0 with 40 live threads. The same six- and eight-vCPU tests passed after raising the limit to 64 only in the disposable test worktree. Earlier four-vCPU stress runs passed. This isolates a live-thread-capacity failure rather than a low-memory failure.
 
-**Impact:** A supported SMP configuration can panic during boot instead of reporting or recovering from thread-admission failure. The reproduction exercised built-in test threads and does not establish that an unprivileged user can trigger the same panic in normal operation.
+On current `master`, `MAX_THREADS` is 48 with an 8-slot kernel-reserved band (`RESERVED_THREADS`), ring-3 spawns stop at `USER_THREAD_LIMIT` 40, and the boot `spawn` wrapper no longer panics: a refusal prints `thread: spawn refused (<name>)` and returns a null pointer. An eight-vCPU, 512-MiB TCG boot of `8ee63df` brought all eight CPUs online without a panic, so the earlier panic is gone. `MAX_CPUS` is 8, so this is a supported configuration.
 
-**Recommendation:** Make kernel-thread creation fallible at call sites that can exhaust the cap, reserve admission for essential kernel work, or size the cap to account for per-CPU baseline threads and startup workloads. Add a six- or eight-vCPU regression test that proves boot does not panic at the configured limit.
+The capacity limit itself still binds, so the fix converts a panic into a reported refusal rather than adding headroom. In a six-vCPU TCG boot the kernel printed `xero: alive` without a panic but refused `ipc-drain`, `irq-wait`, and `irq-fire`, and reported `irq`, `ipc (blocking)`, `caps`, and `shell` failures. In an eight-vCPU boot it refused `ipc-block`, `ipc-drain`, `irq-wait`, `irq-fire`, and `monitor`, and the suite did not reach its final checks within the 300-second budget. Both are availability degradation on supported vCPU counts: the boot survives, but probes lose admission and the suite no longer passes. This is not a panic or an isolation break, and the exact set of refused probes varied between runs.
+
+**Impact:** At `6adac48`, a supported SMP configuration could panic during boot instead of reporting or recovering from thread-admission failure. At `8ee63df` it boots but loses boot-probe coverage when the pool is exhausted. The reproduction exercised built-in test threads; it does not establish that an unprivileged user can trigger the same exhaustion in normal operation.
+
+**Recommendation (partly addressed):** The fallible-spawn and reserved-band changes are in place. The remaining action is to size the pool for the supported vCPU maximum (or make boot probes defer/retry) so an eight-vCPU boot runs the full suite, and to add a six- or eight-vCPU regression target that asserts both no panic and the presence of the boot markers.
 
 ### 7. xsh dispatches a truncated command after reporting too many arguments
 
+**Status at `8ee63df`:** Open (source-derived; unchanged)<br>
 **Severity:** Low<br>
 **Confidence:** High<br>
-**Location:** `user/xsh/src/main.rs:271-289`
+**Location:** `user/xsh/src/main.rs:291-308`
 
 When a script line exceeds `MAX_ARGS`, `run_script` prints `xsh: too many arguments` and sets status 2, but then dispatches the tokens accumulated before the overflow. A test line containing `run child alpha beta gamma delta epsilon zeta eta` printed the error and still spawned `child` with the truncated argument vector `child alpha beta gamma delta epsilon zeta`. The shell probe then failed because the shell exited nonzero.
 
@@ -124,9 +139,10 @@ When a script line exceeds `MAX_ARGS`, `run_script` prints `xsh: too many argume
 
 ### 8. xsh rejects a script whose length equals `SCRIPT_MAX`
 
+**Status at `8ee63df`:** Open (source-derived; unchanged)<br>
 **Severity:** Low<br>
 **Confidence:** High<br>
-**Location:** `user/xsh/src/main.rs:236-255`
+**Location:** `user/xsh/src/main.rs:256-281`
 
 `run_script` checks `len == SCRIPT_MAX` before issuing the next read that would discover EOF. A 2047-byte script executed successfully. A 2048-byte script containing the same commands and harmless padding was rejected as `xsh: script: too long` before any command ran.
 
@@ -137,7 +153,7 @@ When a script line exceeds `MAX_ARGS`, `run_script` prints `xsh: too many argume
 ## Test-harness issue (not a guest security finding)
 
 **Severity:** Low<br>
-**Location:** `Makefile:117` (QEMU invocation in the `test` target)
+**Location:** `Makefile:122` (QEMU invocation in the `test` target)
 
 The test recipe appends `|| true` to the timed QEMU invocation, discarding both the expected timeout status and any unexpected QEMU failure status. Subsequent checks verify required output markers, but QEMU can still terminate abnormally after the final marker and the recipe can print `PASS`.
 
@@ -152,7 +168,8 @@ The test recipe appends `|| true` to the timed QEMU invocation, discarding both 
 - The existing job probe was changed only in the disposable worktree so the frozen-child and spinning-child waits used 250-ms timeouts. The frozen child and all six fork-bomb children returned the expected kill status, and the complete suite passed. These per-child waits do not measure total job resource reclaim against a single 250-ms deadline.
 - An over-limit xsh script printed `xsh: too many arguments` and nevertheless ran the child with seven received arguments, proving that `run_script` dispatches the truncated prefix after overflow.
 - Boundary scripts of 2047 and 2048 bytes were tested. The 2047-byte case passed the shell integration probe; the 2048-byte case printed `xsh: script: too long` and did not execute the script. The latter run failed the normal shell-success marker as expected for this negative test.
-- The unmodified kernel panicked in six- and eight-vCPU TCG runs with 512 MiB. A temporary diagnostic print in the eight-vCPU run reported `THREAD SPAWN FAIL: name=irq-wait cpu=0 live=40`. In the disposable worktree only, increasing `MAX_THREADS` from 40 to 64 let the six- and eight-vCPU tests pass. The temporary instrumentation and Makefile changes were not included in this report branch.
+- The unmodified kernel at `6adac48` panicked in six- and eight-vCPU TCG runs with 512 MiB. A temporary diagnostic print in the eight-vCPU run reported `THREAD SPAWN FAIL: name=irq-wait cpu=0 live=40`. In the disposable worktree only, increasing `MAX_THREADS` from 40 to 64 let the six- and eight-vCPU tests pass. The temporary instrumentation and Makefile changes were not included in this report branch.
+- Rechecked on current `master` (`8ee63df`) after the rebase: `make build` was clean and `make test` passed on the two-vCPU target. A six-vCPU, 512-MiB TCG boot printed `xero: alive` without a panic but refused `ipc-drain`, `irq-wait`, and `irq-fire`, with `irq`, `ipc (blocking)`, `caps`, and `shell` failures. An eight-vCPU, 512-MiB TCG boot brought all eight CPUs online without a panic but refused `ipc-block`, `ipc-drain`, `irq-wait`, `irq-fire`, and `monitor`, and did not reach the final checks within the 300-second budget. This confirms the panic is fixed and shows the pool ceiling still drops boot probes at six and eight vCPUs.
 - A bounded race run against the freshly built, unmodified xpm executable made 20,159 atomic directory/symlink exchanges in a temporary package tree. One of 167 pack attempts produced a bundle containing the outside canary as `subdir/sentinel.txt`; the other 166 attempts rejected the symlink state. A separate test-only pause at the check/open boundary also reproduced the traversal. All fixtures and instrumentation stayed under `/tmp`.
 - `RUSTUP_TOOLCHAIN=nightly-aarch64-unknown-linux-gnu cargo test --offline --target aarch64-unknown-linux-gnu --manifest-path /home/ubuntu/xeroOS/tools/xpm/Cargo.toml` (run from `/tmp` to avoid the kernel custom-target Cargo config) — **19 passed, 0 failed**.
 - `git diff --check` — passed; the working tree was clean before adding this report.
@@ -163,4 +180,4 @@ The x86_64 guest was run under emulation; this does not establish behavior on ph
 
 The source review covered the repository's boot path and build configuration; x86_64 architecture/interrupt/APIC/SMP/time; frame allocation, paging, heap and address spaces; process/thread/job lifecycle; capabilities, IPC, synchronization and user pointers; PCI, device grants, IRQ routing, IOMMU and DMA; filesystem/mount/descriptor paths; ELF loading and `exec`; signals and syscall-return boundaries; userland libraries/shell/probes; and the host-side `xpm` implementation. Active tests now include xsh over-argument and script-size boundaries, a malformed filesystem pointer, per-child kill waits, existing filesystem containment/read-only/shared-cursor probes, and earlier SMP and xpm race tests. Project guidance and relevant architecture/ADR material were used to interpret intended invariants.
 
-The process-wait, user-copy/revocation, and `exec` rollback triggers remain source-derived and were not reproduced. The thread-cap panic, xpm directory-replacement race, and two xsh defects were reproduced; the APIC finding needs configuration-specific validation. The guest kill test checked process status within per-process timeout windows, not complete resource reclaim under a shared 250-ms deadline. No physical hardware/firmware matrix, exhaustive fuzzing, deterministic allocator-failure injection, sanitizer run, or formal proof was performed. A clean test run cannot rule out defects outside the exercised path.
+The process-wait, user-copy/revocation, and `exec` rollback triggers remain source-derived and were not reproduced. The xpm directory-replacement race and two xsh defects were reproduced; the thread-cap panic was reproduced at `6adac48` and is fixed at `8ee63df`; the APIC finding needs configuration-specific validation. The guest kill test checked process status within per-process timeout windows, not complete resource reclaim under a shared 250-ms deadline. No physical hardware/firmware matrix, exhaustive fuzzing, deterministic allocator-failure injection, sanitizer run, or formal proof was performed. A clean test run cannot rule out defects outside the exercised path.
