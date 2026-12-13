@@ -116,7 +116,9 @@ from a child created a new domain outside any accountability chain.
 ## Still open
 
 - A time budget: weighted fair share or CPU-time ceilings per job. Current
-  budgets cover memory, threads, and child jobs.
+  budgets cover memory, threads, and child jobs. The per-job CPU window and the
+  ring-3 thread floor are recorded in
+  [`0060-job-cpu-share-and-thread-floor.md`](0060-job-cpu-share-and-thread-floor.md).
 - Per-job I/O budgets (DMA mappings, device grants) and a pressure ladder that
   picks a victim job rather than a region.
 - Passing a job handle down to a child as part of `SYS_SPAWN_IN`, so a nested

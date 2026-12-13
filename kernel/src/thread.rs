@@ -45,14 +45,23 @@ pub const RESERVED_THREADS: u64 = 8;
 /// Highest live count a ring-3 spawn may reach.
 pub const USER_THREAD_LIMIT: u64 = MAX_THREADS - RESERVED_THREADS;
 
+/// Slots below the user ceiling that a single job may never take.
+///
+/// The headroom is what a neighbour can use when a full job asks for one more
+/// thread. [`crate::job::JOB_THREAD_FLOOR`] plus this policy is what makes the
+/// refusal happen at the offender, not at the neighbour.
+pub const RING3_HEADROOM: u64 = 4;
+
+/// Highest thread count any one ring-3 job may be granted.
+pub const MAX_JOB_RING3_THREADS: u64 = USER_THREAD_LIMIT - RING3_HEADROOM;
+
 /// Thread ceiling for the boot/root job.
 ///
-/// An unprivileged `SYS_SPAWN` with job handle `0` lands in the root job, so
-/// this ceiling is the one that bounds a spawn bomb that never creates a job
-/// of its own. It is deliberately below [`USER_THREAD_LIMIT`]: the difference
-/// is room that every other job can still use, so one job filling its own
-/// share cannot refuse another job's spawn.
-pub const ROOT_THREAD_LIMIT: usize = USER_THREAD_LIMIT as usize - 4;
+/// An unprivileged `SYS_SPAWN` with job handle `0` lands in the caller's job,
+/// which for a boot probe is the root job, so this ceiling bounds a spawn bomb
+/// that never creates a job of its own. It is the same per-job share every
+/// child job gets, and the global headroom stays available to a neighbour.
+pub const ROOT_THREAD_LIMIT: usize = MAX_JOB_RING3_THREADS as usize;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -177,6 +186,13 @@ fn create_capped(
             job.budget().release_thread();
             return None;
         }
+        // Ring-3 admission keeps a floor for every live job. Kernel boot and
+        // reserved service spawns use `MAX_THREADS` and are not subject to it:
+        // they are the mechanism that must survive a user thread bomb.
+        if limit == USER_THREAD_LIMIT && !crate::job::ring3_room(&job, live) {
+            job.budget().release_thread();
+            return None;
+        }
         match LIVE.compare_exchange_weak(
             live,
             live + 1,
@@ -298,6 +314,59 @@ pub fn self_test() {
         reap(second);
     }
     assert_eq!(live_count(), before, "thread: cap did not release slots");
+
+    // CPU share: an over-quota job is deferred in favour of a neighbour that
+    // is still inside its window. This is the deterministic part of the
+    // scheduler, called with two threads that were never queued.
+    let root = crate::job::Job::root();
+    let limits = crate::job::Limits {
+        frames: 128,
+        threads: 2,
+        children: 0,
+    };
+    let greedy_job = root
+        .child(b"cpu-greedy", limits)
+        .expect("thread: greedy job");
+    let calm_job = root
+        .child(b"cpu-calm", limits)
+        .expect("thread: calm job");
+    let greedy_domain = Arc::new(
+        Domain::with_job(domain::next_id(), "cpu-greedy", 32, 64, greedy_job.clone())
+            .expect("thread: greedy domain"),
+    );
+    let calm_domain = Arc::new(
+        Domain::with_job(domain::next_id(), "cpu-calm", 32, 64, calm_job.clone())
+            .expect("thread: calm domain"),
+    );
+    let greedy = create(0, greedy_domain.clone(), "greedy", idle_entry, 0, None)
+        .expect("thread: greedy thread");
+    let calm = create(0, calm_domain.clone(), "calm", idle_entry, 0, None)
+        .expect("thread: calm thread");
+    let now = 2_000_000;
+    for _ in 0..crate::job::JOB_CPU_QUOTA_TICKS {
+        greedy_job.budget().charge_cpu_tick(now);
+    }
+    let candidates = [greedy, calm];
+    assert_eq!(
+        choose_candidate(now, &candidates, candidates.len()),
+        Some(1),
+        "scheduler: over-quota job was not deferred"
+    );
+    // After the window refills, the first ready thread is eligible again.
+    assert_eq!(
+        choose_candidate(now + crate::job::JOB_CPU_WINDOW_TICKS, &candidates, candidates.len()),
+        Some(0),
+        "scheduler: window did not refill"
+    );
+    // SAFETY: neither thread was queued or scheduled.
+    unsafe {
+        reap(greedy);
+        reap(calm);
+    }
+    drop(greedy_domain);
+    drop(calm_domain);
+    assert_eq!(live_count(), before, "thread: cpu test did not release slots");
+
     println!("    teardown: ok");
 }
 
@@ -399,8 +468,18 @@ fn spawn_on_process(
     // Boot-phase spawns run before any ring-3 image exists, so the pool is
     // reached only through the scheduler's own sequence. They use the whole
     // arena; only calls reachable from ring 3 are held to the user ceiling.
-    try_spawn_on_process(cpu_id, domain, name, entry, arg, process, MAX_THREADS)
-        .expect("thread: spawn failed")
+    //
+    // A refusal must never panic the boot CPU: a ring-3 thread bomb can fill
+    // the user pool and make an unrelated late boot probe fail admission. The
+    // probe is reported and skipped; the missing marker fails the boot test,
+    // which is the correct signal, without halting the machine.
+    match try_spawn_on_process(cpu_id, domain, name, entry, arg, process, MAX_THREADS) {
+        Some(thread) => thread,
+        None => {
+            println!("thread: spawn refused ({name})");
+            core::ptr::null_mut()
+        }
+    }
 }
 
 /// Fallible spawn used by ring-3 `SYS_SPAWN`.
@@ -885,6 +964,30 @@ pub fn yield_now() {
     unsafe { crate::arch::x86_64::restore_interrupts(flags) };
 }
 
+/// Pick the next ready thread, preferring a job that is inside its CPU share.
+///
+/// Returns the index of a candidate that is not over quota. If every candidate
+/// is over quota, the first one is returned so a lone job still gets the CPU;
+/// `note_cpu_throttle` is only recorded when a different job was preferred.
+fn choose_candidate(now: u64, candidates: &[*mut Thread], count: usize) -> Option<usize> {
+    let mut skipped = false;
+    for (index, &candidate) in candidates.iter().enumerate().take(count) {
+        if candidate.is_null() {
+            continue;
+        }
+        // SAFETY: the caller drained a live thread from this CPU's run queue.
+        let over = unsafe { (*candidate).job.budget().over_cpu_quota(now) };
+        if !over {
+            if skipped {
+                crate::job::note_cpu_throttle();
+            }
+            return Some(index);
+        }
+        skipped = true;
+    }
+    candidates.iter().take(count).position(|&thread| !thread.is_null())
+}
+
 /// Round-robin scheduling step. Must be called with interrupts disabled.
 ///
 /// When the running thread is preempted, its entire interrupt handler frame is
@@ -934,7 +1037,14 @@ pub fn schedule() {
     }
 
     let check_frozen = crate::job::any_frozen();
-    let mut popped = {
+
+    // Drain this CPU's ready set into a fixed array under the queue lock, then
+    // filter and choose without it. Killing or parking a candidate can wake a
+    // waiter, and a wake enqueues on this same queue, so those paths must not
+    // hold the run-queue lock. `MAX_THREADS` bounds the arena, so the array
+    // cannot overflow.
+    let mut drained = [0usize; MAX_THREADS as usize];
+    let scan_len = {
         // `schedule` already disabled interrupts on this CPU.
         let mut queue = cpu.run_queue.lock_no_irq();
         if requeue {
@@ -942,13 +1052,20 @@ pub fn schedule() {
             unsafe { (*prev).state.store(State::Ready as u8, Ordering::Relaxed) };
             queue.push_back(prev as usize);
         }
-        queue.pop_front()
+        let len = queue.len().min(MAX_THREADS as usize);
+        for slot in drained.iter_mut().take(len) {
+            *slot = queue.pop_front().unwrap_or(0);
+        }
+        len
     };
-    let next = loop {
-        let Some(addr) = popped else {
-            break None;
-        };
+
+    let mut eligible = [core::ptr::null_mut(); MAX_THREADS as usize];
+    let mut count = 0;
+    for &addr in drained.iter().take(scan_len) {
         let candidate = addr as *mut Thread;
+        if candidate.is_null() {
+            continue;
+        }
 
         // A killed thread that is only ready must not execute even one slice.
         // A thread that the kill woke out of `Blocked` may still be named by a
@@ -960,11 +1077,7 @@ pub fn schedule() {
         // SAFETY: run-queue entries are live threads.
         if candidate != prev && unsafe { (*candidate).job.killed() } {
             // SAFETY: as above.
-            if unsafe {
-                !(*candidate)
-                    .woken_by_kill
-                    .load(Ordering::Relaxed)
-            } {
+            if unsafe { !(*candidate).woken_by_kill.load(Ordering::Relaxed) } {
                 // SAFETY: the candidate was removed from its run queue and is
                 // not running, so neither its stack nor its record is
                 // referenced, and no wait list can name it.
@@ -976,7 +1089,6 @@ pub fn schedule() {
                     reap(candidate);
                 }
                 crate::job::note_killed_thread();
-                popped = cpu.run_queue.lock_no_irq().pop_front();
                 continue;
             }
         }
@@ -990,14 +1102,30 @@ pub fn schedule() {
         if park {
             // SAFETY: as above. A thaw unparks it; a kill still takes it.
             unsafe { (*candidate).state.store(State::Parked as u8, Ordering::Relaxed) };
-            popped = cpu.run_queue.lock_no_irq().pop_front();
             continue;
         }
-        break Some(candidate);
-    };
 
-    let next = match next {
-        Some(thread) => thread,
+        eligible[count] = candidate;
+        count += 1;
+    }
+
+    // Prefer a job that is still inside its CPU-share window. If every
+    // candidate is over quota, the oldest one runs anyway: a lone job must not
+    // waste the CPU just because no neighbour exists to take the slice.
+    let now = crate::time::ticks();
+    let chosen = choose_candidate(now, &eligible, count);
+
+    {
+        let mut queue = cpu.run_queue.lock_no_irq();
+        for (index, &thread) in eligible.iter().enumerate().take(count) {
+            if Some(index) != chosen {
+                queue.push_back(thread as usize);
+            }
+        }
+    }
+
+    let next = match chosen {
+        Some(index) => eligible[index],
         None => idle,
     };
     if next.is_null() {

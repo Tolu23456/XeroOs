@@ -84,6 +84,34 @@ impl Limits {
 /// than the mount ceiling so at least two jobs always fit.
 pub const MAX_JOB_FS_BYTES: usize = 64 * 1024;
 
+/// Ring-3 thread records every live job is guaranteed.
+///
+/// A job below this floor may take a free ring-3 slot even when another job is
+/// near the global ceiling. A job at or above it may only take a slot that no
+/// other live job still needs to reach the floor. That is what stops one
+/// workload from spending the whole user pool and refusing a neighbour's
+/// spawn: the neighbour can always make progress up to its floor.
+pub const JOB_THREAD_FLOOR: usize = 2;
+
+/// Scheduler ticks in one CPU-share window (10 ms per tick).
+pub const JOB_CPU_WINDOW_TICKS: u64 = 20;
+
+/// Ticks one job may consume in a window while another job is runnable.
+///
+/// A lone job is still allowed to use the whole CPU: the scheduler only defers
+/// an over-quota candidate when it can find a candidate from another job. 14 of
+/// 20 ticks leaves the neighbour at least 30% of a CPU even when the offender
+/// has many spinning threads.
+pub const JOB_CPU_QUOTA_TICKS: u64 = 14;
+
+/// Live jobs, weakly held, for the ring-3 floor check.
+///
+/// The tree is not enough: two sibling subtrees of root each own their spawns,
+/// and a job can be alive only because its handle is open. `MAX_JOBS` bounds
+/// the list, and dead entries are pruned on every read, so it never accumulates
+/// across job churn.
+static JOBS: SpinLock<Vec<Weak<Job>>> = SpinLock::new(Vec::new());
+
 /// The tmpfs bytes charged to one job.
 ///
 /// A filesystem node holds an `Arc` of this object rather than the job itself,
@@ -145,6 +173,12 @@ pub struct Budget {
     /// Tmpfs bytes owned by this job's filesystem nodes.
     fs: Arc<FsQuota>,
     state: AtomicU8,
+    /// CPU ticks charged to this job since boot.
+    cpu_ticks: AtomicU64,
+    /// Global tick at which the current CPU-share window began.
+    cpu_window_start: AtomicU64,
+    /// Ticks this job has spent in the current window.
+    cpu_window_ticks: AtomicU64,
     /// Live thread records belonging to this job, as raw pointers.
     ///
     /// A kill walks this list to wake blocked members; a reaped thread removes
@@ -161,6 +195,9 @@ impl Budget {
             children: AtomicUsize::new(0),
             fs: Arc::new(FsQuota::new()),
             state: AtomicU8::new(State::Running as u8),
+            cpu_ticks: AtomicU64::new(0),
+            cpu_window_start: AtomicU64::new(0),
+            cpu_window_ticks: AtomicU64::new(0),
             members: SpinLock::new(Vec::new()),
         }
     }
@@ -168,6 +205,56 @@ impl Budget {
     /// The storage share this job's filesystem nodes charge.
     pub fn fs_quota(&self) -> Arc<FsQuota> {
         self.fs.clone()
+    }
+
+    /// Charge one scheduler tick of CPU time to this job.
+    ///
+    /// Called by the timer for the thread that was running when the tick
+    /// arrived. The window is refreshed lazily, so a job that sleeps for longer
+    /// than a window starts the next one with a full quota.
+    pub fn charge_cpu_tick(&self, now: u64) {
+        self.refresh_cpu_window(now);
+        self.cpu_window_ticks.fetch_add(1, Ordering::Relaxed);
+        self.cpu_ticks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether this job has spent its CPU share for the current window.
+    ///
+    /// A scheduler read also refreshes the window. That keeps a job that has
+    /// not run for a full window from being throttled by stale usage.
+    pub fn over_cpu_quota(&self, now: u64) -> bool {
+        self.refresh_cpu_window(now);
+        self.cpu_window_ticks.load(Ordering::Relaxed) >= JOB_CPU_QUOTA_TICKS
+    }
+
+    /// CPU ticks charged to this job since boot.
+    pub fn cpu_ticks(&self) -> u64 {
+        self.cpu_ticks.load(Ordering::Acquire)
+    }
+
+    fn refresh_cpu_window(&self, now: u64) {
+        let mut start = self.cpu_window_start.load(Ordering::Relaxed);
+        loop {
+            if now.wrapping_sub(start) < JOB_CPU_WINDOW_TICKS {
+                return;
+            }
+            match self.cpu_window_start.compare_exchange_weak(
+                start,
+                now,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    // A racing charge may land between the swap and this store;
+                    // it belongs to the new window, so clearing first would
+                    // lose it. Store after the swap and accept the small race:
+                    // the quota is a fairness bound, not an exact meter.
+                    self.cpu_window_ticks.store(0, Ordering::Relaxed);
+                    return;
+                }
+                Err(actual) => start = actual,
+            }
+        }
     }
 
     fn reserve(counter: &AtomicUsize, limit: usize) -> bool {
@@ -405,7 +492,7 @@ impl Job {
         let len = name.len().min(JOB_NAME_MAX);
         stored[..len].copy_from_slice(&name[..len]);
 
-        Some(Arc::new(Self {
+        let job = Arc::new(Self {
             id: NEXT_JOB.fetch_add(1, Ordering::Relaxed),
             name: stored,
             name_len: len,
@@ -416,7 +503,18 @@ impl Job {
             },
             parent_reservation,
             root,
-        }))
+        });
+
+        // Register weakly for the ring-3 floor check. `MAX_JOBS` bounds the
+        // list, and the prune keeps dead entries from accumulating.
+        let mut list = JOBS.lock();
+        list.retain(|entry| entry.strong_count() != 0);
+        if list.try_reserve(1).is_ok() {
+            list.push(Arc::downgrade(&job));
+        }
+        drop(list);
+
+        Some(job)
     }
 
     /// The job every boot-time domain starts in.
@@ -465,13 +563,15 @@ impl Job {
         // root's thread counter (only root's own domains are), so clamping to
         // "root threads left" would hand out a ceiling that shrinks as boot
         // probes retire and has nothing to do with the arena. Children of root
-        // are bounded by the global arena instead.
+        // are bounded by the per-job ring-3 share instead, which leaves the
+        // global headroom that every other job's floor depends on.
         let remaining = Limits {
             frames: self.remaining_frames(),
             threads: if self.root {
-                crate::thread::MAX_THREADS as usize
+                crate::thread::MAX_JOB_RING3_THREADS as usize
             } else {
                 self.remaining_threads()
+                    .min(crate::thread::MAX_JOB_RING3_THREADS as usize)
             },
             children: self.remaining_children(),
         };
@@ -630,6 +730,53 @@ pub fn note_killed_thread() {
 /// Threads stopped by a job kill since boot, for the monitor.
 pub fn killed_threads() -> usize {
     KILLED_THREADS.load(Ordering::Acquire)
+}
+
+static CPU_THROTTLES: AtomicUsize = AtomicUsize::new(0);
+
+/// Record that the scheduler deferred an over-quota job for another job.
+pub fn note_cpu_throttle() {
+    CPU_THROTTLES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Scheduler selections that preferred another job over an over-quota one.
+pub fn cpu_throttles() -> usize {
+    CPU_THROTTLES.load(Ordering::Acquire)
+}
+
+/// Whether a ring-3 spawn for `job` may take the next global thread slot.
+///
+/// `live` is the current arena count. The job's thread counter has already been
+/// charged for the pending thread, so `<= JOB_THREAD_FLOOR` means this spawn
+/// only brings the job up to its floor; such a job may always advance while a
+/// slot remains, and a neighbour cannot lock it out entirely. A job above the
+/// floor may only take a slot beyond the total deficit of every other live job,
+/// so it cannot spend the slots they still need to reach their own floor.
+pub fn ring3_room(job: &Arc<Job>, live: u64) -> bool {
+    if live >= crate::thread::USER_THREAD_LIMIT {
+        return false;
+    }
+    if job.budget.threads() <= JOB_THREAD_FLOOR {
+        return true;
+    }
+
+    let mut needed = 0usize;
+    let mut list = JOBS.lock();
+    list.retain(|entry| entry.strong_count() != 0);
+    for entry in list.iter() {
+        let Some(other) = entry.upgrade() else {
+            continue;
+        };
+        if Arc::as_ptr(&other) == Arc::as_ptr(job) {
+            continue;
+        }
+        let threads = other.budget.threads();
+        if threads < JOB_THREAD_FLOOR {
+            needed += JOB_THREAD_FLOOR - threads;
+        }
+    }
+    let free = crate::thread::USER_THREAD_LIMIT.saturating_sub(live) as usize;
+    free > needed
 }
 
 /// Deterministic checks that need no scheduler.
@@ -818,5 +965,66 @@ pub fn self_test() {
         assert!(churn.tree.list.lock().len() <= MAX_JOBS, "job: weak list bound");
     }
 
-    println!("    job    : ok");
+    // A ring-3 job's requested thread ceiling is clamped to the per-job share,
+    // which keeps a fixed headroom below the global user ceiling.
+    let capped = root
+        .child(
+            b"capped",
+            Limits {
+                frames: 8,
+                threads: usize::MAX,
+                children: 0,
+            },
+        )
+        .expect("job: capped admission");
+    assert_eq!(
+        capped.budget().limits().threads,
+        crate::thread::MAX_JOB_RING3_THREADS as usize,
+        "job: per-job ring-3 ceiling"
+    );
+
+    // CPU accounting: quota is spent in a window and refilled by time.
+    let cpu = capped.budget();
+    let now = 1_000_000;
+    for _ in 0..JOB_CPU_QUOTA_TICKS {
+        cpu.charge_cpu_tick(now);
+    }
+    assert_eq!(cpu.cpu_ticks(), JOB_CPU_QUOTA_TICKS, "job: cpu charged");
+    assert!(cpu.over_cpu_quota(now), "job: cpu quota not enforced");
+    assert!(
+        !cpu.over_cpu_quota(now + JOB_CPU_WINDOW_TICKS),
+        "job: cpu quota did not refill"
+    );
+
+    // Fairness floor: a job above the floor cannot take the last slot another
+    // below-floor job still needs; that job itself still can. The counter
+    // includes the pending thread, matching the admission call site.
+    for _ in 0..=JOB_THREAD_FLOOR {
+        assert!(capped.budget().reserve_thread(), "job: floor charge");
+    }
+    let waiting = root
+        .child(
+            b"waiting",
+            Limits {
+                frames: 8,
+                threads: 2,
+                children: 0,
+            },
+        )
+        .expect("job: waiting admission");
+    assert!(
+        !ring3_room(&capped, crate::thread::USER_THREAD_LIMIT - 1),
+        "job: full job took a neighbour's floor slot"
+    );
+    assert!(
+        ring3_room(&waiting, crate::thread::USER_THREAD_LIMIT - 1),
+        "job: below-floor job was refused"
+    );
+    drop(waiting);
+    drop(capped);
+
+    println!(
+        "    job    : ok (budgets, cpu share, floor, {} throttles)",
+        cpu_throttles()
+    );
 }

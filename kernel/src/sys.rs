@@ -3027,7 +3027,8 @@ pub extern "C" fn fs_supervisor(_arg: usize) -> ! {
     let start = crate::time::ticks();
     while !INIT_DONE.load(Ordering::Acquire) && !INIT_FAILED.load(Ordering::Acquire) {
         if crate::time::ticks().wrapping_sub(start) > 500 {
-            panic!("fs-supervisor: init did not finish");
+            println!("fs-supervisor: init did not finish");
+            fs_supervisor_halt()
         }
         crate::thread::yield_now();
     }
@@ -3071,6 +3072,21 @@ pub extern "C" fn fs_supervisor(_arg: usize) -> ! {
         }
         crate::thread::yield_now();
     }
+
+    // A neighbour job that has not spawned yet. The bomb must leave it the
+    // floor of two slots instead of spending the whole user pool; the
+    // non-reserved spawn below proves that from the same path ring 3 uses.
+    let Some(neighbor_job) = job.child(
+        b"fs-neighbor",
+        crate::job::Limits {
+            frames: 256,
+            threads: 2,
+            children: 0,
+        },
+    ) else {
+        println!("fs-supervisor: neighbour job refused");
+        fs_supervisor_halt()
+    };
 
     // F1 regression probe. A ring-3 job holds every user-admissible thread
     // slot with children that never exit; the kernel must still start a
@@ -3124,7 +3140,7 @@ pub extern "C" fn fs_supervisor(_arg: usize) -> ! {
     // boot probe can retire between that refusal and this read, so allow the
     // single-slot drift instead of depending on exact timing.
     let live_now = crate::thread::live_count();
-    if live_now + 1 < crate::thread::USER_THREAD_LIMIT {
+    if live_now + crate::job::JOB_THREAD_FLOOR as u64 + 1 < crate::thread::USER_THREAD_LIMIT {
         println!(
             "fs-supervisor: user ceiling not reached ({}, want {})",
             live_now,
@@ -3132,6 +3148,42 @@ pub extern "C" fn fs_supervisor(_arg: usize) -> ! {
         );
         fs_supervisor_halt()
     }
+
+    // The bomb's children spin. Let them run for two CPU-share windows, then
+    // require the scheduler to have deferred their job for this one. A plain
+    // round-robin scheduler would report zero throttles even while a single
+    // job owned almost every thread.
+    let window = crate::time::ticks();
+    while crate::time::ticks().wrapping_sub(window)
+        < 2 * crate::job::JOB_CPU_WINDOW_TICKS
+    {
+        crate::thread::yield_now();
+    }
+    let throttles = crate::job::cpu_throttles();
+    if throttles == 0 {
+        println!("cpu-share: FAIL (no job deferred)");
+        fs_supervisor_halt()
+    }
+    println!("cpu-share: ok ({} throttles)", throttles);
+
+    // The bomb was refused at the ceiling while this neighbour had no thread.
+    // A normal ring-3 spawn must still be admitted for it, proving the floor is
+    // enforced where the refusal happened, not by refusing the neighbour.
+    match spawn_elf_fds(FSTHREADBOMB_IMAGE, neighbor_job.clone(), &[], &Args::new()) {
+        Ok(neighbor) => {
+            println!(
+                "thread-floor: ok (neighbour spawned at {} live)",
+                crate::thread::live_count()
+            );
+            neighbor_job.kill();
+            domain.close_cap(neighbor);
+        }
+        Err(_) => {
+            println!("thread-floor: FAIL (neighbour refused)");
+            fs_supervisor_halt()
+        }
+    }
+    drop(neighbor_job);
 
     // One more service spawn while the user ceiling is held. This is the same
     // server image in a job the supervisor owns, so it can be stopped as soon

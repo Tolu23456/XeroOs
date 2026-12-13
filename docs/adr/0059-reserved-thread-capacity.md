@@ -3,8 +3,8 @@
 - **Status:** accepted and implemented (owner decision, 2026-12-13)
 - **Context:** M9/M10 scheduling, T6 filesystem server, F1 in
   [`../PENTEST-2026-12-13.md`](../PENTEST-2026-12-13.md)
-- **Leaves open:** CPU-time fairness between jobs, and a per-job thread quota
-  for jobs that never call `SYS_JOB_CREATE`
+- **Leaves open:** the per-job CPU share and ring-3 floor, now recorded in
+  [`0060-job-cpu-share-and-thread-floor.md`](0060-job-cpu-share-and-thread-floor.md)
 
 ## Problem
 
@@ -99,10 +99,9 @@ rather than claimed fixed.
 
 - The reserved band is eight threads. A kernel service that needs more than
   that at once would need a new decision.
-- Per-job fairness below the ceiling is four slots (root ceiling 36 vs user
-  ceiling 40). A job that creates its own child jobs is bounded only by the
-  global user ceiling, not by a fair per-job share.
-- There is no CPU-time quota. A ring-3 job that starts many runnable children
-  can still slow the system; the scheduler preempts, but does not account.
-- `thread::spawn` remains an infallible boot-phase assertion. The reachable
-  post-boot spawn paths are the ones changed here.
+- This ADR fixes admission, not sharing. The per-job CPU quota and the
+  ring-3 thread floor that make one job leave room for another are recorded in
+  [`0060-job-cpu-share-and-thread-floor.md`](0060-job-cpu-share-and-thread-floor.md).
+- `thread::spawn` is still an infallible boot convenience for threads created
+  before the scheduler exposes the machine to ring 3. A late boot probe now
+  reports a refusal and is skipped instead of panicking.
