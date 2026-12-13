@@ -22,3 +22,7 @@ path = "src/bin/fsclient.rs"
 [[bin]]
 name = "fsthreadbomb"
 path = "src/bin/fsthreadbomb.rs"
+
+[[bin]]
+name = "fsreader"
+path = "src/bin/fsreader.rs"

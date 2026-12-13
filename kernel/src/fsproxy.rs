@@ -5,12 +5,14 @@
 //! shared-ring channel to a ring-3 filesystem server. The application maps
 //! neither ring; the server maps only the rights the kernel sends it.
 //!
-//! One request is in flight per attachment. The attachment lock serializes
-//! requests, so the request ID and the two rings stay unambiguous without a
-//! second flow-control protocol. The authority boundary is the same as F1:
-//! the kernel validates the handle, rights, lineage, epoch, and bounds before
-//! it publishes a request, and validates the reply before it installs a handle
-//! or copies bytes back to the caller.
+//! Each mount can carry up to eight attachments and each attachment can have
+//! up to eight requests in flight, one per ring slot. A single mount-wide
+//! drainer receives reply notifications and records completion in the owning
+//! slot; other waiters spin on their slot until their own request ID arrives.
+//! The authority boundary is the same as F1: the kernel validates the handle,
+//! rights, lineage, epoch, and bounds before it publishes a request, and
+//! validates the reply before it installs a handle or copies bytes back to the
+//! caller.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -34,6 +36,9 @@ pub const ESTALE: u64 = u64::MAX - 9;
 pub const RING_PAGES: usize = 9;
 /// Ring slots, and therefore the per-attachment request credit count.
 pub const RING_SLOTS: usize = 8;
+/// Live attachments a mount may have at once. Matches the server's attachment
+/// table, so the server can never be asked to map a ninth ring pair.
+const MAX_ATTACHMENTS: usize = 8;
 /// Bit `n` set means slot `n` holds a credit.
 const ALL_CREDITS: u64 = (1 << RING_SLOTS) - 1;
 
@@ -84,8 +89,11 @@ pub const HEADER_BYTES: usize = 64;
 pub const MAX_INLINE: usize = SLOT_BYTES - HEADER_BYTES;
 /// Wire protocol version this kernel speaks.
 pub const PROTOCOL_VERSION: u16 = 2;
-/// Largest I/O a single proxy request carries, matching the tmpfs syscall cap.
-pub const MAX_IO: usize = 1024;
+/// Largest I/O a single proxy request carries. This is the whole inline slot
+/// after the fixed header, not a kernel bounce-buffer size: proxy reads copy
+/// straight from the reply slot to user memory and writes copy straight from
+/// user memory into the request slot.
+pub const MAX_IO: usize = MAX_INLINE;
 /// Bound on simultaneously published mounts.
 const MAX_MOUNTS: usize = 16;
 /// Bound on attachment IDs.
@@ -182,8 +190,16 @@ pub struct Mount {
     id: u64,
     manager_domain: u64,
     state: SpinLock<MountState>,
-    /// Serializes handshakes and requests on the single control endpoint.
+    /// Serializes attach and restart handshakes on the mount.
     busy: AtomicBool,
+    /// Only one thread may receive from `control_out` at a time. A waiter that
+    /// holds this drains one notification, routes it to its slot, and releases
+    /// it; every other waiter spins on its own slot.
+    draining: AtomicBool,
+    /// Live attachments, weak so a dead client's proxy is not kept alive by
+    /// the mount. A reply may name any attachment on this mount, so the
+    /// drainer must be able to route a notification to a sibling's slot.
+    attachments: SpinLock<Vec<alloc::sync::Weak<Attachment>>>,
 }
 
 impl Mount {
@@ -213,23 +229,58 @@ impl Mount {
     }
 
     fn begin(&self, deadline: u64) -> Result<(), u64> {
-        loop {
-            if self
-                .busy
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Ok(());
-            }
-            if expired(deadline) {
-                return Err(ETIMEDOUT);
-            }
-            crate::thread::yield_now();
-        }
+        wait_flag(&self.busy, deadline)
     }
 
     fn end(&self) {
         self.busy.store(false, Ordering::Release);
+    }
+
+    fn drain_begin(&self, deadline: u64) -> Result<(), u64> {
+        wait_flag(&self.draining, deadline)
+    }
+
+    fn drain_end(&self) {
+        self.draining.store(false, Ordering::Release);
+    }
+
+    fn register_attachment(&self, attachment: &Arc<Attachment>) {
+        let mut attachments = self.attachments.lock();
+        attachments.retain(|entry| entry.strong_count() != 0);
+        attachments.push(Arc::downgrade(attachment));
+    }
+
+    fn find_attachment(&self, id: u64) -> Option<Arc<Attachment>> {
+        self.attachments
+            .lock()
+            .iter()
+            .filter_map(alloc::sync::Weak::upgrade)
+            .find(|attachment| attachment.id == id)
+    }
+
+    fn attachment_count(&self) -> usize {
+        self.attachments
+            .lock()
+            .iter()
+            .filter(|attachment| attachment.strong_count() != 0)
+            .count()
+    }
+}
+
+/// Park on a boolean flag until it is free or the deadline expires. Used for
+/// the mount handshake lock and the single reply drainer.
+fn wait_flag(flag: &AtomicBool, deadline: u64) -> Result<(), u64> {
+    loop {
+        if flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if expired(deadline) {
+            return Err(ETIMEDOUT);
+        }
+        crate::thread::yield_now();
     }
 }
 
@@ -239,6 +290,30 @@ static MOUNTS: SpinLock<Vec<Arc<Mount>>> = SpinLock::new(Vec::new());
 
 fn expired(deadline: u64) -> bool {
     deadline != 0 && crate::time::ticks().wrapping_sub(deadline) < (1u64 << 63)
+}
+
+/// Per-slot completion state. `pending` is the request ID published in that
+/// slot, `done` is the request ID whose reply the drainer has already recorded,
+/// and `untracked` marks a fire-and-forget request (a dropped `File`'s close)
+/// whose credit the drainer must reclaim because no thread waits for it.
+struct Slot {
+    pending: AtomicU64,
+    done: AtomicU64,
+    untracked: AtomicBool,
+}
+
+const FREE_SLOT: Slot = Slot {
+    pending: AtomicU64::new(0),
+    done: AtomicU64::new(0),
+    untracked: AtomicBool::new(false),
+};
+
+impl Slot {
+    fn reset(&self) {
+        self.pending.store(0, Ordering::Release);
+        self.done.store(0, Ordering::Release);
+        self.untracked.store(false, Ordering::Release);
+    }
 }
 
 /// A per-client ring attachment.
@@ -252,41 +327,17 @@ pub struct Attachment {
     reply_cap: Cap,
     lifetime_cap: Cap,
     next_request: AtomicU64,
-    busy: AtomicBool,
     closed: AtomicBool,
     /// One credit per ring slot. A request must hold one before it writes a
-    /// slot, so at most `RING_SLOTS` requests can be published even if the
-    /// serialization policy above ever changes.
+    /// slot, so at most `RING_SLOTS` requests can be published at once.
     credits: Credits,
+    slots: [Slot; RING_SLOTS],
 }
 
 impl Attachment {
     #[allow(dead_code)]
     pub fn id(&self) -> u64 {
         self.id
-    }
-
-    fn begin(&self, deadline: u64) -> Result<(), u64> {
-        loop {
-            if self.closed.load(Ordering::Acquire) {
-                return Err(EACCES);
-            }
-            if self
-                .busy
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Ok(());
-            }
-            if expired(deadline) {
-                return Err(ETIMEDOUT);
-            }
-            crate::thread::yield_now();
-        }
-    }
-
-    fn end(&self) {
-        self.busy.store(false, Ordering::Release);
     }
 
     /// Take one ring slot. Non-blocking: a caller that finds no credit is
@@ -298,18 +349,35 @@ impl Attachment {
     fn release_credit(&self, slot: usize) {
         self.credits.release(slot);
     }
+
+    fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for Attachment {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
-        // The server's mappings share these lineages; revoking them prunes the
-        // server side as well as any stale kernel mapping.
-        self.request_cap.revoke();
-        self.reply_cap.revoke();
-        self.lifetime_cap.revoke();
-        // A detach is only a hint: the revocation above is the authority
-        // boundary. Never block in a drop path.
+        // A queued request or a fire-and-forget close still needs a valid server
+        // mapping. If anything is outstanding, leave the rings mapped and let
+        // the server finish the queue, then unmap them itself when it handles
+        // the detach below. Revoking here would pull the page out from under a
+        // server that has not consumed the record yet (a user-mode page fault
+        // in the server, not an authority check).
+        let outstanding = self
+            .slots
+            .iter()
+            .any(|slot| slot.pending.load(Ordering::Acquire) != 0);
+        if !outstanding {
+            // The server's mappings share these lineages; revoking them prunes
+            // the server side as well as any stale kernel mapping.
+            self.request_cap.revoke();
+            self.reply_cap.revoke();
+            self.lifetime_cap.revoke();
+        }
+        // A detach is only a hint: when the lineages were not revoked above,
+        // the server's own unmap on detach releases the mappings. Never block
+        // in a drop path.
         let control = self.mount.control_in();
         if let Some(endpoint) = control.endpoint() {
             let message = Message::new([TAG_DETACH, self.id, 0, self.epoch]);
@@ -514,8 +582,52 @@ fn map_wire_error(status: i32) -> u64 {
     }
 }
 
+/// Validate the reply in `slot` and record its request ID as complete. Returns
+/// true when the notification names a live slot on `mount`; false means the
+/// message was stale and is only worth draining.
+fn route_reply(mount: &Arc<Mount>, message: &Message) -> bool {
+    if message.words[0] != TAG_REPLY || message.cap.is_some() {
+        return false;
+    }
+    let id = message.words[1];
+    let request_id = message.words[2];
+    if request_id == 0 {
+        return false;
+    }
+    let Some(attachment) = mount.find_attachment(id) else {
+        return false;
+    };
+    // A reply from another epoch belongs to a dead mount generation.
+    if message.words[3] != attachment.epoch {
+        return false;
+    }
+    for slot in 0..RING_SLOTS {
+        let state = &attachment.slots[slot];
+        if state.pending.load(Ordering::Acquire) != request_id {
+            continue;
+        }
+        if state.untracked.load(Ordering::Acquire) {
+            // A dropped `File` published this close without a waiter. Reclaim
+            // its slot now that the server has answered.
+            state.reset();
+            attachment.release_credit(slot);
+            return true;
+        }
+        // The waiter revalidates magic, kind, epoch, slot, and request ID in
+        // `rpc_inner`; recording completion only awakens it.
+        state.done.store(request_id, Ordering::Release);
+        return true;
+    }
+    false
+}
+
 /// Run one request through the shared rings. The caller has already checked
 /// the handle, rights, lineage, and epoch.
+///
+/// `user_data` is a validated user write source; `user_out` is a validated user
+/// read destination. When present they replace the kernel `data`/`out` slices,
+/// so a proxy transfer copies directly between a ring slot and user memory.
+#[allow(clippy::too_many_arguments)]
 fn rpc(
     attachment: &Attachment,
     proxy_epoch: u64,
@@ -525,7 +637,9 @@ fn rpc(
     arg1: u64,
     path: &[u8],
     data: &[u8],
+    user_data: Option<(usize, usize)>,
     out: &mut [u8],
+    user_out: Option<(usize, usize)>,
     deadline: u64,
 ) -> Result<Reply, u64> {
     if attachment.epoch != proxy_epoch || attachment.mount.epoch() != proxy_epoch {
@@ -534,20 +648,25 @@ fn rpc(
     if attachment.mount.server_dead() {
         return Err(EIO);
     }
-    if path.len() > PATH_MAX || path.len() + data.len() > MAX_INLINE {
+    if attachment.closed() {
+        return Err(EACCES);
+    }
+    let data_len = user_data.map(|(_, len)| len).unwrap_or(data.len());
+    if path.len() > PATH_MAX || path.len() + data_len > MAX_INLINE {
         return Err(EINVAL);
     }
-    attachment.begin(deadline)?;
-    let outcome = attachment
-        .take_credit()
-        .and_then(|slot| {
-            let result = rpc_inner(
-                attachment, slot, op, token, arg0, arg1, path, data, out, deadline,
-            );
-            attachment.release_credit(slot);
-            result
-        });
-    attachment.end();
+    let slot = attachment.take_credit()?;
+    let outcome = rpc_inner(
+        attachment, slot, op, token, arg0, arg1, path, data, user_data, out, user_out, deadline,
+    );
+    if outcome.is_err() {
+        // On timeout or kill the reply may still arrive. Clearing the pending
+        // ID makes it a stale notification instead of a result for whichever
+        // request reuses the slot next; reply matching is by request ID, never
+        // by slot index alone.
+        attachment.slots[slot].reset();
+    }
+    attachment.release_credit(slot);
     outcome
 }
 
@@ -561,12 +680,17 @@ fn rpc_inner(
     arg1: u64,
     path: &[u8],
     data: &[u8],
+    user_data: Option<(usize, usize)>,
     out: &mut [u8],
+    user_out: Option<(usize, usize)>,
     deadline: u64,
 ) -> Result<Reply, u64> {
+    let data_len = user_data.map(|(_, len)| len).unwrap_or(data.len());
     let request_id = attachment.next_request.fetch_add(1, Ordering::Relaxed) + 1;
     let base = slot_ptr(&attachment.request, slot + 1);
-    let payload = path.len() + data.len();
+    let payload = path.len() + data_len;
+    let state = &attachment.slots[slot];
+    state.reset();
     write_request_header(
         base,
         0,
@@ -584,13 +708,30 @@ fn rpc_inner(
     // path plus data inside one slot after the fixed header.
     unsafe {
         core::ptr::copy_nonoverlapping(path.as_ptr(), base.add(HEADER_BYTES), path.len());
-        core::ptr::copy_nonoverlapping(
-            data.as_ptr(),
-            base.add(HEADER_BYTES + path.len()),
-            data.len(),
-        );
+    }
+    if let Some((source, len)) = user_data {
+        // SAFETY: `base.add(HEADER_BYTES + path.len())` is a kernel mapping of
+        // the remaining slot bytes, and `copy_from_user` validates the whole
+        // user range before it copies into that slice.
+        let slot_data = unsafe {
+            core::slice::from_raw_parts_mut(base.add(HEADER_BYTES + path.len()), len)
+        };
+        crate::user::copy_from_user(source, len, slot_data)?;
+    } else {
+        // SAFETY: the request object has 4096-byte slots and the bounds above
+        // keep path plus data inside one slot after the fixed header.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                base.add(HEADER_BYTES + path.len()),
+                data.len(),
+            );
+        }
     }
     fence(Ordering::Release);
+    // Publish the request ID before the notification so a drainer that sees the
+    // notification can always find the owning slot.
+    state.pending.store(request_id, Ordering::Release);
 
     let control = attachment.mount.control_in();
     let endpoint = control.endpoint().ok_or(EIO)?;
@@ -600,18 +741,36 @@ fn rpc_inner(
         deadline,
     )?;
 
-    let expected = [TAG_REPLY, attachment.id, request_id, attachment.epoch];
     let replies = attachment.mount.control_out();
     let reply_endpoint = replies.endpoint().ok_or(EIO)?;
     loop {
-        let message = ipc::recv(reply_endpoint, deadline)?;
-        if message.words == expected {
+        if state.done.load(Ordering::Acquire) == request_id {
             break;
         }
-        // A stale detach or a reply for another serialized request is not an
-        // authority grant; drop it and keep waiting for this request ID. A
-        // reply to a killed client's request is the expected case here.
-        println!("    fsproxy: stale reply drained");
+        if expired(deadline) {
+            return Err(ETIMEDOUT);
+        }
+        // Exactly one thread receives from the mount's reply endpoint. It may
+        // route a sibling attachment's reply; other waiters keep spinning on
+        // their own slot.
+        match attachment.mount.drain_begin(deadline) {
+            Ok(()) => {
+                let received = ipc::recv(reply_endpoint, deadline);
+                attachment.mount.drain_end();
+                match received {
+                    Ok(message) => {
+                        if !route_reply(&attachment.mount, &message) {
+                            // A late reply to a killed client, or a reply for a
+                            // request that already timed out. It is not an
+                            // authority grant and cannot complete this request.
+                            println!("    fsproxy: stale reply drained");
+                        }
+                    }
+                    Err(code) => return Err(code),
+                }
+            }
+            Err(code) => return Err(code),
+        }
     }
     fence(Ordering::Acquire);
 
@@ -623,6 +782,14 @@ fn rpc_inner(
         || get_u64(reply, 16) != attachment.epoch
         || get_u64(reply, 24) != request_id
     {
+        println!(
+            "    fsproxy: bad reply magic={:#x} slot={} req={} want_slot={} want_req={}",
+            get_u32(reply, 0),
+            get_u32(reply, 8),
+            get_u64(reply, 24),
+            slot,
+            request_id,
+        );
         return Err(EIO);
     }
     let payload_len = get_u32(reply, 56) as usize;
@@ -630,14 +797,31 @@ fn rpc_inner(
         return Err(EIO);
     }
     let status = get_u32(reply, 12) as i32;
-    let copy = payload_len.min(out.len());
-    if copy != 0 {
-        // SAFETY: the reply header was validated and `payload_len` is bounded
-        // by one slot; `copy` is bounded by both the slot and the caller buffer.
-        unsafe {
-            core::ptr::copy_nonoverlapping(reply.add(HEADER_BYTES), out.as_mut_ptr(), copy);
+    let copy = if let Some((dest, len)) = user_out {
+        let copied = payload_len.min(len);
+        if copied != 0 {
+            // SAFETY: the reply header was validated and `payload_len` is
+            // bounded by one slot. `copy_to_user` validates the destination
+            // range and is the only copy between the ring and user memory.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(reply.add(HEADER_BYTES), copied)
+            };
+            crate::user::copy_to_user(dest, bytes)?;
         }
-    }
+        copied
+    } else {
+        let copied = payload_len.min(out.len());
+        if copied != 0 {
+            // SAFETY: the reply header was validated and `payload_len` is
+            // bounded by one slot; `copied` is bounded by both the slot and the
+            // caller buffer.
+            unsafe {
+                core::ptr::copy_nonoverlapping(reply.add(HEADER_BYTES), out.as_mut_ptr(), copied);
+            }
+        }
+        copied
+    };
+    state.reset();
     Ok(Reply {
         status,
         arg0: get_u64(reply, 40),
@@ -689,6 +873,29 @@ fn recv_until(
         if message.words[0] == tag && (id == 0 || message.words[1] == id) {
             return Ok(message);
         }
+    }
+}
+
+/// Receive one control record on a mount that may have sibling attachments in
+/// flight. Reply notifications for those attachments are routed to their slots
+/// instead of being discarded, and the mount-wide drainer lock keeps exactly
+/// one thread on `control_out` even while an attach handshake runs.
+fn recv_control(
+    mount: &Arc<Mount>,
+    endpoint: &Endpoint,
+    tag: u64,
+    id: u64,
+    deadline: u64,
+) -> Result<Message, u64> {
+    loop {
+        mount.drain_begin(deadline)?;
+        let received = ipc::recv(endpoint, deadline);
+        mount.drain_end();
+        let message = received?;
+        if message.words[0] == tag && (id == 0 || message.words[1] == id) {
+            return Ok(message);
+        }
+        let _ = route_reply(mount, &message);
     }
 }
 
@@ -786,6 +993,8 @@ pub fn create_mount(
             control_out_cap,
         }),
         busy: AtomicBool::new(false),
+        draining: AtomicBool::new(false),
+        attachments: SpinLock::new(Vec::new()),
     });
     MOUNTS.lock().push(mount.clone());
     Ok(Arc::new(Dir::server_proxy_root(mount, epoch, root_token)))
@@ -878,6 +1087,12 @@ pub fn attach(
         if attachment_id >= MAX_ATTACHMENT_ID {
             return Err(ENOMEM);
         }
+        // The server has a fixed eight-entry attachment table. Refuse here,
+        // while the mount handshake lock is held, so a ninth attach can never
+        // make the shared server fail and take its live siblings with it.
+        if mount.attachment_count() >= MAX_ATTACHMENTS {
+            return Err(ENOMEM);
+        }
         let request = Arc::new(MemoryObject::new(RING_PAGES, domain).ok_or(ENOMEM)?);
         let reply = Arc::new(MemoryObject::new(RING_PAGES, domain).ok_or(ENOMEM)?);
         let request_object = Object::try_arc(|| Object::Memory(request.clone())).ok_or(ENOMEM)?;
@@ -935,7 +1150,13 @@ pub fn attach(
         )?;
         let reply_endpoint = mount.control_out();
         let reply_endpoint = reply_endpoint.endpoint().ok_or(EIO)?;
-        let ready = recv_until(reply_endpoint, TAG_ATTACH_READY, attachment_id, deadline)?;
+        let ready = recv_control(
+            &mount,
+            reply_endpoint,
+            TAG_ATTACH_READY,
+            attachment_id,
+            deadline,
+        )?;
         if ready.words[2] != mount.id || ready.words[3] != proxy.epoch || ready.cap.is_some() {
             return Err(EIO);
         }
@@ -949,10 +1170,11 @@ pub fn attach(
             reply_cap,
             lifetime_cap,
             next_request: AtomicU64::new(0),
-            busy: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             credits: Credits::new(),
+            slots: [FREE_SLOT; RING_SLOTS],
         });
+        mount.register_attachment(&attachment);
         Ok(Arc::new(Dir::server_proxy_attached(
             mount.clone(),
             proxy.epoch,
@@ -1000,7 +1222,9 @@ pub fn open(
         0,
         path,
         &[],
+        None,
         &mut [],
+        None,
         deadline(),
     )?;
     if reply.status != 0 {
@@ -1030,12 +1254,19 @@ pub fn open(
     }
 }
 
-/// Read from a proxy file into a kernel buffer. The caller validates the user
-/// destination before this runs and copies afterwards.
-pub fn read(file: &File, proxy: &ServerProxy, out: &mut [u8]) -> Result<usize, u64> {
+/// Read from a proxy file straight into a validated user destination. The
+/// caller checks the range before this runs; the copy here is the only one
+/// between the reply slot and user memory.
+pub fn read(
+    file: &File,
+    proxy: &ServerProxy,
+    dest: usize,
+    len: usize,
+) -> Result<usize, u64> {
+    if len > MAX_IO {
+        return Err(EINVAL);
+    }
     let attachment = check_proxy(proxy, file.authority())?;
-    let mut buffer = [0u8; MAX_IO];
-    let len = out.len().min(buffer.len());
     let reply = rpc(
         &attachment,
         proxy.epoch,
@@ -1045,26 +1276,33 @@ pub fn read(file: &File, proxy: &ServerProxy, out: &mut [u8]) -> Result<usize, u
         0,
         &[],
         &[],
-        &mut buffer[..len],
+        None,
+        &mut [],
+        Some((dest, len)),
         deadline(),
     )?;
     if reply.status != 0 {
         return Err(map_wire_error(reply.status));
     }
     let count = reply.arg0 as usize;
-    if count > reply.payload || count > out.len() {
+    if count > reply.payload || count > len {
         return Err(EIO);
     }
-    out[..count].copy_from_slice(&buffer[..count]);
     Ok(count)
 }
 
-/// Write through a proxy file.
-pub fn write(file: &File, proxy: &ServerProxy, data: &[u8]) -> Result<usize, u64> {
-    let attachment = check_proxy(proxy, file.authority())?;
-    if data.len() > MAX_IO {
+/// Write through a proxy file directly from a validated user source. The copy
+/// here is the only one between user memory and the request slot.
+pub fn write(
+    file: &File,
+    proxy: &ServerProxy,
+    source: usize,
+    len: usize,
+) -> Result<usize, u64> {
+    if len > MAX_IO {
         return Err(EINVAL);
     }
+    let attachment = check_proxy(proxy, file.authority())?;
     let reply = rpc(
         &attachment,
         proxy.epoch,
@@ -1073,14 +1311,71 @@ pub fn write(file: &File, proxy: &ServerProxy, data: &[u8]) -> Result<usize, u64
         0,
         0,
         &[],
-        data,
+        &[],
+        Some((source, len)),
         &mut [],
+        None,
         deadline(),
     )?;
     if reply.status != 0 {
         return Err(map_wire_error(reply.status));
     }
     Ok(reply.arg0 as usize)
+}
+
+/// Publish `OP_CLOSE` for a dropped server-backed `File`, best effort.
+///
+/// This never waits for a reply and never takes the mount handshake lock. The
+/// close consumes one ring credit and records its request as untracked; the
+/// next request's drainer reclaims the slot when the server answers. If no
+/// credit is free the descriptor is left for attachment teardown, exactly as a
+/// dropped `File` behaved before this path existed.
+pub fn close_dropped(proxy: &ServerProxy) {
+    let Some(attachment) = &proxy.attachment else {
+        return;
+    };
+    if attachment.closed() || attachment.epoch != proxy.epoch {
+        return;
+    }
+    let Ok(slot) = attachment.take_credit() else {
+        return;
+    };
+    let request_id = attachment.next_request.fetch_add(1, Ordering::Relaxed) + 1;
+    let base = slot_ptr(&attachment.request, slot + 1);
+    write_request_header(
+        base,
+        0,
+        OP_CLOSE,
+        slot as u32,
+        attachment.epoch,
+        request_id,
+        proxy.token,
+        0,
+        0,
+        0,
+        0,
+    );
+    fence(Ordering::Release);
+    let state = &attachment.slots[slot];
+    state.reset();
+    state.untracked.store(true, Ordering::Release);
+    state.pending.store(request_id, Ordering::Release);
+
+    let control = attachment.mount.control_in();
+    let Some(endpoint) = control.endpoint() else {
+        state.reset();
+        attachment.release_credit(slot);
+        return;
+    };
+    if ipc::try_send(
+        endpoint,
+        Message::new([TAG_REQUEST, attachment.id, request_id, attachment.epoch]),
+    )
+    .is_err()
+    {
+        state.reset();
+        attachment.release_credit(slot);
+    }
 }
 
 /// Seek a proxy file.
@@ -1095,7 +1390,9 @@ pub fn seek(file: &File, proxy: &ServerProxy, offset: i64, whence: u8) -> Result
         whence as u64,
         &[],
         &[],
+        None,
         &mut [],
+        None,
         deadline(),
     )?;
     if reply.status != 0 {
@@ -1127,7 +1424,9 @@ pub fn create(
         0,
         name,
         &[],
+        None,
         &mut [],
+        None,
         deadline(),
     )?;
     if reply.status != 0 {
@@ -1160,7 +1459,9 @@ pub fn unlink(dir: &Arc<Dir>, proxy: &ServerProxy, name: &[u8]) -> Result<(), u6
         0,
         name,
         &[],
+        None,
         &mut [],
+        None,
         deadline(),
     )?;
     if reply.status != 0 {

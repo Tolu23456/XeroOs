@@ -60,6 +60,7 @@ fn main() {
     copy_user_elf(&manifest, &out, "XERO_FSSUPERVISOR_ELF", "fssupervisor.elf");
     copy_user_elf(&manifest, &out, "XERO_FSCLIENT_ELF", "fsclient.elf");
     copy_user_elf(&manifest, &out, "XERO_FSTHREADBOMB_ELF", "fsthreadbomb.elf");
+    copy_user_elf(&manifest, &out, "XERO_FSREADER_ELF", "fsreader.elf");
 
     for name in [
         "init",

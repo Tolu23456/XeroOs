@@ -58,13 +58,15 @@ one-way shared `MemoryObject`s:
 2. a request ring and a reply ring, each transferred with `SYS_SEND_CAP` and
    mapped read-only for its consumer.
 
-The current server implementation supports one attachment per mount. Its
-request/reply rings have eight slots, and each published request takes one of
-eight non-blocking credits; a full ring is refused rather than queued without a
-bound. The kernel serializes one request in flight per attachment even though
-the credit bound allows more, and it drains a reply whose request ID is not the
-one it is waiting for. That drain is how a late reply to a killed client is
-observed rather than mis-delivered.
+The current server implementation supports up to eight simultaneous
+attachments per mount, each with its own request/reply ring pair. Each ring has
+eight slots, and each published request takes one of eight non-blocking
+credits; a full ring is refused rather than queued without a bound. Up to eight
+requests may be in flight per attachment, one per slot. A single mount-wide
+drainer receives reply notifications and routes each to the owning attachment
+and slot by request ID, so no notification can complete a different request.
+The drain also handles a late reply to a killed client instead of
+mis-delivering it.
 
 The existing endpoint is a bounded queue of eight messages, each containing four
 `u64` words. It is the right control and wakeup primitive, but not a file-data
@@ -80,18 +82,25 @@ filesystem syscalls; the kernel proxy validates rights, produces requests, and
 consumes replies. In the ring protocol below, "client" means that kernel proxy
 unless the text explicitly says application. The application maps neither ring.
 
-A notification contains four little-endian words:
+A four-word control record names its role and the affected attachment. The
+request, reply, and detach records use:
 
 ```text
-word 0: ring direction (0=request available, 1=reply available, 2=cancel)
-word 1: slot index
-word 2: request_id low 64 bits
-word 3: epoch low 64 bits
+word 0: tag   (0x5251 request, 0x5250 reply, 0x4454 detach)
+word 1: attachment ID
+word 2: request ID
+word 3: mount epoch
 ```
 
-The full identifiers in the slot are authoritative; the notification is only a
-wake hint and may be coalesced. The consumer must scan the indicated ring after
-a wake, and a server may send one notification for several completed slots.
+The mount/attach handshake records use the same four-word message shape but put
+the mount ID, token/flags, or protocol version in those positions.
+
+The full identifiers in the slot are authoritative; the notification is a wake
+hint. The server locates the slot by scanning the attachment's eight request
+headers for the notification's request ID and epoch, rather than trusting a
+slot index in the notification. A notification whose request ID is no longer in
+any slot is dropped without a reply. The implementation sends one notification
+per request and per reply; it does not currently coalesce.
 
 ### Shared-memory layout and bounds
 
@@ -104,16 +113,14 @@ object is produced by the server and mapped read-only by the kernel proxy.
 Total ring storage is 18 pages (72 KiB) per attachment, charged to the caller's
 job. The application maps neither object.
 
-Each control page contains that ring's little-endian producer and consumer
-cursors, a negotiated slot count, and the mount epoch. Cursors use monotonic
-sequence numbers, not wrapping slot indexes, so full and empty are
-unambiguous. Producer ownership is single-writer per object: the kernel proxy
-alone produces requests and the server alone produces replies. A release-store
-of the complete slot precedes the cursor update; the consumer acquire-loads
-the cursor before reading the slot. Slots and fields are naturally 8-byte
-aligned. There are no pointers in the wire format. A future negotiation may
-choose more slots, but it must not exceed 64 slots or 256 KiB of slot space per
-object without a new protocol version.
+The implementation reserves the control page but does not yet publish producer
+and consumer cursors in it. Slot ownership is tracked by kernel-side non-blocking
+credits, the producer writes the request ID into the slot header before sending
+the notification, and the server finds the slot by scanning for that ID. The
+consumer reads the request ID from the slot before using its payload. This is
+the same single-writer-per-object rule; a future negotiated-cursor version must
+keep the slot header authoritative and may not exceed 64 slots or 256 KiB of
+slot space per object without a new protocol version.
 
 ### 64-byte request/reply header
 
@@ -127,7 +134,7 @@ payload.
 | 4 | 2 | protocol version, currently `2` |
 | 6 | 1 | kind: `0` request, `1` reply |
 | 7 | 1 | operation code |
-| 8 | 4 | flags |
+| 8 | 4 | flags / request slot index |
 | 12 | 4 | status: zero in a request; signed status in a reply |
 | 16 | 8 | mount epoch |
 | 24 | 8 | request ID |
@@ -246,10 +253,10 @@ header. The following arguments are normative:
   `arg0` is a node token and `arg1` is node kind.
 - `OPEN`: directory token and relative path; `flags` bit 0 is read and bit 1 is
   write; reply `arg0` is an open-description token and `arg1` is granted rights.
-- `READ`: file token, `arg0` requested byte count, and either inline output or
-  a shared-ring data descriptor; reply `arg0` is bytes read.
-- `WRITE`: file token and input bytes or descriptor; reply `arg0` is bytes
-  committed. A short write is explicit and never silently retried.
+- `READ`: file token, `arg0` requested byte count, and inline output bounded
+  by the slot; reply `arg0` is bytes read.
+- `WRITE`: file token and inline input bytes bounded by the slot; reply `arg0`
+  is bytes committed. A short write is explicit and never silently retried.
 - `SEEK`: `arg0` is a signed offset and `arg1` is whence 0/1/2; reply `arg0` is
   the new offset.
 - `CREATE` and `UNLINK`: parent directory token plus one name component;
@@ -266,17 +273,18 @@ header. The following arguments are normative:
 - `CLOSE`: token in `client_token`; no payload; success releases the server
   reference.
 
-The maximum inline data is 4032 bytes. Larger reads and writes use a shared
-memory descriptor in the slot payload: offset, length, and direction. The
-proxy validates that the descriptor lies in the client's granted `MemoryObject`
-and that the server has the matching mapping. Each ring has eight credits;
-there is no unbounded queue. A client must not reuse a data range until the
-reply releases that slot, and the server must not retain it after replying.
+The maximum inline data is 4032 bytes, one 4096-byte slot minus the fixed
+64-byte header. The current implementation supports only inline data: a larger
+read or write must be split by the caller. Each attachment has eight credits;
+there is no unbounded queue. A client must not reuse a slot until the reply
+releases that credit, and the server must not retain a slot after replying. A
+future shared-memory descriptor may carry larger transfers, but the proxy must
+still validate that the described range belongs to the client.
 
-This is zero-copy only between the client and server mappings of the granted
-memory object. The kernel does not copy file bytes through a syscall bounce
-buffer, but the storage backend may still copy from RAM to a block device or
-cache. Metadata, control headers, and short operations still use ordinary
+With inline data the kernel proxy copies once in each direction: user buffer to
+request slot on write, reply slot to user buffer on read. There is no syscall
+bounce buffer, but this is not application-to-server zero copy; the server and
+its storage backend may copy further. Metadata and control headers use ordinary
 copies. A future file `mmap` would be a separate ABI decision and is not implied
 by this protocol.
 
@@ -289,15 +297,19 @@ server has not committed the operation. A cancel notification names the
 request ID. Cancellation is best-effort until the server's commit point; after
 commit it returns the committed result rather than pretending to undo a write.
 
-The server keeps at most 32 in-flight requests per client and a global bound
-of 256. A client with a full request ring receives `-ENOMEM` or must wait for a
-credit. The server must schedule across clients, not drain one client's ring
-forever. A stuck client consumes only its own credits and endpoint waiters.
+The implemented server keeps at most eight in-flight requests per attachment,
+one per slot; the protocol target of 32 per client and 256 globally is future
+work. A client with a full request ring receives `-ENOMEM` rather than joining
+an unbounded queue. The server schedules across attachments, not by draining
+one attachment's ring forever. A stuck attachment consumes only its own credits
+and endpoint waiters.
 
-An application or job death closes its attachment endpoint and revokes the
-transferred ring capabilities. The proxy marks its requests canceled; the
-server drains queued requests for that attachment without executing them and
-releases tokens and open descriptions. An operation already at its commit point
+An application or job death closes its attachment endpoint. When a queued
+request still needs the ring mappings, the kernel sends the detach without
+revoking them and the server unmaps and closes the ring capabilities itself
+after the queue has drained. The proxy marks its requests canceled; the server
+drops queued requests for that attachment without executing them and releases
+tokens and open descriptions. An operation already at its commit point
 may complete internally, but no reply is delivered to the dead attachment. A
 server must not retain a ring mapping after endpoint teardown.
 
@@ -328,8 +340,8 @@ lifecycle event and must reopen from a newly granted `Dir` capability.
 
 The first backend is an in-memory tmpfs with the current bounds as a starting
 policy: 16 children per directory, 16 KiB per file, 128 KiB aggregate data,
-and 1024-byte current kernel I/O chunks. Those are implementation limits, not
-wire-format permissions; a server may negotiate larger ring transfers while
+and 4032-byte current kernel proxy I/O chunks. Those are implementation limits,
+not wire-format permissions; a server may negotiate larger ring transfers while
 retaining a job budget. A block-backed backend is later work and must provide a
 journaled commit point, recovery, and `SYNC` durability semantics.
 
@@ -406,9 +418,10 @@ There is no current kernel syscall for the following operations:
   `MemoryObject`s: a kernel-proxy-produced request ring and a server-produced
   reply ring. Each producer has write access and the consumer has read-only
   access. This replaces the earlier 17-page bidirectional/client-produced
-  layout and raises the protocol version to 2. Existing 1024-byte syscall I/O
-  still copies through the kernel; this document does not claim
-  application-to-server zero-copy or file `mmap`.
+  layout and raises the protocol version to 2. Existing syscall I/O is capped at
+  4032 bytes and copies once between the ring slot and the validated user
+  buffer; this document does not claim application-to-server zero-copy or file
+  `mmap`.
 - **Atomic transaction/recovery:** no current syscall exposes a transaction or
   journal. Atomic rename and block recovery are server protocol guarantees and
   need no user-visible transaction syscall for the initial slice.
