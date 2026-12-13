@@ -102,6 +102,25 @@ pub fn send(endpoint: &Endpoint, message: Message, deadline: u64) -> Result<(), 
     send_inner(endpoint, message, deadline, None).map_err(|(code, _)| code)
 }
 
+/// Queue one message without ever blocking.
+///
+/// Revocation and drop paths use this for advisory records such as a detach.
+/// A full queue returns `ENOMEM`; the caller must treat delivery as a hint
+/// because the revocation lineage, not the message, is the authority boundary.
+pub fn try_send(endpoint: &Endpoint, message: Message) -> Result<(), u64> {
+    let mut state = endpoint.state.lock();
+    if let Some(receiver) = state.receivers.pop_front() {
+        // SAFETY: the receiver is a live, blocked thread.
+        unsafe { thread::deliver(receiver, message) };
+        return Ok(());
+    }
+    if state.queue.len() < endpoint.capacity {
+        state.queue.push_back(message);
+        return Ok(());
+    }
+    Err(crate::cap::ENOMEM)
+}
+
 /// Transfer a capability only at a graph-serialized queue commit. A full queue
 /// releases the graph transaction before parking the sender.
 pub fn send_cap(

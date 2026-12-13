@@ -159,6 +159,9 @@ const CHILD_HARD_FRAMES: usize = 256;
 /// Largest single file read or write, in bytes. Keeps the kernel-side bounce
 /// buffer small; a caller loops for more, and POSIX short reads are legal.
 const MAX_FILE_IO: usize = 1024;
+/// The largest single `SYS_READ`/`SYS_FILE_WRITE` a proxy request carries.
+pub(crate) const PROXY_FILE_IO: usize = crate::fsproxy::MAX_IO;
+const _: () = assert!(PROXY_FILE_IO == MAX_FILE_IO);
 
 const CODE_VIRT: usize = 0x40_0000;
 const STACK_VIRT: usize = 0x80_0000;
@@ -1974,30 +1977,39 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             frame.rax = match domain.cap(frame.rdi, Rights::LOOKUP) {
                 Ok(cap) => match cap.object.dir() {
                     Some(dir) => {
-                        if dir.is_server_proxy() {
-                            EIO
-                        } else {
-                            let parent = cap.rights;
-                            match crate::user::copy_from_user(
-                                frame.rsi as usize,
-                                frame.rdx as usize,
-                                &mut path,
-                            ) {
-                                Ok(len) => {
-                                    let flags = frame.r10 as u32;
-                                    let read = flags & 1 != 0;
-                                    let write = flags & 2 != 0;
-                                    if !read && !write {
-                                        EINVAL
-                                    } else {
-                                        match dir.resolve(&path[..len]) {
-                                            Ok(node) => open_node(&domain, node, read, write, parent),
-                                            Err(code) => code,
-                                        }
+                        let parent = cap.rights;
+                        match crate::user::copy_from_user(
+                            frame.rsi as usize,
+                            frame.rdx as usize,
+                            &mut path,
+                        ) {
+                            Ok(len) => {
+                                let flags = frame.r10 as u32;
+                                let read = flags & 1 != 0;
+                                let write = flags & 2 != 0;
+                                if !read && !write {
+                                    EINVAL
+                                } else if let Some(proxy) = dir.server_proxy() {
+                                    match crate::fsproxy::open(
+                                        &domain,
+                                        dir,
+                                        proxy,
+                                        &path[..len],
+                                        read,
+                                        write,
+                                        parent,
+                                    ) {
+                                        Ok(handle) => handle,
+                                        Err(code) => code,
+                                    }
+                                } else {
+                                    match dir.resolve(&path[..len]) {
+                                        Ok(node) => open_node(&domain, node, read, write, parent),
+                                        Err(code) => code,
                                     }
                                 }
-                                Err(code) => code,
                             }
+                            Err(code) => code,
                         }
                     }
                     None => EBADF,
@@ -2020,15 +2032,32 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             }
             frame.rax = match domain.cap(frame.rdi, Rights::READ) {
                 Ok(cap) => match cap.object.file() {
-                    Some(file) => {
-                        let mut buf = [0u8; MAX_FILE_IO];
-                        match file.read_transaction(&mut buf[..len], |bytes| {
-                            crate::user::copy_to_user(frame.rsi as usize, bytes)
-                        }) {
-                            Ok(count) => count as u64,
-                            Err(code) => code,
+                    Some(file) => match file.server_proxy_ref() {
+                        Some(proxy) => {
+                            let mut buf = [0u8; MAX_FILE_IO];
+                            match crate::fsproxy::read(file, proxy, &mut buf[..len]) {
+                                Ok(count) => {
+                                    match crate::user::copy_to_user(
+                                        frame.rsi as usize,
+                                        &buf[..count],
+                                    ) {
+                                        Ok(()) => count as u64,
+                                        Err(code) => code,
+                                    }
+                                }
+                                Err(code) => code,
+                            }
                         }
-                    }
+                        None => {
+                            let mut buf = [0u8; MAX_FILE_IO];
+                            match file.read_transaction(&mut buf[..len], |bytes| {
+                                crate::user::copy_to_user(frame.rsi as usize, bytes)
+                            }) {
+                                Ok(count) => count as u64,
+                                Err(code) => code,
+                            }
+                        }
+                    },
                     None => EBADF,
                 },
                 Err(code) => code,
@@ -2043,9 +2072,15 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             ) {
                 Ok(len) => match current_domain().cap(frame.rdi, Rights::WRITE) {
                     Ok(cap) => match cap.object.file() {
-                        Some(file) => match file.write(&buf[..len]) {
-                            Ok(count) => count as u64,
-                            Err(code) => code,
+                        Some(file) => match file.server_proxy_ref() {
+                            Some(proxy) => match crate::fsproxy::write(file, proxy, &buf[..len]) {
+                                Ok(count) => count as u64,
+                                Err(code) => code,
+                            },
+                            None => match file.write(&buf[..len]) {
+                                Ok(count) => count as u64,
+                                Err(code) => code,
+                            },
                         },
                         None => EBADF,
                     },
@@ -2059,9 +2094,18 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             // the handle rights, owns the offset.
             frame.rax = match current_domain().cap(frame.rdi, Rights::NONE) {
                 Ok(cap) => match cap.object.file() {
-                    Some(file) => match file.seek(frame.rsi as i64, frame.rdx as u8) {
-                        Ok(offset) => offset,
-                        Err(code) => code,
+                    Some(file) => match file.server_proxy_ref() {
+                        Some(proxy) => {
+                            match crate::fsproxy::seek(file, proxy, frame.rsi as i64, frame.rdx as u8)
+                            {
+                                Ok(offset) => offset,
+                                Err(code) => code,
+                            }
+                        }
+                        None => match file.seek(frame.rsi as i64, frame.rdx as u8) {
+                            Ok(offset) => offset,
+                            Err(code) => code,
+                        },
                     },
                     None => EBADF,
                 },
@@ -2079,7 +2123,6 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             let mut name = [0u8; crate::fs::NAME_MAX];
             frame.rax = match domain.cap(frame.rdi, Rights::CREATE) {
                 Ok(cap) => match cap.object.dir() {
-                    Some(dir) if dir.is_server_proxy() => EIO,
                     Some(dir) => match crate::user::copy_from_user(
                         frame.rsi as usize,
                         frame.rdx as usize,
@@ -2087,11 +2130,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     ) {
                         Ok(len) => {
                             let name = &name[..len];
-                            // The name is created only when a handle can hold it,
-                            // and any later failure removes it again. A refused
-                            // create therefore never leaves a name no handle can
-                            // reach.
-                            if !domain.has_free_handle() {
+                            if let Some(proxy) = dir.server_proxy() {
+                                match crate::fsproxy::create(&domain, dir, proxy, name) {
+                                    Ok(handle) => handle,
+                                    Err(code) => code,
+                                }
+                            } else if !domain.has_free_handle() {
                                 ENOMEM
                             } else {
                                 match dir.create(name) {
@@ -2138,16 +2182,22 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             let mut name = [0u8; crate::fs::NAME_MAX];
             frame.rax = match domain.cap(frame.rdi, Rights::CREATE) {
                 Ok(cap) => match cap.object.dir() {
-                    Some(dir) if dir.is_server_proxy() => EIO,
                     Some(dir) => match crate::user::copy_from_user(
                         frame.rsi as usize,
                         frame.rdx as usize,
                         &mut name,
                     ) {
-                        Ok(len) => match dir.unlink(&name[..len]) {
-                            Ok(()) => 0,
-                            Err(code) => code,
-                        },
+                        Ok(len) => {
+                            let name = &name[..len];
+                            let outcome = match dir.server_proxy() {
+                                Some(proxy) => crate::fsproxy::unlink(dir, proxy, name),
+                                None => dir.unlink(name),
+                            };
+                            match outcome {
+                                Ok(()) => 0,
+                                Err(code) => code,
+                            }
+                        }
                         Err(code) => code,
                     },
                     None => EBADF,
@@ -2156,64 +2206,71 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             };
         }
         SYS_FS_MOUNT => {
-            // CREATE and RESTART have distinct handle shapes.  Validate local
-            // handles before any future handshake so F1 cannot publish state.
+            // CREATE and RESTART have distinct handle shapes. Validate every
+            // local handle before any handshake can publish state.
             if frame.rdi > 1 || frame.r9 == 0 || frame.r9 > 60_000 {
                 frame.rax = EINVAL;
             } else {
                 let domain = current_domain();
-                frame.rax = (|| match domain.cap(frame.rsi, Rights::NONE) {
-                    Err(code) => code,
-                    Ok(manager_cap) => match manager_cap.object.fs_manager() {
-                        None => EACCES,
-                        Some(_) if !manager_cap.allows(Rights::MOUNT) => EACCES,
-                        Some(manager) if manager.owner_domain() != domain.id => EACCES,
-                        Some(_) => {
-                            let restart_root = if frame.rdi == 1 {
-                                match domain.cap(frame.rdx, Rights::NONE) {
-                                    Err(code) => return code,
-                                    Ok(cap) => match cap.object.dir() {
-                                        Some(dir) if dir.is_server_proxy() => Some(cap),
-                                        Some(_) => return EACCES,
-                                        None => return EACCES,
-                                    },
-                                }
-                            } else { None };
-                            let server = match domain.cap(frame.r10, Rights::WAIT) {
-                                Ok(cap) => match cap.object.process() {
-                                    Some(process) if process.status().is_none() => cap,
-                                    Some(_) => return EIO,
-                                    None => return EACCES,
-                                },
-                                Err(code) => return code,
-                            };
-                            let endpoint = match domain.cap(frame.r8, Rights::SEND | Rights::RECV | Rights::GRANT) {
-                                Ok(cap) if cap.object.endpoint().is_some() => cap,
-                                Ok(_) => return EACCES,
-                                Err(code) => return code,
-                            };
-                            let _ = (restart_root, server, endpoint);
-                            EIO
+                let result = (|| -> Result<u64, u64> {
+                    let manager_cap = domain.cap(frame.rsi, Rights::NONE)?;
+                    let manager = manager_cap.object.fs_manager().ok_or(EACCES)?;
+                    if !manager_cap.allows(Rights::MOUNT) {
+                        return Err(EACCES);
+                    }
+                    if manager.owner_domain() != domain.id {
+                        return Err(EACCES);
+                    }
+                    let server_cap = domain.cap(frame.r10, Rights::WAIT)?;
+                    let server = server_cap.object.process().ok_or(EACCES)?.clone();
+                    if server.status().is_some() {
+                        return Err(EIO);
+                    }
+                    let bootstrap =
+                        domain.cap(frame.r8, Rights::SEND | Rights::RECV | Rights::GRANT)?;
+                    if bootstrap.object.endpoint().is_none() {
+                        return Err(EACCES);
+                    }
+                    let deadline = crate::thread::deadline_after_ms(frame.r9);
+                    let root = if frame.rdi == 1 {
+                        let restart_cap = domain.cap(frame.rdx, Rights::NONE)?;
+                        let dir = restart_cap.object.dir().ok_or(EACCES)?;
+                        let mount = crate::fsproxy::restart_target(dir).ok_or(EACCES)?;
+                        if mount.manager_domain() != domain.id {
+                            return Err(EACCES);
                         }
-                    },
+                        crate::fsproxy::restart_mount(&mount, &server, &bootstrap, deadline)?
+                    } else {
+                        crate::fsproxy::create_mount(domain.id, &server, &bootstrap, deadline)?
+                    };
+                    let object = Object::try_arc(|| Object::Dir(root)).ok_or(ENOMEM)?;
+                    domain.install_cap(object, Rights::DIR).ok_or(ENOMEM)
                 })();
+                frame.rax = match result {
+                    Ok(handle) => handle,
+                    Err(code) => code,
+                };
             }
         }
         SYS_FS_ATTACH => {
             let domain = current_domain();
-            frame.rax = match domain.cap(frame.rdi, Rights::NONE) {
+            let result = (|| -> Result<u64, u64> {
+                let dir_cap = domain.cap(frame.rdi, Rights::LOOKUP)?;
+                let dir = dir_cap.object.dir().ok_or(EACCES)?;
+                let proxy = dir.server_proxy().ok_or(EINVAL)?;
+                if frame.rsi == 0 || frame.rsi > 60_000 {
+                    return Err(EINVAL);
+                }
+                let deadline = crate::thread::deadline_after_ms(frame.rsi);
+                let arc = crate::thread::current_domain_arc();
+                let attached =
+                    crate::fsproxy::attach(dir, proxy, dir_cap.rights, &arc, deadline)?;
+                let object = Object::try_arc(|| Object::Dir(attached)).ok_or(ENOMEM)?;
+                domain.install_cap(object, dir_cap.rights).ok_or(ENOMEM)
+            })();
+            frame.rax = match result {
+                Ok(handle) => handle,
                 Err(code) => code,
-                Ok(cap) if !cap.allows(Rights::LOOKUP) => EACCES,
-                Ok(cap) => match cap.object.dir() {
-                    None => EACCES,
-                    Some(dir) if !dir.is_server_proxy() => EINVAL,
-                    Some(dir)
-                        if dir
-                            .authority()
-                            .is_some_and(|node| node.is_revoked()) => EACCES,
-                    Some(_) if frame.rsi == 0 || frame.rsi > 60_000 => EINVAL,
-                    Some(_) => EIO,
-                },
             };
         }
         SYS_EXIT => {
@@ -2695,7 +2752,7 @@ type Args = alloc::vec::Vec<alloc::vec::Vec<u8>>;
 /// Create a child domain from a static ELF image, install its process handle,
 /// then start it at the image's entry point in ring 3.
 fn spawn_elf(image: &[u8], job: Arc<crate::job::Job>, args: &Args) -> Result<u64, u64> {
-    spawn_elf_with(image, job, None, args)
+    spawn_elf_with(image, job, None, args, false)
 }
 
 /// Create a child from a static ELF and clone `caps` into its handle table.
@@ -2709,7 +2766,20 @@ fn spawn_elf_fds(
     caps: &[crate::cap::Cap],
     args: &Args,
 ) -> Result<u64, u64> {
-    spawn_elf_with(image, job, Some(caps), args)
+    spawn_elf_with(image, job, Some(caps), args, false)
+}
+
+/// Like [`spawn_elf_fds`], but admitted from the kernel's reserved band.
+///
+/// Boot services call this so a ring-3 thread bomb cannot stop them from
+/// starting. Ring-3 spawn paths never call it.
+fn spawn_elf_fds_reserved(
+    image: &[u8],
+    job: Arc<crate::job::Job>,
+    caps: &[crate::cap::Cap],
+    args: &Args,
+) -> Result<u64, u64> {
+    spawn_elf_with(image, job, Some(caps), args, true)
 }
 
 fn spawn_elf_with(
@@ -2717,6 +2787,7 @@ fn spawn_elf_with(
     job: Arc<crate::job::Job>,
     caps: Option<&[crate::cap::Cap]>,
     args: &Args,
+    reserved: bool,
 ) -> Result<u64, u64> {
     if job.killed() {
         return Err(crate::job::EKILLED);
@@ -2779,9 +2850,24 @@ fn spawn_elf_with(
         return Err(ENOMEM);
     }
 
-    if crate::thread::try_spawn_in_process(child, "service", elf_child_entry, parsed.entry, process)
-        .is_none()
-    {
+    let spawned = if reserved {
+        crate::thread::try_spawn_reserved_in_process(
+            child,
+            "service",
+            elf_child_entry,
+            parsed.entry,
+            process,
+        )
+    } else {
+        crate::thread::try_spawn_in_process(
+            child,
+            "service",
+            elf_child_entry,
+            parsed.entry,
+            process,
+        )
+    };
+    if spawned.is_none() {
         parent.close_cap(handle);
         return Err(ENOMEM);
     }
@@ -2921,8 +3007,333 @@ pub extern "C" fn mountprobe(_arg: usize) -> ! {
     run_image2(MOUNTPROBE_IMAGE, 0, handle as usize)
 }
 
-/// Run the exec and inherited-handle probe.
+static FSSERVER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fsserver.elf"));
+static FSSUPERVISOR_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fssupervisor.elf"));
+static FSCLIENT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fsclient.elf"));
+static FSTHREADBOMB_IMAGE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fsthreadbomb.elf"));
+
+/// Prepare the filesystem-server processes and exec the T6 supervisor.
 ///
+/// This thread runs in the `init` domain, so the one boot-installed `FsManager`
+/// capability is visible. It waits for the ring-3 init image to finish, spawns
+/// three server processes with a bootstrap endpoint each, then replaces the
+/// domain image with the Rust supervisor. The supervisor receives the manager,
+/// and one bootstrap/process pair per mount, in that order.
+///
+/// Mounts are created by the supervisor, not here: the authority handshakes and
+/// the positive path are ring-3 work that must be provable through syscalls.
+pub extern "C" fn fs_supervisor(_arg: usize) -> ! {
+    let start = crate::time::ticks();
+    while !INIT_DONE.load(Ordering::Acquire) && !INIT_FAILED.load(Ordering::Acquire) {
+        if crate::time::ticks().wrapping_sub(start) > 500 {
+            println!("fs-supervisor: init did not finish");
+            fs_supervisor_halt()
+        }
+        crate::thread::yield_now();
+    }
+    if INIT_FAILED.load(Ordering::Acquire) {
+        // A failed init already reports its own marker; do not replace it with
+        // an unrelated filesystem failure or unmount a running image.
+        println!("fs-supervisor: skipped (init failed)");
+        loop {
+            crate::thread::yield_now();
+        }
+    }
+
+    let domain = current_domain();
+    let mut live = [0u64; crate::domain::MAX_HANDLES];
+    let count = domain.live_handles(&mut live);
+    let Some(manager) = live[..count]
+        .iter()
+        .copied()
+        .find(|&handle| {
+            domain
+                .cap(handle, Rights::NONE)
+                .map(|cap| cap.object.fs_manager().is_some())
+                .unwrap_or(false)
+        })
+    else {
+        println!("fs-supervisor: no FsManager handle");
+        fs_supervisor_halt()
+    };
+
+    let job = crate::thread::current_job();
+
+    // Every other probe that starts ring-3 children must be done before this
+    // one fills the user thread ceiling. Otherwise the fill would refuse an
+    // unrelated probe's spawn and turn a kernel-capacity test into a false
+    // failure for that probe.
+    let waiting = crate::time::ticks();
+    while !spawn_probes_settled() {
+        if crate::time::ticks().wrapping_sub(waiting) > 5_000 {
+            println!("fs-supervisor: probes did not settle");
+            fs_supervisor_halt()
+        }
+        crate::thread::yield_now();
+    }
+
+    // A neighbour job that has not spawned yet. The bomb must leave it the
+    // floor of two slots instead of spending the whole user pool; the
+    // non-reserved spawn below proves that from the same path ring 3 uses.
+    let Some(neighbor_job) = job.child(
+        b"fs-neighbor",
+        crate::job::Limits {
+            frames: 256,
+            threads: 2,
+            children: 0,
+        },
+    ) else {
+        println!("fs-supervisor: neighbour job refused");
+        fs_supervisor_halt()
+    };
+
+    // F1 regression probe. A ring-3 job holds every user-admissible thread
+    // slot with children that never exit; the kernel must still start a
+    // service from its reserved band. Without the reserve this is exactly the
+    // panic that the offensive review reproduced.
+    let Some(bomb_job) = job.child(
+        b"fs-thread-bomb",
+        crate::job::Limits {
+            frames: usize::MAX,
+            threads: 64,
+            children: 1,
+        },
+    ) else {
+        println!("fs-supervisor: bomb job refused");
+        fs_supervisor_halt()
+    };
+    let Some(report) = Object::try_arc(|| Object::Endpoint(Endpoint::new(4))) else {
+        println!("fs-supervisor: bomb endpoint refused");
+        fs_supervisor_halt()
+    };
+    let report_cap = crate::cap::Cap::new(report.clone(), Rights::SEND | Rights::RECV);
+    let bomb = match spawn_elf_fds_reserved(
+        FSTHREADBOMB_IMAGE,
+        bomb_job.clone(),
+        &[report_cap],
+        &Args::new(),
+    ) {
+        Ok(handle) => handle,
+        Err(_) => {
+            println!("fs-supervisor: bomb spawn refused");
+            fs_supervisor_halt()
+        }
+    };
+    let deadline = crate::thread::deadline_after_ms(5_000);
+    let filled = match report.endpoint() {
+        Some(endpoint) => crate::ipc::recv(endpoint, deadline),
+        None => Err(EIO),
+    };
+    match filled {
+        Ok(message) => println!(
+            "thread-reserve: bomb spawned={} last={}",
+            message.words[0],
+            message.words[1] as i64
+        ),
+        Err(_) => {
+            println!("fs-supervisor: bomb report lost");
+            fs_supervisor_halt()
+        }
+    }
+    // The bomb's own admission loop saw ENOMEM while holding the ceiling. A
+    // boot probe can retire between that refusal and this read, so allow the
+    // single-slot drift instead of depending on exact timing.
+    let live_now = crate::thread::live_count();
+    if live_now + crate::job::JOB_THREAD_FLOOR as u64 + 1 < crate::thread::USER_THREAD_LIMIT {
+        println!(
+            "fs-supervisor: user ceiling not reached ({}, want {})",
+            live_now,
+            crate::thread::USER_THREAD_LIMIT
+        );
+        fs_supervisor_halt()
+    }
+
+    // The bomb's children spin. Let them run for two CPU-share windows, then
+    // require the scheduler to have deferred their job for this one. A plain
+    // round-robin scheduler would report zero throttles even while a single
+    // job owned almost every thread.
+    let window = crate::time::ticks();
+    while crate::time::ticks().wrapping_sub(window)
+        < 2 * crate::job::JOB_CPU_WINDOW_TICKS
+    {
+        crate::thread::yield_now();
+    }
+    let throttles = crate::job::cpu_throttles();
+    if throttles == 0 {
+        println!("cpu-share: FAIL (no job deferred)");
+        fs_supervisor_halt()
+    }
+    println!("cpu-share: ok ({} throttles)", throttles);
+
+    // The bomb was refused at the ceiling while this neighbour had no thread.
+    // A normal ring-3 spawn must still be admitted for it, proving the floor is
+    // enforced where the refusal happened, not by refusing the neighbour.
+    match spawn_elf_fds(FSTHREADBOMB_IMAGE, neighbor_job.clone(), &[], &Args::new()) {
+        Ok(neighbor) => {
+            println!(
+                "thread-floor: ok (neighbour spawned at {} live)",
+                crate::thread::live_count()
+            );
+            neighbor_job.kill();
+            domain.close_cap(neighbor);
+        }
+        Err(_) => {
+            println!("thread-floor: FAIL (neighbour refused)");
+            fs_supervisor_halt()
+        }
+    }
+    drop(neighbor_job);
+
+    // One more service spawn while the user ceiling is held. This is the same
+    // server image in a job the supervisor owns, so it can be stopped as soon
+    // as it has started; only the admission is under test.
+    let Some(probe_job) = job.child(
+        b"fs-reserve-probe",
+        crate::job::Limits {
+            frames: 256,
+            threads: 2,
+            children: 0,
+        },
+    ) else {
+        println!("fs-supervisor: probe job refused");
+        fs_supervisor_halt()
+    };
+    let Some(probe) = Object::try_arc(|| Object::Endpoint(Endpoint::new(8))) else {
+        println!("fs-supervisor: probe endpoint refused");
+        fs_supervisor_halt()
+    };
+    let probe_cap = crate::cap::Cap::new(probe, Rights::SEND | Rights::RECV | Rights::GRANT);
+    match spawn_elf_fds_reserved(
+        FSSERVER_IMAGE,
+        probe_job.clone(),
+        &[probe_cap],
+        &Args::new(),
+    ) {
+        Ok(handle) => {
+            println!("thread-reserve: ok (service started at user ceiling)");
+            probe_job.kill();
+            domain.close_cap(handle);
+        }
+        Err(_) => {
+            println!("thread-reserve: FAIL (service refused)");
+            fs_supervisor_halt()
+        }
+    }
+
+    // Stop the bomb. Killing the job also stops every `jmp $` child, so the
+    // mount tests run without a saturated run queue. Their slots are reclaimed
+    // as the scheduler reaps them.
+    bomb_job.kill();
+    domain.close_cap(bomb);
+
+    let mut handles = alloc::vec::Vec::new();
+    handles.push(manager);
+    for _ in 0..3 {
+        let Some(endpoint) = Object::try_arc(|| Object::Endpoint(Endpoint::new(8))) else {
+            println!("fs-supervisor: server endpoint refused");
+            fs_supervisor_halt()
+        };
+        let bootstrap = crate::cap::Cap::new(endpoint, Rights::SEND | Rights::RECV | Rights::GRANT);
+        let Some(handle) = domain.install(bootstrap.clone()) else {
+            println!("fs-supervisor: server bootstrap handle refused");
+            fs_supervisor_halt()
+        };
+        match spawn_elf_fds_reserved(FSSERVER_IMAGE, job.clone(), &[bootstrap], &Args::new()) {
+            Ok(server) => {
+                handles.push(handle);
+                handles.push(server);
+            }
+            Err(_) => {
+                // The reserved band makes this unreachable from ring-3
+                // pressure; report it instead of panicking the boot CPU.
+                println!("fs-supervisor: server spawn refused");
+                fs_supervisor_halt()
+            }
+        }
+    }
+
+    // In-flight kill probe: one client in its own job. The supervisor hands it
+    // a narrowed directory capability over this endpoint, waits for the client
+    // to enter a slow read, then kills the job.
+    let limits = crate::job::Limits {
+        frames: 256,
+        threads: 2,
+        children: 0,
+    };
+    let Some(client_job) = job.child(b"fs-client", limits) else {
+        println!("fs-supervisor: client job refused");
+        fs_supervisor_halt()
+    };
+    let Some(notify) = Object::try_arc(|| Object::Endpoint(Endpoint::new(8))) else {
+        println!("fs-supervisor: client endpoint refused");
+        fs_supervisor_halt()
+    };
+    let notify_cap = crate::cap::Cap::new(notify, Rights::SEND | Rights::RECV);
+    let Some(client_endpoint) = domain.install(notify_cap.clone()) else {
+        println!("fs-supervisor: client endpoint handle refused");
+        fs_supervisor_halt()
+    };
+    let client_process = match spawn_elf_fds_reserved(
+        FSCLIENT_IMAGE,
+        client_job.clone(),
+        &[notify_cap],
+        &Args::new(),
+    ) {
+        Ok(handle) => handle,
+        Err(_) => {
+            println!("fs-supervisor: client spawn refused");
+            fs_supervisor_halt()
+        }
+    };
+    let Some(job_object) = Object::try_arc(|| Object::Job(client_job)) else {
+        println!("fs-supervisor: client job object refused");
+        fs_supervisor_halt()
+    };
+    let Some(client_job_handle) = domain.install_cap(job_object, Rights::JOB) else {
+        println!("fs-supervisor: client job handle refused");
+        fs_supervisor_halt()
+    };
+    handles.push(client_endpoint);
+    handles.push(client_process);
+    handles.push(client_job_handle);
+
+    let no_args: [&[u8]; 0] = [];
+    let Ok((entry, _)) = crate::elf::exec(domain, FSSUPERVISOR_IMAGE, &handles, &no_args) else {
+        println!("fs-supervisor: exec refused");
+        fs_supervisor_halt()
+    };
+    enter_user(entry, crate::elf::STACK_BOOTSTRAP_BASE, 0)
+}
+
+/// Park the supervisor when a boot-time admission fails.
+///
+/// The alternative is a panic that halts the boot CPU. Every caller prints a
+/// specific marker first, so a failure is still visible in `serial.log`.
+fn fs_supervisor_halt() -> ! {
+    loop {
+        crate::thread::yield_now();
+    }
+}
+
+/// Whether every boot probe that starts ring-3 children has finished.
+///
+/// The reserved-band probe deliberately fills the user thread ceiling. Running
+/// it while another probe still needs to spawn would make that probe fail for
+/// an unrelated reason, so it waits for these flags.
+fn spawn_probes_settled() -> bool {
+    jobs_finished()
+        && files_finished()
+        && signals_finished()
+        && signals_async_finished()
+        && signals_altstack_finished()
+        && elf_finished()
+        && exec_finished()
+        && rust_finished()
+        && shell_finished()
+}
+
+/// Run the exec and inherited-handle probe.
 /// The probe gets the same two directory capabilities as the files probe: a
 /// read-only subtree and a writable one. It opens and creates the file
 /// descriptions it later passes to a child, then replaces its own image with an

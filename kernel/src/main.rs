@@ -195,7 +195,8 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     thread::spawn_in(ring3, "ring3", sys::ring3_test, 0);
     thread::spawn_in(ring3_fault, "ring3-fault", sys::ring3_fault, 0);
     thread::spawn_in(ring3_nx, "ring3-nx", sys::ring3_nx, 0);
-    thread::spawn_in(init, "init", sys::user_init, 0);
+    thread::spawn_in(init.clone(), "init", sys::user_init, 0);
+    thread::spawn_in(init, "fs-supervisor", sys::fs_supervisor, 0);
     thread::spawn_in(sysbench, "sysbench", sys::sysbench, 0);
     thread::spawn_in(caps, "caps", sys::caps, 0);
 

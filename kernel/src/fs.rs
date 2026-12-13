@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::cap::{EACCES, ENOMEM, ENOENT};
-use crate::fsproxy::{DirBackend, ProxyNode};
+use crate::fsproxy::{DirBackend, ProxyNode, ServerProxy};
 use crate::job::FsQuota;
 use crate::sync::SpinLock;
 use crate::user::EINVAL;
@@ -237,13 +237,44 @@ impl Dir {
         })
     }
 
-    /// Construct a server-backed directory only from kernel code (F2).
-    pub(crate) fn server_proxy(mount_id: u64, epoch: u64, parent: Option<&Arc<ProxyNode>>) -> Self {
-        let authority = parent.map(ProxyNode::child).unwrap_or_else(ProxyNode::root);
+    /// Construct a server-backed directory root only from kernel code.
+    pub(crate) fn server_proxy_root(
+        mount: Arc<crate::fsproxy::Mount>,
+        epoch: u64,
+        token: u64,
+    ) -> Self {
+        Self::server_proxy_with(ServerProxy::new(mount, epoch, token, None), ProxyNode::root())
+    }
+
+    /// Construct a server-backed directory that already names an attachment.
+    pub(crate) fn server_proxy_attached(
+        mount: Arc<crate::fsproxy::Mount>,
+        epoch: u64,
+        token: u64,
+        attachment: Arc<crate::fsproxy::Attachment>,
+        authority: Arc<ProxyNode>,
+    ) -> Self {
+        Self::server_proxy_with(
+            ServerProxy::new(mount, epoch, token, Some(attachment)),
+            authority,
+        )
+    }
+
+    pub(crate) fn server_proxy_with(proxy: ServerProxy, authority: Arc<ProxyNode>) -> Self {
         Self {
             node: Node::dir(b"proxy", current_quota()),
-            backend: DirBackend::ServerProxy(crate::fsproxy::ServerProxy::new(mount_id, epoch)),
+            backend: DirBackend::ServerProxy(proxy),
             authority: Some(authority),
+        }
+    }
+
+    /// Test-only: attach a proxy authority to an inert backend so the kernel's
+    /// capability-graph check can be exercised without a live server.
+    pub(crate) fn authority_probe(authority: Option<Arc<ProxyNode>>) -> Self {
+        Self {
+            node: Node::dir(b"probe", current_quota()),
+            backend: DirBackend::KernelTmpfs,
+            authority,
         }
     }
 
@@ -252,8 +283,16 @@ impl Dir {
         &self.backend
     }
 
+    #[allow(dead_code)]
     pub fn is_server_proxy(&self) -> bool {
         matches!(&self.backend, DirBackend::ServerProxy(_))
+    }
+
+    pub(crate) fn server_proxy(&self) -> Option<&ServerProxy> {
+        match &self.backend {
+            DirBackend::ServerProxy(proxy) => Some(proxy),
+            DirBackend::KernelTmpfs => None,
+        }
     }
 
     pub(crate) fn authority(&self) -> Option<&Arc<ProxyNode>> {
@@ -338,10 +377,20 @@ impl Dir {
 pub struct File {
     node: Arc<Node>,
     offset: AtomicU64,
+    /// Kernel-owned backend tag; no user buffer can select or mutate it.
+    backend: FileBackend,
     /// File proxies derive their authority from the directory they were
     /// opened through; tmpfs files leave this empty.
-    #[allow(dead_code)] // F2 checks the mount lineage before an RPC.
     authority: Option<Arc<ProxyNode>>,
+}
+
+/// Trusted file backend tag. User buffers never supply this value.
+#[derive(Clone)]
+pub enum FileBackend {
+    /// The existing in-kernel bounded tmpfs implementation.
+    KernelTmpfs,
+    /// Ring-backed server proxy open description.
+    ServerProxy(ServerProxy),
 }
 
 impl File {
@@ -356,8 +405,30 @@ impl File {
         Ok(Self {
             node,
             offset: AtomicU64::new(0),
+            backend: FileBackend::KernelTmpfs,
             authority: None,
         })
+    }
+
+    /// Construct a server-backed open description only from kernel code.
+    pub(crate) fn server_proxy(proxy: ServerProxy, authority: Option<Arc<ProxyNode>>) -> Self {
+        Self {
+            node: Node::dir(b"proxy", current_quota()),
+            offset: AtomicU64::new(0),
+            backend: FileBackend::ServerProxy(proxy),
+            authority,
+        }
+    }
+
+    pub(crate) fn server_proxy_ref(&self) -> Option<&ServerProxy> {
+        match &self.backend {
+            FileBackend::ServerProxy(proxy) => Some(proxy),
+            FileBackend::KernelTmpfs => None,
+        }
+    }
+
+    pub(crate) fn authority(&self) -> Option<&Arc<ProxyNode>> {
+        self.authority.as_ref()
     }
 
     /// Read up to `out.len()` bytes at the current offset and advance it.

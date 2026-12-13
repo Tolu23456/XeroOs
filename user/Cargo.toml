@@ -1,5 +1,5 @@
 [workspace]
-members = ["libxero", "rust_hello", "xsh", "xsh_child"]
+members = ["libxero", "rust_hello", "xsh", "xsh_child", "fsserver"]
 resolver = "2"
 
 # User programs are small, static images, so even a debug build is optimized a

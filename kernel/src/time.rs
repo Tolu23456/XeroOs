@@ -53,6 +53,16 @@ pub fn on_timer_tick() {
 
     let now = advance();
 
+    // Charge the tick to the job of the thread that was interrupted. Idle is
+    // not charged: it is the absence of work, not a job's share. The current
+    // pointer is this CPU's own thread, so it cannot be reaped underneath us.
+    let current = thread::current();
+    let idle = cpu.idle.load(Ordering::Relaxed);
+    if !current.is_null() && current != idle {
+        // SAFETY: `current` is the live thread running on this CPU.
+        unsafe { (*current).job.budget().charge_cpu_tick(now) };
+    }
+
     // Release any blocked IPC that has passed its deadline before choosing the
     // next thread, so a timed-out waiter becomes runnable on this tick.
     thread::check_timeouts(now);

@@ -1,0 +1,755 @@
+//! xero filesystem server (T6 protocol version 2).
+//!
+//! The server receives two attenuated one-way control endpoints over its
+//! bootstrap endpoint, maps the two one-way rings a client attachment sends it,
+//! and serves a small deterministic in-memory tree. It never touches the kernel
+//! tmpfs through syscalls: doing so would hide which authority served a name.
+//!
+//! A server is single-threaded and has no allocator. The tree and the open
+//! descriptions are static, and every request is validated before it can move
+//! an offset or grow a file.
+
+#![no_std]
+#![no_main]
+
+use libxero::{close, exit, map, println, recv, send, BootInfo};
+
+/// Request ring mapping. Read-only to this process.
+const REQ_BASE: usize = 0x3000_0000;
+/// Reply ring mapping. Writable to this process.
+const RPY_BASE: usize = 0x3100_0000;
+
+const TAG_MOUNT_INIT: u64 = 0x4D49;
+const TAG_MOUNT_REPLY_CAP: u64 = 0x4D4F;
+const TAG_MOUNT_READY: u64 = 0x4D52;
+const TAG_CAP_REQUEST: u64 = 0x4351;
+const TAG_CAP_REPLY: u64 = 0x4352;
+const TAG_CAP_LIFETIME: u64 = 0x434C;
+const TAG_ATTACH_INIT: u64 = 0x4149;
+const TAG_ATTACH_PARENT: u64 = 0x4150;
+const TAG_ATTACH_READY: u64 = 0x4152;
+const TAG_REQUEST: u64 = 0x5251;
+const TAG_REPLY: u64 = 0x5250;
+const TAG_DETACH: u64 = 0x4454;
+
+const OP_OPEN: u8 = 1;
+const OP_READ: u8 = 2;
+const OP_WRITE: u8 = 3;
+const OP_SEEK: u8 = 4;
+const OP_CREATE: u8 = 5;
+const OP_UNLINK: u8 = 6;
+const OP_CLOSE: u8 = 7;
+
+const PROTOCOL_VERSION: u64 = 2;
+const HEADER: usize = 64;
+/// Bytes in one ring page/slot.
+const SLOT: usize = 4096;
+const SLOTS: usize = 8;
+/// Bytes available after the header in one 4 KiB slot.
+const MAX_INLINE: usize = 4096 - HEADER;
+const NAME_MAX: usize = 32;
+const MAX_NODES: usize = 12;
+const MAX_DATA: usize = 2048;
+const MAX_ENTRIES: usize = 8;
+const MAX_DESCS: usize = 16;
+const MAX_PATH: usize = 128;
+const MAX_IO: usize = 1024;
+/// Node whose first read stalls so the supervisor can kill a client with a
+/// request outstanding. It is still a normal read-only file later.
+const SLOW_NODE: usize = 5;
+/// Kernel round trips burned by that stall. Chosen to outlast the supervisor's
+/// observation window without dominating boot time.
+const SLOW_SPINS: usize = 20_000;
+/// Marks an open-description token. Directory tokens are node + 1.
+const DESC_TAG: u64 = 0x8000_0000;
+
+/// Negative wire status values. The kernel maps these to its errno set.
+const EINVAL: i32 = -2;
+const EBADF: i32 = -3;
+const EACCES: i32 = -4;
+const ENOMEM: i32 = -5;
+const ENOENT: i32 = -7;
+const EEXIST: i32 = -8;
+const ESTALE: i32 = -9;
+
+#[derive(Clone, Copy)]
+struct Entry {
+    name: [u8; NAME_MAX],
+    len: u8,
+    node: u8,
+}
+
+const EMPTY_ENTRY: Entry = Entry {
+    name: [0; NAME_MAX],
+    len: 0,
+    node: 0,
+};
+
+#[derive(Clone, Copy)]
+struct Node {
+    is_dir: bool,
+    writable: bool,
+    len: usize,
+    data: [u8; MAX_DATA],
+    entries: [Entry; MAX_ENTRIES],
+    count: usize,
+}
+
+const EMPTY_NODE: Node = Node {
+    is_dir: false,
+    writable: false,
+    len: 0,
+    data: [0; MAX_DATA],
+    entries: [EMPTY_ENTRY; MAX_ENTRIES],
+    count: 0,
+};
+
+#[derive(Clone, Copy)]
+struct Desc {
+    node: u8,
+    offset: usize,
+    used: bool,
+}
+
+const EMPTY_DESC: Desc = Desc {
+    node: 0,
+    offset: 0,
+    used: false,
+};
+
+static mut TREE: [Node; MAX_NODES] = [EMPTY_NODE; MAX_NODES];
+static mut DESCS: [Desc; MAX_DESCS] = [EMPTY_DESC; MAX_DESCS];
+
+struct Server {
+    epoch: u64,
+    mount_id: u64,
+}
+
+// SAFETY: the server is single-threaded. The static tree is only reachable
+// through `&mut` in this module, and the entry point never reenters.
+unsafe fn tree() -> &'static mut [Node; MAX_NODES] {
+    unsafe { &mut *core::ptr::addr_of_mut!(TREE) }
+}
+
+// SAFETY: as `tree`; there is exactly one server thread.
+unsafe fn descs() -> &'static mut [Desc; MAX_DESCS] {
+    unsafe { &mut *core::ptr::addr_of_mut!(DESCS) }
+}
+
+fn write_name(entry: &mut Entry, name: &[u8]) {
+    entry.name = [0; NAME_MAX];
+    entry.name[..name.len()].copy_from_slice(name);
+    entry.len = name.len() as u8;
+}
+
+fn same_name(entry: &Entry, name: &[u8]) -> bool {
+    &entry.name[..entry.len as usize] == name
+}
+
+fn add_entry(node: usize, name: &[u8], child: usize) {
+    // SAFETY: single server thread; the caller supplies a fresh entry index.
+    let tree = unsafe { tree() };
+    let index = tree[node].count;
+    write_name(&mut tree[node].entries[index], name);
+    tree[node].entries[index].node = child as u8;
+    tree[node].count += 1;
+}
+
+fn set_file(node: usize, contents: &[u8], writable: bool) {
+    // SAFETY: single server thread; the caller supplies a node index < 5.
+    let tree = unsafe { tree() };
+    tree[node].is_dir = false;
+    tree[node].writable = writable;
+    tree[node].len = contents.len();
+    tree[node].data[..contents.len()].copy_from_slice(contents);
+}
+
+fn set_dir(node: usize, writable: bool) {
+    // SAFETY: single server thread.
+    let tree = unsafe { tree() };
+    tree[node].is_dir = true;
+    tree[node].writable = writable;
+    tree[node].count = 0;
+}
+
+fn init_tree() {
+    set_dir(0, false);
+    set_file(1, b"hello from fs server\n", false);
+    set_dir(2, false);
+    set_file(3, b"xero filesystem server v2\n", false);
+    set_dir(4, true);
+    set_file(5, b"slow\n", false);
+    add_entry(0, b"hello", 1);
+    add_entry(0, b"docs", 2);
+    add_entry(0, b"tmp", 4);
+    add_entry(0, b"slow", 5);
+    add_entry(2, b"readme", 3);
+    // SAFETY: single server thread.
+    unsafe {
+        let descs = descs();
+        for desc in descs.iter_mut() {
+            *desc = EMPTY_DESC;
+        }
+    }
+}
+
+fn get_u16(base: *const u8, offset: usize) -> u16 {
+    // SAFETY: header offsets are naturally aligned inside one slot.
+    unsafe { u16::from_le(core::ptr::read_volatile(base.add(offset) as *const u16)) }
+}
+
+fn get_u32(base: *const u8, offset: usize) -> u32 {
+    // SAFETY: header offsets are naturally aligned inside one slot.
+    unsafe { u32::from_le(core::ptr::read_volatile(base.add(offset) as *const u32)) }
+}
+
+fn get_u64(base: *const u8, offset: usize) -> u64 {
+    // SAFETY: header offsets are naturally aligned inside one slot.
+    unsafe { u64::from_le(core::ptr::read_volatile(base.add(offset) as *const u64)) }
+}
+
+fn put_u8(base: *mut u8, offset: usize, value: u8) {
+    // SAFETY: `offset` is inside the slot.
+    unsafe { core::ptr::write_volatile(base.add(offset), value) }
+}
+
+fn put_u16(base: *mut u8, offset: usize, value: u16) {
+    // SAFETY: header offsets are naturally aligned inside one slot.
+    unsafe { core::ptr::write_volatile(base.add(offset) as *mut u16, value.to_le()) }
+}
+
+fn put_u32(base: *mut u8, offset: usize, value: u32) {
+    // SAFETY: header offsets are naturally aligned inside one slot.
+    unsafe { core::ptr::write_volatile(base.add(offset) as *mut u32, value.to_le()) }
+}
+
+fn put_u64(base: *mut u8, offset: usize, value: u64) {
+    // SAFETY: header offsets are naturally aligned inside one slot.
+    unsafe { core::ptr::write_volatile(base.add(offset) as *mut u64, value.to_le()) }
+}
+
+fn copy_from_slot(base: *const u8, offset: usize, out: &mut [u8]) {
+    // SAFETY: the caller bounds `offset + out.len()` to one slot.
+    unsafe {
+        core::ptr::copy_nonoverlapping(base.add(offset), out.as_mut_ptr(), out.len());
+    }
+}
+
+fn copy_to_slot(base: *mut u8, offset: usize, input: &[u8]) {
+    // SAFETY: the caller bounds `offset + input.len()` to one slot.
+    unsafe {
+        core::ptr::copy_nonoverlapping(input.as_ptr(), base.add(offset), input.len());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+fn reply_header(
+    reply: *mut u8,
+    status: i32,
+    slot: usize,
+    epoch: u64,
+    request: u64,
+    token: u64,
+    arg0: u64,
+    arg1: u64,
+    len: usize,
+) {
+    put_u32(reply, 0, u32::from_le_bytes(*b"XFS1"));
+    put_u16(reply, 4, PROTOCOL_VERSION as u16);
+    put_u8(reply, 6, 1);
+    put_u8(reply, 7, 0);
+    put_u32(reply, 8, slot as u32);
+    put_u32(reply, 12, status as u32);
+    put_u64(reply, 16, epoch);
+    put_u64(reply, 24, request);
+    put_u64(reply, 32, token);
+    put_u64(reply, 40, arg0);
+    put_u64(reply, 48, arg1);
+    put_u32(reply, 56, len as u32);
+    put_u16(reply, 60, 0);
+    put_u16(reply, 62, 0);
+}
+
+fn split_path(path: &[u8]) -> Option<([[u8; NAME_MAX]; MAX_ENTRIES], usize)> {
+    let mut parts = [[0u8; NAME_MAX]; MAX_ENTRIES];
+    let mut count = 0;
+    let mut start = 0;
+    if path.is_empty() || path.len() > MAX_PATH {
+        return None;
+    }
+    for index in 0..=path.len() {
+        if index == path.len() || path[index] == b'/' {
+            let component = &path[start..index];
+            start = index + 1;
+            if component.is_empty() || component == b"." {
+                continue;
+            }
+            if component == b".." || component.len() > NAME_MAX || count == MAX_ENTRIES {
+                return None;
+            }
+            parts[count][..component.len()].copy_from_slice(component);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some((parts, count))
+}
+
+fn component<'a>(parts: &'a [[u8; NAME_MAX]; MAX_ENTRIES], index: usize) -> &'a [u8] {
+    let len = parts[index]
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(NAME_MAX);
+    &parts[index][..len]
+}
+
+fn lookup(tree: &[Node; MAX_NODES], dir: usize, name: &[u8]) -> Option<usize> {
+    if !tree[dir].is_dir {
+        return None;
+    }
+    tree[dir].entries[..tree[dir].count]
+        .iter()
+        .find(|entry| same_name(entry, name))
+        .map(|entry| entry.node as usize)
+}
+
+fn resolve_from(
+    tree: &[Node; MAX_NODES],
+    start: usize,
+    parts: &[[u8; NAME_MAX]; MAX_ENTRIES],
+    count: usize,
+) -> Option<usize> {
+    let mut node = start;
+    for index in 0..count {
+        node = lookup(tree, node, component(parts, index))?;
+    }
+    Some(node)
+}
+
+fn alloc_desc(node: usize) -> Option<usize> {
+    // SAFETY: single server thread.
+    let descs = unsafe { descs() };
+    for (index, desc) in descs.iter_mut().enumerate() {
+        if !desc.used {
+            *desc = Desc {
+                node: node as u8,
+                offset: 0,
+                used: true,
+            };
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn desc_index(token: u64) -> Option<usize> {
+    if token & DESC_TAG == 0 {
+        return None;
+    }
+    let index = (token & !DESC_TAG) as usize;
+    if index == 0 || index > MAX_DESCS {
+        return None;
+    }
+    Some(index - 1)
+}
+
+fn node_token(node: usize) -> u64 {
+    node as u64 + 1
+}
+
+fn desc_token(index: usize) -> u64 {
+    DESC_TAG | (index as u64 + 1)
+}
+
+/// Dispatch one validated request. A read writes its payload directly into the
+/// reply slot; the return value is `(status, arg0, arg1, payload_len)`.
+fn dispatch(
+    op: u8,
+    token: u64,
+    arg0: u64,
+    arg1: u64,
+    path: &[u8],
+    data: &[u8],
+    reply: *mut u8,
+) -> (i32, u64, u64, usize) {
+    // SAFETY: single server thread for the whole dispatch.
+    let tree = unsafe { tree() };
+    match op {
+        OP_OPEN => {
+            let Some(dir) = token.checked_sub(1).map(|value| value as usize) else {
+                return (EINVAL, 0, 0, 0);
+            };
+            if dir >= MAX_NODES || !tree[dir].is_dir {
+                return (EBADF, 0, 0, 0);
+            }
+            let Some((parts, count)) = split_path(path) else {
+                return (EINVAL, 0, 0, 0);
+            };
+            let Some(target) = resolve_from(tree, dir, &parts, count) else {
+                return (ENOENT, 0, 0, 0);
+            };
+            let write_requested = arg0 & 2 != 0;
+            let read_requested = arg0 & 1 != 0;
+            if (!read_requested && !write_requested) || target >= MAX_NODES {
+                return (EINVAL, 0, 0, 0);
+            }
+            if tree[target].is_dir {
+                return (0, node_token(target), 1, 0);
+            }
+            if write_requested && !tree[target].writable {
+                return (EACCES, 0, 0, 0);
+            }
+            match alloc_desc(target) {
+                Some(desc) => (0, desc_token(desc), 0, 0),
+                None => (ENOMEM, 0, 0, 0),
+            }
+        }
+        OP_READ => {
+            let Some(index) = desc_index(token) else {
+                return (EBADF, 0, 0, 0);
+            };
+            // SAFETY: single server thread.
+            let desc = (unsafe { descs() })[index];
+            if !desc.used || desc.node as usize >= MAX_NODES {
+                return (EBADF, 0, 0, 0);
+            }
+            let node = &tree[desc.node as usize];
+            if node.is_dir {
+                return (EBADF, 0, 0, 0);
+            }
+            if desc.node as usize == SLOW_NODE && desc.offset == 0 {
+                for _ in 0..SLOW_SPINS {
+                    let _ = libxero::ping();
+                }
+            }
+            let want = (arg0 as usize).min(node.len.saturating_sub(desc.offset));
+            if want != 0 {
+                copy_to_slot(reply, HEADER, &node.data[desc.offset..desc.offset + want]);
+            }
+            // SAFETY: single server thread.
+            (unsafe { descs() })[index].offset += want;
+            (0, want as u64, 0, want)
+        }
+        OP_WRITE => {
+            let Some(index) = desc_index(token) else {
+                return (EBADF, 0, 0, 0);
+            };
+            if data.len() > MAX_IO {
+                return (EINVAL, 0, 0, 0);
+            }
+            // SAFETY: single server thread.
+            let desc = (unsafe { descs() })[index];
+            if !desc.used || desc.node as usize >= MAX_NODES {
+                return (EBADF, 0, 0, 0);
+            }
+            let node = &mut tree[desc.node as usize];
+            if node.is_dir || !node.writable {
+                return (EACCES, 0, 0, 0);
+            }
+            let Some(end) = desc.offset.checked_add(data.len()) else {
+                return (ENOMEM, 0, 0, 0);
+            };
+            if end > MAX_DATA {
+                return (ENOMEM, 0, 0, 0);
+            }
+            node.data[desc.offset..end].copy_from_slice(data);
+            if end > node.len {
+                node.len = end;
+            }
+            // SAFETY: single server thread.
+            (unsafe { descs() })[index].offset = end;
+            (0, data.len() as u64, 0, 0)
+        }
+        OP_SEEK => {
+            let Some(index) = desc_index(token) else {
+                return (EBADF, 0, 0, 0);
+            };
+            // SAFETY: single server thread.
+            let desc = (unsafe { descs() })[index];
+            if !desc.used || desc.node as usize >= MAX_NODES {
+                return (EBADF, 0, 0, 0);
+            }
+            let node = &tree[desc.node as usize];
+            let base = match arg1 {
+                0 => 0i128,
+                1 => desc.offset as i128,
+                2 => node.len as i128,
+                _ => return (EINVAL, 0, 0, 0),
+            };
+            let target = base + arg0 as i64 as i128;
+            if target < 0 || target > MAX_DATA as i128 {
+                return (EINVAL, 0, 0, 0);
+            }
+            // SAFETY: single server thread.
+            (unsafe { descs() })[index].offset = target as usize;
+            (0, target as u64, 0, 0)
+        }
+        OP_CREATE => {
+            let Some(dir) = token.checked_sub(1).map(|value| value as usize) else {
+                return (EINVAL, 0, 0, 0);
+            };
+            if dir >= MAX_NODES
+                || path.is_empty()
+                || path.len() > NAME_MAX
+                || path.contains(&b'/')
+                || path == b"."
+                || path == b".."
+            {
+                return (EINVAL, 0, 0, 0);
+            }
+            if !tree[dir].is_dir || !tree[dir].writable {
+                return (EACCES, 0, 0, 0);
+            }
+            if tree[dir].count >= MAX_ENTRIES {
+                return (ENOMEM, 0, 0, 0);
+            }
+            if tree[dir].entries[..tree[dir].count]
+                .iter()
+                .any(|entry| same_name(entry, path))
+            {
+                return (EEXIST, 0, 0, 0);
+            }
+            let child = (5..MAX_NODES).find(|&index| {
+                !tree[index].is_dir && tree[index].len == 0 && tree[index].count == 0
+            });
+            let Some(child) = child else {
+                return (ENOMEM, 0, 0, 0);
+            };
+            tree[child] = EMPTY_NODE;
+            tree[child].writable = true;
+            let entry = tree[dir].count;
+            write_name(&mut tree[dir].entries[entry], path);
+            tree[dir].entries[entry].node = child as u8;
+            tree[dir].count += 1;
+            match alloc_desc(child) {
+                Some(desc) => (0, desc_token(desc), 0, 0),
+                None => (ENOMEM, 0, 0, 0),
+            }
+        }
+        OP_UNLINK => {
+            let Some(dir) = token.checked_sub(1).map(|value| value as usize) else {
+                return (EINVAL, 0, 0, 0);
+            };
+            if dir >= MAX_NODES || path.is_empty() || path.len() > NAME_MAX {
+                return (EINVAL, 0, 0, 0);
+            }
+            if !tree[dir].is_dir || !tree[dir].writable {
+                return (EACCES, 0, 0, 0);
+            }
+            let Some(index) = tree[dir].entries[..tree[dir].count]
+                .iter()
+                .position(|entry| same_name(entry, path))
+            else {
+                return (ENOENT, 0, 0, 0);
+            };
+            for slot in index..tree[dir].count - 1 {
+                tree[dir].entries[slot] = tree[dir].entries[slot + 1];
+            }
+            tree[dir].count -= 1;
+            (0, 0, 0, 0)
+        }
+        OP_CLOSE => {
+            if let Some(index) = desc_index(token) {
+                // SAFETY: single server thread.
+                (unsafe { descs() })[index] = EMPTY_DESC;
+                (0, 0, 0, 0)
+            } else {
+                (EBADF, 0, 0, 0)
+            }
+        }
+        _ => (EINVAL, 0, 0, 0),
+    }
+}
+
+fn serve_request(server: &Server, request_base: *const u8, reply_base: *mut u8) {
+    let slot = get_u32(request_base, 8) as usize;
+    if slot >= SLOTS {
+        return;
+    }
+    let req = unsafe { request_base.add((slot + 1) * SLOT) };
+    let reply = unsafe { reply_base.add((slot + 1) * SLOT) };
+    let epoch = get_u64(req, 16);
+    let request_id = get_u64(req, 24);
+    let token = get_u64(req, 32);
+    let arg0 = get_u64(req, 40);
+    let arg1 = get_u64(req, 48);
+    let payload_len = get_u32(req, 56) as usize;
+    let path_len = get_u16(req, 60) as usize;
+    let op = unsafe { core::ptr::read_volatile(req.add(7)) };
+
+    if get_u32(req, 0) != u32::from_le_bytes(*b"XFS1")
+        || get_u16(req, 4) != PROTOCOL_VERSION as u16
+        || unsafe { core::ptr::read_volatile(req.add(6)) } != 0
+        || epoch != server.epoch
+        || payload_len > MAX_INLINE
+        || path_len > payload_len
+        || path_len > MAX_PATH
+    {
+        reply_header(reply, ESTALE, slot, server.epoch, request_id, token, 0, 0, 0);
+        return;
+    }
+
+    // The request and reply occupy the same slot index in their own objects.
+    let mut path = [0u8; MAX_PATH];
+    copy_from_slot(req, HEADER, &mut path[..path_len]);
+    let data_len = payload_len - path_len;
+    if data_len > MAX_IO {
+        reply_header(reply, EINVAL, slot, server.epoch, request_id, token, 0, 0, 0);
+        return;
+    }
+    let mut data = [0u8; MAX_IO];
+    if data_len != 0 {
+        copy_from_slot(req, HEADER + path_len, &mut data[..data_len]);
+    }
+
+    let (status, arg0_out, arg1_out, out_len) = dispatch(
+        op,
+        token,
+        arg0,
+        arg1,
+        &path[..path_len],
+        &data[..data_len],
+        reply,
+    );
+    reply_header(
+        reply,
+        status,
+        slot,
+        server.epoch,
+        request_id,
+        token,
+        arg0_out,
+        arg1_out,
+        out_len,
+    );
+}
+
+fn start(boot: &BootInfo) -> i32 {
+    let Some(bootstrap) = boot.handle(0) else {
+        return 1;
+    };
+    // The bootstrap endpoint carries two control endpoints. The kernel owns
+    // the receive side of `control_in` and the send side of `control_out`, so
+    // each message queue has exactly one consumer.
+    let message = match recv(bootstrap, 60_000) {
+        Ok(message) => message,
+        Err(_) => return 2,
+    };
+    if message.words[0] != TAG_MOUNT_INIT || message.cap == 0 {
+        return 3;
+    }
+    let server = Server {
+        mount_id: message.words[1],
+        epoch: message.words[2],
+    };
+    if message.words[3] != PROTOCOL_VERSION {
+        return 4;
+    }
+    let control_in = message.cap;
+    let message = match recv(bootstrap, 60_000) {
+        Ok(message) => message,
+        Err(_) => return 11,
+    };
+    if message.words[0] != TAG_MOUNT_REPLY_CAP || message.cap == 0 {
+        return 12;
+    }
+    if message.words[1] != server.mount_id
+        || message.words[2] != server.epoch
+        || message.words[3] != PROTOCOL_VERSION
+    {
+        return 13;
+    }
+    let control_out = message.cap;
+    let _ = close(bootstrap);
+    if send(
+        control_out,
+        [TAG_MOUNT_READY, server.mount_id, server.epoch, 1],
+        5_000,
+    )
+    .is_err()
+    {
+        return 5;
+    }
+    init_tree();
+    serve(&server, control_in, control_out)
+}
+
+fn serve(server: &Server, control_in: u64, control_out: u64) -> i32 {
+    let mut attach_id = 0;
+    loop {
+        let message = match recv(control_in, 60_000) {
+            Ok(message) => message,
+            // Revocation makes the endpoint unusable; a detach or a finished
+            // client is a clean shutdown, not a fault.
+            Err(_) => return 0,
+        };
+        match message.words[0] {
+            TAG_CAP_REQUEST => {
+                if let Err(code) = map(message.cap, REQ_BASE as u64, false, false) {
+                    println!("fs-server: map request {}", code);
+                    return 6;
+                }
+            }
+            TAG_CAP_REPLY => {
+                if let Err(code) = map(message.cap, RPY_BASE as u64, true, false) {
+                    println!("fs-server: map reply {}", code);
+                    return 7;
+                }
+            }
+            TAG_CAP_LIFETIME => {
+                // Held until exit; the kernel revokes it on detach.
+            }
+            TAG_ATTACH_INIT => {
+                if message.words[2] != server.mount_id || message.words[3] != server.epoch {
+                    return 8;
+                }
+                attach_id = message.words[1];
+            }
+            TAG_ATTACH_PARENT => {
+                // The parent token selects the subtree. It is a server-owned
+                // name hint: the kernel already checked the rights the client
+                // opened through, and the server cannot widen them.
+                if send(
+                    control_out,
+                    [TAG_ATTACH_READY, attach_id, server.mount_id, server.epoch],
+                    5_000,
+                )
+                .is_err()
+                {
+                    return 9;
+                }
+            }
+            TAG_REQUEST => {
+                if message.words[1] != attach_id || message.words[3] != server.epoch {
+                    continue;
+                }
+                let request = message.words[2];
+                serve_request(server, REQ_BASE as *const u8, RPY_BASE as *mut u8);
+                if send(
+                    control_out,
+                    [TAG_REPLY, attach_id, request, server.epoch],
+                    5_000,
+                )
+                .is_err()
+                {
+                    return 10;
+                }
+            }
+            TAG_DETACH => return 0,
+            _ => {}
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn xero_main(boot: &BootInfo) -> i32 {
+    println!("fs-server: starting");
+    let code = start(boot);
+    if code != 0 {
+        println!("fs-server: failed {}", code);
+    }
+    exit(code)
+}

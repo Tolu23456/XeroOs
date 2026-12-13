@@ -165,6 +165,11 @@ impl Rights {
         self.0 == 0
     }
 
+    /// The raw bitmask, for wire records that carry a rights set.
+    pub const fn mask(self) -> u32 {
+        self.0
+    }
+
     /// Build a rights set from a user-supplied mask.
     ///
     /// Returns `None` for a mask with bits the kernel does not define, so an
