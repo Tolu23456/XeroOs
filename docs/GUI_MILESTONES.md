@@ -202,7 +202,7 @@ The file browser starts from a directory capability granted by the supervisor. I
 - Revoke an app's surface while it is updating. The compositor must stop accepting updates and must not access a freed or revoked mapping.
 - Kill a rendering app while it owns queued work. Queued messages are drained or discarded under a deadline, and its surfaces and handles are released.
 - Kill or freeze the display service in a test. The kernel remains responsive, the supervisor reports the failure, and restart does not revive stale surface handles.
-- Measure close-to-full-reclaim time for CPU-bound, input-blocked, and IPC-blocked apps against the documented 250-ms Yield target. Measure resource reclaim, not only process exit status.
+- Measure close-to-full-reclaim time for CPU-bound, input-blocked, and IPC-blocked apps against the documented bound of one scheduling timeslice plus one syscall. Record actual QEMU timing and measure resource reclaim, not only process exit status.
 - Measure input and compositor latency during one saturated application. Document the target and the QEMU/hardware conditions under which it is met.
 
 ### Usability scope
