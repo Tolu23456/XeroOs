@@ -265,9 +265,21 @@ fn run_script(dir: u64, name: &[u8]) -> i32 {
     let mut len = 0;
     loop {
         if len == SCRIPT_MAX {
-            let _ = close(file);
-            let _ = write(b"xsh: script: too long\n");
-            return 1;
+            // The buffer is full. A file that ends exactly here is valid; only
+            // a byte still waiting past the limit makes the script too long.
+            let mut probe = [0u8; 1];
+            match read(file, &mut probe) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let _ = close(file);
+                    let _ = write(b"xsh: script: too long\n");
+                    return 1;
+                }
+                Err(_) => {
+                    let _ = close(file);
+                    return 1;
+                }
+            }
         }
         let want = core::cmp::min(SCRIPT_MAX - len, IO_CHUNK);
         match read(file, &mut source[len..len + want]) {
@@ -290,19 +302,24 @@ fn run_script(dir: u64, name: &[u8]) -> i32 {
 
         let mut tokens: [&[u8]; MAX_ARGS] = [EMPTY; MAX_ARGS];
         let mut count = 0;
+        let mut overflow = false;
         for token in line.split(|&byte| byte == b' ' || byte == b'\t') {
             if token.is_empty() {
                 continue;
             }
             if count == MAX_ARGS {
+                // Do not run the prefix of a line that overflowed: the user
+                // asked for more arguments than the shell can pass, so the
+                // command is rejected as a whole rather than truncated.
                 let _ = write(b"xsh: too many arguments\n");
                 status = 2;
+                overflow = true;
                 break;
             }
             tokens[count] = token;
             count += 1;
         }
-        if count == 0 {
+        if count == 0 || overflow {
             continue;
         }
         let code = dispatch(dir, &tokens[..count]);
