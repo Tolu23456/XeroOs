@@ -535,6 +535,20 @@ impl File {
     }
 }
 
+impl Drop for File {
+    fn drop(&mut self) {
+        // A server-backed open description owns a server descriptor until the
+        // attachment ends. Publish a best-effort close on the last reference so
+        // the server can reuse the descriptor. The drop path never waits for a
+        // reply: the slot is reclaimed by the next request's drainer.
+        if let FileBackend::ServerProxy(proxy) = &self.backend {
+            if !self.authority.as_ref().is_some_and(|node| node.is_revoked()) {
+                crate::fsproxy::close_dropped(proxy);
+            }
+        }
+    }
+}
+
 /// Build the demo tree and return its read-only and writable subtrees.
 ///
 /// The root itself is not returned, so neither handle can name the other

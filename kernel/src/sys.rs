@@ -156,9 +156,10 @@ pub(crate) const MAX_IMAGE_BYTES: usize = 64 * 1024;
 /// Frames a spawned service may hold before it must free something.
 const CHILD_SOFT_FRAMES: usize = 64;
 const CHILD_HARD_FRAMES: usize = 256;
-/// Largest single file read or write, in bytes. Keeps the kernel-side bounce
-/// buffer small; a caller loops for more, and POSIX short reads are legal.
-const MAX_FILE_IO: usize = 1024;
+/// Largest single file read or write, in bytes. A proxy transfer carries the
+/// whole inline slot and copies once between the ring and user memory; the
+/// tmpfs path still uses a bounded kernel buffer for the same bound.
+const MAX_FILE_IO: usize = 4032;
 /// The largest single `SYS_READ`/`SYS_FILE_WRITE` a proxy request carries.
 pub(crate) const PROXY_FILE_IO: usize = crate::fsproxy::MAX_IO;
 const _: () = assert!(PROXY_FILE_IO == MAX_FILE_IO);
@@ -2034,17 +2035,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 Ok(cap) => match cap.object.file() {
                     Some(file) => match file.server_proxy_ref() {
                         Some(proxy) => {
-                            let mut buf = [0u8; MAX_FILE_IO];
-                            match crate::fsproxy::read(file, proxy, &mut buf[..len]) {
-                                Ok(count) => {
-                                    match crate::user::copy_to_user(
-                                        frame.rsi as usize,
-                                        &buf[..count],
-                                    ) {
-                                        Ok(()) => count as u64,
-                                        Err(code) => code,
-                                    }
-                                }
+                            // The destination was validated above. The proxy
+                            // copies the reply payload straight from its ring
+                            // slot into user memory; there is no kernel bounce
+                            // buffer on this path.
+                            match crate::fsproxy::read(file, proxy, frame.rsi as usize, len) {
+                                Ok(count) => count as u64,
                                 Err(code) => code,
                             }
                         }
@@ -2064,27 +2060,47 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             };
         }
         SYS_FILE_WRITE => {
-            let mut buf = [0u8; MAX_FILE_IO];
-            frame.rax = match crate::user::copy_from_user(
-                frame.rsi as usize,
-                frame.rdx as usize,
-                &mut buf,
-            ) {
-                Ok(len) => match current_domain().cap(frame.rdi, Rights::WRITE) {
-                    Ok(cap) => match cap.object.file() {
-                        Some(file) => match file.server_proxy_ref() {
-                            Some(proxy) => match crate::fsproxy::write(file, proxy, &buf[..len]) {
+            let len = frame.rdx as usize;
+            if len > MAX_FILE_IO {
+                frame.rax = EINVAL;
+                return;
+            }
+            let domain = current_domain();
+            // Validate before the write moves the offset: a bad source must not
+            // consume a file position the caller never supplied.
+            if let Err(code) =
+                crate::user::validate_in(&domain, frame.rsi as usize, len, false)
+            {
+                frame.rax = code;
+                return;
+            }
+            frame.rax = match domain.cap(frame.rdi, Rights::WRITE) {
+                Ok(cap) => match cap.object.file() {
+                    Some(file) => match file.server_proxy_ref() {
+                        Some(proxy) => {
+                            // The proxy copies the validated bytes straight into
+                            // its request slot; no kernel bounce buffer.
+                            match crate::fsproxy::write(file, proxy, frame.rsi as usize, len) {
                                 Ok(count) => count as u64,
                                 Err(code) => code,
-                            },
-                            None => match file.write(&buf[..len]) {
-                                Ok(count) => count as u64,
+                            }
+                        }
+                        None => {
+                            let mut buf = [0u8; MAX_FILE_IO];
+                            match crate::user::copy_from_user(
+                                frame.rsi as usize,
+                                len,
+                                &mut buf,
+                            ) {
+                                Ok(len) => match file.write(&buf[..len]) {
+                                    Ok(count) => count as u64,
+                                    Err(code) => code,
+                                },
                                 Err(code) => code,
-                            },
-                        },
-                        None => EBADF,
+                            }
+                        }
                     },
-                    Err(code) => code,
+                    None => EBADF,
                 },
                 Err(code) => code,
             };
@@ -3012,6 +3028,25 @@ static FSSUPERVISOR_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fss
 static FSCLIENT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fsclient.elf"));
 static FSTHREADBOMB_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/fsthreadbomb.elf"));
+static FSREADER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fsreader.elf"));
+
+/// Render a decimal `usize` into the tail of `buffer` for an argv string. The
+/// concurrent-read supervisor maps the fsreader image and needs its byte
+/// length; passing it as an argument keeps the supervisor free of an ELF
+/// parser and keeps the kernel bootstrap ABI unchanged.
+fn decimal_bytes(mut value: usize, buffer: &mut [u8; 20]) -> &[u8] {
+    let mut index = buffer.len();
+    if value == 0 {
+        index -= 1;
+        buffer[index] = b'0';
+    }
+    while value != 0 {
+        index -= 1;
+        buffer[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    &buffer[index..]
+}
 
 /// Prepare the filesystem-server processes and exec the T6 supervisor.
 ///
@@ -3298,8 +3333,42 @@ pub extern "C" fn fs_supervisor(_arg: usize) -> ! {
     handles.push(client_process);
     handles.push(client_job_handle);
 
-    let no_args: [&[u8]; 0] = [];
-    let Ok((entry, _)) = crate::elf::exec(domain, FSSUPERVISOR_IMAGE, &handles, &no_args) else {
+    // The concurrent-read test must spawn its clients with `SYS_SPAWN_FDS`, so
+    // the supervisor needs the client image in its own address space. Pack the
+    // ELF into a read-only memory object and pass the handle; the byte length
+    // travels as argv[0].
+    let pages = (FSREADER_IMAGE.len() + 4095) / 4096;
+    let image_owner = crate::thread::current_domain_arc();
+    let image = Arc::new(
+        MemoryObject::new(pages, &image_owner).expect("fs-supervisor: reader image frames"),
+    );
+    for page in 0..pages {
+        let offset = page * 4096;
+        let bytes = (FSREADER_IMAGE.len() - offset).min(4096);
+        let destination = crate::memory::phys_to_virt(
+            image.frame(page).expect("fs-supervisor: reader image page"),
+        ) as *mut u8;
+        // SAFETY: the object owns `pages` fresh frames and `bytes` fits in the
+        // remaining image bytes of this page.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                FSREADER_IMAGE.as_ptr().add(offset),
+                destination,
+                bytes,
+            );
+        }
+    }
+    let image_object =
+        Object::try_arc(|| Object::Memory(image)).expect("fs-supervisor: reader image object");
+    let image_handle = domain
+        .install_cap(image_object, Rights::MAP | Rights::READ)
+        .expect("fs-supervisor: reader image handle");
+    handles.push(image_handle);
+
+    let mut length_buffer = [0u8; 20];
+    let length_arg = decimal_bytes(FSREADER_IMAGE.len(), &mut length_buffer);
+    let args = [length_arg];
+    let Ok((entry, _)) = crate::elf::exec(domain, FSSUPERVISOR_IMAGE, &handles, &args) else {
         println!("fs-supervisor: exec refused");
         fs_supervisor_halt()
     };

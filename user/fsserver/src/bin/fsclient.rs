@@ -12,13 +12,17 @@ use libxero::{exit, open, println, read, recv, send, BootInfo};
 
 const READ: u64 = 1;
 const TAG_ABOUT_TO_READ: u64 = 0x534C4F57;
+/// The kernel spawns this client at boot, before the supervisor has run the
+/// mount tests that precede the kill test. Under TCG that can take much longer
+/// than a few seconds, so wait for the handoff rather than exiting early.
+const HANDOFF_TIMEOUT_MS: u64 = 60_000;
 
 #[no_mangle]
 pub extern "C" fn xero_main(boot: &BootInfo) -> i32 {
     let Some(endpoint) = boot.handle(0) else {
         return 1;
     };
-    let Ok(message) = recv(endpoint, 5_000) else {
+    let Ok(message) = recv(endpoint, HANDOFF_TIMEOUT_MS) else {
         return 2;
     };
     if message.cap == 0 {

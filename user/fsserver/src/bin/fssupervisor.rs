@@ -14,8 +14,9 @@
 #![no_main]
 
 use libxero::{
-    attenuate, close, create, exit, file_write, fs_attach, fs_mount, job_kill, open, ping, println,
-    read, recv, revoke, rights, seek, send_cap, unlink, wait, BootInfo, EACCES, ESTALE,
+    attenuate, close, create, exit, file_write, fs_attach, fs_mount, job_kill, map, open, ping,
+    println, read, recv, revoke, rights, seek, send_cap, spawn_fds, unlink, wait, BootInfo, EACCES,
+    ESTALE,
 };
 
 const MODE_CREATE: u64 = 0;
@@ -34,6 +35,8 @@ const TAG_ABOUT_TO_READ: u64 = 0x534C4F57;
 const KILL_DELAY_PINGS: usize = 2_000;
 /// Status the kernel records when a job kill stops a process.
 const KILLED_STATUS: u64 = 0x4B11_0000;
+/// Where the supervisor maps the fsreader ELF the kernel handed it.
+const READER_IMAGE_BASE: u64 = 0x5000_0000;
 
 struct Handles {
     manager: u64,
@@ -46,16 +49,42 @@ struct Handles {
     client_endpoint: u64,
     client_process: u64,
     client_job: u64,
+    reader_image: u64,
+}
+
+fn parse_length(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0usize;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((byte - b'0') as usize)?;
+    }
+    Some(value)
 }
 
 fn read_exact(dir: u64, path: &[u8], expected: &[u8]) -> bool {
-    let Ok(handle) = open(dir, path, READ) else {
-        return false;
+    let handle = match open(dir, path, READ) {
+        Ok(handle) => handle,
+        Err(code) => {
+            println!("fs-mount: read_exact open code={}", code);
+            return false;
+        }
     };
     let mut buffer = [0u8; 64];
     let ok = match read(handle, &mut buffer) {
-        Ok(count) => count == expected.len() && &buffer[..count] == expected,
-        Err(_) => false,
+        Ok(count) if count == expected.len() && &buffer[..count] == expected => true,
+        Ok(count) => {
+            println!("fs-mount: read_exact short count={}", count);
+            false
+        }
+        Err(code) => {
+            println!("fs-mount: read_exact read code={}", code);
+            false
+        }
     };
     let _ = close(handle);
     ok
@@ -102,6 +131,9 @@ fn run(boot: &BootInfo) -> i32 {
     let Some(client_job) = boot.handle(9) else {
         return fail("no client job");
     };
+    let Some(reader_image) = boot.handle(10) else {
+        return fail("no reader image");
+    };
     let handles = Handles {
         manager,
         bootstrap_a,
@@ -113,6 +145,7 @@ fn run(boot: &BootInfo) -> i32 {
         client_endpoint,
         client_process,
         client_job,
+        reader_image,
     };
 
     // Mount A: create, attach, read the read-only tree, then write through the
@@ -135,6 +168,31 @@ fn run(boot: &BootInfo) -> i32 {
         Err(code) => return fail_code("attach A", code),
     };
     println!("fs-mount: attached client=A");
+
+    // A second attachment on the same mount gets its own ring pair. Both read
+    // independently; revoking and detaching one must leave the other usable.
+    let client_a2 = match fs_attach(mount_a, TIMEOUT_MS) {
+        Ok(handle) => handle,
+        Err(code) => return fail_code("attach A second", code),
+    };
+    if !read_exact(client_a, b"hello", HELLO) {
+        return fail("read hello on first attachment");
+    }
+    if !read_exact(client_a2, b"hello", HELLO) {
+        return fail("read hello on second attachment");
+    }
+    if revoke(client_a2).is_err() {
+        return fail("revoke second attachment");
+    }
+    match open(client_a2, b"hello", READ) {
+        Err(code) if code == EACCES => {}
+        _ => return fail("second attachment still usable after revoke"),
+    }
+    let _ = close(client_a2);
+    if !read_exact(client_a, b"hello", HELLO) {
+        return fail("first attachment after sibling detach");
+    }
+    println!("fs-mount: multi-attach ok");
 
     if !read_exact(client_a, b"hello", HELLO) {
         return fail("read hello");
@@ -167,6 +225,54 @@ fn run(boot: &BootInfo) -> i32 {
     let _ = close(tmp);
     println!("fs-mount: read-write ok");
     println!("fs-rpc: ok (protocol v2, rings, credit)");
+
+    // The server has 16 descriptors. Dropping a File must publish CLOSE, or
+    // this sequential open/close loop would exhaust the table before the 17th
+    // open and fail with ENOMEM.
+    for _ in 0..20 {
+        let Ok(handle) = open(client_a, b"hello", READ) else {
+            return fail("close loop open");
+        };
+        if close(handle).is_err() {
+            return fail("close loop close");
+        }
+    }
+    if !read_exact(client_a, b"hello", HELLO) {
+        return fail("read after close loop");
+    }
+    println!("fs-mount: close-reclaimed");
+
+    // Larger direct proxy I/O: the whole inline slot (4032 bytes), not the old
+    // 1024-byte bounce-buffer cap. The server's per-file data limit is 2048, so
+    // a 2000-byte write and read proves both directions above 1024.
+    let Ok(tmp_big) = open(client_a, b"tmp", READ_WRITE) else {
+        return fail("open tmp for big io");
+    };
+    let Ok(big) = create(tmp_big, b"big") else {
+        return fail("create big");
+    };
+    let mut payload = [0u8; 2000];
+    for (index, byte) in payload.iter_mut().enumerate() {
+        *byte = (index % 251) as u8;
+    }
+    match file_write(big, &payload) {
+        Ok(2000) => {}
+        _ => return fail("big write"),
+    }
+    if seek(big, 0, 0).is_err() {
+        return fail("big seek");
+    }
+    let mut readback = [0u8; 2000];
+    match read(big, &mut readback) {
+        Ok(2000) if readback == payload => {}
+        _ => return fail("big read"),
+    }
+    let _ = close(big);
+    if unlink(tmp_big, b"big").is_err() {
+        return fail("unlink big");
+    }
+    let _ = close(tmp_big);
+    println!("fs-rpc: big-io ok");
 
     // Restart: the replacement server completes MOUNT_READY before the epoch
     // advances. The old root handle must now be stale, not silently remapped.
@@ -215,6 +321,39 @@ fn run(boot: &BootInfo) -> i32 {
     }
     println!("fs-mount: mount-b-isolated");
 
+    // Two processes spawned with SYS_SPAWN_FDS inherit clones of the same
+    // attached directory handle and therefore share one kernel attachment.
+    // Their reads are in flight together; the reply drainer must match each by
+    // request ID and neither may consume the other's result.
+    let Some(length) = boot.arg(0).and_then(parse_length) else {
+        return fail("reader image length");
+    };
+    if map(handles.reader_image, READER_IMAGE_BASE, false, false).is_err() {
+        return fail("map reader image");
+    }
+    // SAFETY: the kernel mapped `length` bytes of the embedded fsreader ELF at
+    // READER_IMAGE_BASE and the length argument came from that same image.
+    let reader =
+        unsafe { core::slice::from_raw_parts(READER_IMAGE_BASE as *const u8, length) };
+    let Ok(first_reader) = spawn_fds(reader, &[client_b]) else {
+        return fail("spawn first reader");
+    };
+    let Ok(second_reader) = spawn_fds(reader, &[client_b]) else {
+        return fail("spawn second reader");
+    };
+    match wait(first_reader, TIMEOUT_MS) {
+        Ok(0) => {}
+        _ => return fail("first concurrent reader"),
+    }
+    match wait(second_reader, TIMEOUT_MS) {
+        Ok(0) => {}
+        _ => return fail("second concurrent reader"),
+    }
+    if !read_exact(client_b, b"hello", HELLO) {
+        return fail("read after concurrent readers");
+    }
+    println!("fs-mount: concurrent-attach ok");
+
     // A read-only open cannot be widened by the handle table: the kernel checks
     // WRITE before it would send anything to the server.
     let Ok(hello) = open(client_b, b"hello", READ) else {
@@ -244,7 +383,7 @@ fn run(boot: &BootInfo) -> i32 {
     {
         return fail("hand client dir");
     }
-    match recv(handles.client_endpoint, 5_000) {
+    match recv(handles.client_endpoint, 60_000) {
         Ok(message) if message.words[0] == TAG_ABOUT_TO_READ => {}
         _ => return fail("client never reported"),
     }

@@ -12,12 +12,19 @@
 #![no_std]
 #![no_main]
 
-use libxero::{close, exit, map, println, recv, send, BootInfo};
+use libxero::{close, exit, map, println, recv, send, unmap, BootInfo};
 
-/// Request ring mapping. Read-only to this process.
+/// First request-ring mapping. Read-only to this process. Attachment `n` maps
+/// its request ring at `REQ_BASE + n * RING_STRIDE`.
 const REQ_BASE: usize = 0x3000_0000;
-/// Reply ring mapping. Writable to this process.
+/// First reply-ring mapping. Writable to this process. Attachment `n` maps its
+/// reply ring at `RPY_BASE + n * RING_STRIDE`.
 const RPY_BASE: usize = 0x3100_0000;
+/// Distance between attachment mappings. Nine pages need 0x9000 bytes; a
+/// 1 MiB stride keeps the two directions disjoint and easy to audit.
+const RING_STRIDE: usize = 0x0010_0000;
+/// Concurrent attachments this server supports on one mount.
+const MAX_ATTACH: usize = 8;
 
 const TAG_MOUNT_INIT: u64 = 0x4D49;
 const TAG_MOUNT_REPLY_CAP: u64 = 0x4D4F;
@@ -45,6 +52,8 @@ const HEADER: usize = 64;
 /// Bytes in one ring page/slot.
 const SLOT: usize = 4096;
 const SLOTS: usize = 8;
+/// One control page plus the eight slots, matching the kernel's `RING_PAGES`.
+const RING_PAGES: usize = SLOTS + 1;
 /// Bytes available after the header in one 4 KiB slot.
 const MAX_INLINE: usize = 4096 - HEADER;
 const NAME_MAX: usize = 32;
@@ -53,7 +62,8 @@ const MAX_DATA: usize = 2048;
 const MAX_ENTRIES: usize = 8;
 const MAX_DESCS: usize = 16;
 const MAX_PATH: usize = 128;
-const MAX_IO: usize = 1024;
+/// Inline I/O bound: a 4 KiB slot minus the fixed header.
+const MAX_IO: usize = SLOT - HEADER;
 /// Node whose first read stalls so the supervisor can kill a client with a
 /// request outstanding. It is still a normal read-only file later.
 const SLOW_NODE: usize = 5;
@@ -564,15 +574,31 @@ fn dispatch(
     }
 }
 
-fn serve_request(server: &Server, request_base: *const u8, reply_base: *mut u8) {
-    let slot = get_u32(request_base, 8) as usize;
-    if slot >= SLOTS {
-        return;
+fn serve_request(server: &Server, request_id: u64, request_base: *const u8, reply_base: *mut u8) {
+    // The notification carries the request ID but not the slot, and page zero
+    // of the object is the control page rather than a request header. Find the
+    // slot by request ID so a sibling attachment or a reused slot can never
+    // make the server answer a stale record.
+    let mut found = None;
+    for candidate in 0..SLOTS {
+        let req = unsafe { request_base.add((candidate + 1) * SLOT) };
+        if get_u32(req, 0) == u32::from_le_bytes(*b"XFS1")
+            && get_u16(req, 4) == PROTOCOL_VERSION as u16
+            && unsafe { core::ptr::read_volatile(req.add(6)) } == 0
+            && get_u64(req, 16) == server.epoch
+            && get_u64(req, 24) == request_id
+        {
+            found = Some(candidate);
+            break;
+        }
     }
+    let Some(slot) = found else {
+        println!("fs-server: request {} has no live slot", request_id);
+        return;
+    };
     let req = unsafe { request_base.add((slot + 1) * SLOT) };
     let reply = unsafe { reply_base.add((slot + 1) * SLOT) };
     let epoch = get_u64(req, 16);
-    let request_id = get_u64(req, 24);
     let token = get_u64(req, 32);
     let arg0 = get_u64(req, 40);
     let arg1 = get_u64(req, 48);
@@ -580,10 +606,7 @@ fn serve_request(server: &Server, request_base: *const u8, reply_base: *mut u8) 
     let path_len = get_u16(req, 60) as usize;
     let op = unsafe { core::ptr::read_volatile(req.add(7)) };
 
-    if get_u32(req, 0) != u32::from_le_bytes(*b"XFS1")
-        || get_u16(req, 4) != PROTOCOL_VERSION as u16
-        || unsafe { core::ptr::read_volatile(req.add(6)) } != 0
-        || epoch != server.epoch
+    if epoch != server.epoch
         || payload_len > MAX_INLINE
         || path_len > payload_len
         || path_len > MAX_PATH
@@ -677,60 +700,143 @@ fn start(boot: &BootInfo) -> i32 {
     serve(&server, control_in, control_out)
 }
 
+/// One live attachment's mapped ring pair and the capability handles it was
+/// given. The kernel normally revokes those lineages on detach; when it leaves
+/// them alive because a queued request still needs the mapping, this server
+/// unmaps and closes them itself in the detach branch.
+#[derive(Clone, Copy)]
+struct Attach {
+    id: u64,
+    used: bool,
+    request_cap: u64,
+    reply_cap: u64,
+    lifetime_cap: u64,
+}
+
+const FREE_ATTACH: Attach = Attach {
+    id: 0,
+    used: false,
+    request_cap: 0,
+    reply_cap: 0,
+    lifetime_cap: 0,
+};
+
+fn attach_index(attachments: &[Attach; MAX_ATTACH], id: u64) -> Option<usize> {
+    attachments
+        .iter()
+        .position(|attachment| attachment.used && attachment.id == id)
+}
+
+fn attach_slot(attachments: &mut [Attach; MAX_ATTACH], id: u64) -> Option<usize> {
+    if let Some(index) = attach_index(attachments, id) {
+        return Some(index);
+    }
+    let index = attachments.iter().position(|attachment| !attachment.used)?;
+    attachments[index] = FREE_ATTACH;
+    attachments[index].id = id;
+    attachments[index].used = true;
+    Some(index)
+}
+
+fn request_base(index: usize) -> u64 {
+    (REQ_BASE + index * RING_STRIDE) as u64
+}
+
+fn reply_base(index: usize) -> u64 {
+    (RPY_BASE + index * RING_STRIDE) as u64
+}
+
 fn serve(server: &Server, control_in: u64, control_out: u64) -> i32 {
-    let mut attach_id = 0;
+    let mut attachments = [FREE_ATTACH; MAX_ATTACH];
+    // The kernel serializes attach handshakes per mount, so one pending ID is
+    // enough to answer the ATTACH_PARENT that follows ATTACH_INIT.
+    let mut pending = 0u64;
     loop {
         let message = match recv(control_in, 60_000) {
             Ok(message) => message,
-            // Revocation makes the endpoint unusable; a detach or a finished
-            // client is a clean shutdown, not a fault.
+            // Revocation makes the endpoint unusable; a finished mount is a
+            // clean shutdown, not a fault.
             Err(_) => return 0,
         };
         match message.words[0] {
             TAG_CAP_REQUEST => {
-                if let Err(code) = map(message.cap, REQ_BASE as u64, false, false) {
+                if message.words[2] != server.mount_id || message.words[3] != server.epoch {
+                    return 8;
+                }
+                let id = message.words[1];
+                let Some(index) = attach_slot(&mut attachments, id) else {
+                    println!("fs-server: attachment table full");
+                    return 6;
+                };
+                if let Err(code) = map(message.cap, request_base(index), false, false) {
                     println!("fs-server: map request {}", code);
                     return 6;
                 }
+                attachments[index].request_cap = message.cap;
             }
             TAG_CAP_REPLY => {
-                if let Err(code) = map(message.cap, RPY_BASE as u64, true, false) {
+                let Some(index) = attach_index(&attachments, message.words[1]) else {
+                    return 7;
+                };
+                if let Err(code) = map(message.cap, reply_base(index), true, false) {
                     println!("fs-server: map reply {}", code);
                     return 7;
                 }
+                attachments[index].reply_cap = message.cap;
             }
             TAG_CAP_LIFETIME => {
-                // Held until exit; the kernel revokes it on detach.
+                let Some(index) = attach_index(&attachments, message.words[1]) else {
+                    return 8;
+                };
+                attachments[index].lifetime_cap = message.cap;
             }
             TAG_ATTACH_INIT => {
                 if message.words[2] != server.mount_id || message.words[3] != server.epoch {
                     return 8;
                 }
-                attach_id = message.words[1];
+                if attach_index(&attachments, message.words[1]).is_none() {
+                    return 8;
+                }
+                pending = message.words[1];
             }
             TAG_ATTACH_PARENT => {
                 // The parent token selects the subtree. It is a server-owned
                 // name hint: the kernel already checked the rights the client
                 // opened through, and the server cannot widen them.
+                if pending == 0 {
+                    return 9;
+                }
                 if send(
                     control_out,
-                    [TAG_ATTACH_READY, attach_id, server.mount_id, server.epoch],
+                    [TAG_ATTACH_READY, pending, server.mount_id, server.epoch],
                     5_000,
                 )
                 .is_err()
                 {
                     return 9;
                 }
+                pending = 0;
             }
             TAG_REQUEST => {
-                if message.words[1] != attach_id || message.words[3] != server.epoch {
+                let id = message.words[1];
+                if message.words[3] != server.epoch {
                     continue;
                 }
+                let Some(index) = attach_index(&attachments, id) else {
+                    // A request whose attachment already detached is not an
+                    // authority grant; drop it without a reply.
+                    continue;
+                };
                 let request = message.words[2];
-                serve_request(server, REQ_BASE as *const u8, RPY_BASE as *mut u8);
+                serve_request(
+                    server,
+                    request,
+                    request_base(index) as *const u8,
+                    reply_base(index) as *mut u8,
+                );
                 if send(
                     control_out,
-                    [TAG_REPLY, attach_id, request, server.epoch],
+                    [TAG_REPLY, id, request, server.epoch],
                     5_000,
                 )
                 .is_err()
@@ -738,7 +844,28 @@ fn serve(server: &Server, control_in: u64, control_out: u64) -> i32 {
                     return 10;
                 }
             }
-            TAG_DETACH => return 0,
+            TAG_DETACH => {
+                // Only this attachment goes away. When a request was still
+                // queued, the kernel left the mapping alive for us; unmap it
+                // and drop the capability handles after the queue has drained.
+                // If the kernel already revoked the lineage, both calls fail
+                // harmlessly. The slot can then be reused by a later attach.
+                if let Some(index) = attach_index(&attachments, message.words[1]) {
+                    let attachment = attachments[index];
+                    let _ = unmap(request_base(index), RING_PAGES as u64);
+                    let _ = unmap(reply_base(index), RING_PAGES as u64);
+                    if attachment.request_cap != 0 {
+                        let _ = close(attachment.request_cap);
+                    }
+                    if attachment.reply_cap != 0 {
+                        let _ = close(attachment.reply_cap);
+                    }
+                    if attachment.lifetime_cap != 0 {
+                        let _ = close(attachment.lifetime_cap);
+                    }
+                    attachments[index] = FREE_ATTACH;
+                }
+            }
             _ => {}
         }
     }
