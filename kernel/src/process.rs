@@ -8,9 +8,10 @@
 //! would keep a dead address space alive for as long as any parent held the
 //! process handle.
 //!
-//! Waiting uses the same blocking rules as IPC: the waiter registers under the
-//! process lock before its state becomes `Blocked`, and the exiting side drains
-//! every waiter while holding that lock. Exactly one side wins any race.
+//! Waiting uses the same blocking rules as IPC: a waiter blocks and registers
+//! under the process lock, and the exiting side drains and wakes every waiter
+//! while holding that same lock. Exactly one side wins any race, and a woken
+//! waiter cannot return from `wait` or be reaped until the wake is delivered.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -63,18 +64,20 @@ impl Process {
     ///
     /// The first exit wins. A later call (for example, the fault path racing a
     /// normal exit) is ignored, so a supervisor never sees the status change.
+    ///
+    /// The waiter list lock is held across the wake, mirroring a job kill. A
+    /// woken waiter removes itself from the list under the same lock before it
+    /// can return from `wait`, exit, and be reaped, so this loop never touches
+    /// a freed thread record.
     pub fn exit(&self, status: u64) {
-        let waiters = {
-            let mut state = self.state.lock();
-            if state.status.is_some() {
-                return;
-            }
-            state.status = Some(status);
-            core::mem::take(&mut state.waiters)
-        };
-        for waiter in waiters {
-            // SAFETY: waiters are live, blocked threads that this process owns
-            // the wake for; the lock above serialized us with their removal.
+        let mut state = self.state.lock();
+        if state.status.is_some() {
+            return;
+        }
+        state.status = Some(status);
+        for waiter in core::mem::take(&mut state.waiters) {
+            // SAFETY: the waiter is a live record. It cannot leave `wait` or be
+            // reaped while `state` is held, because both paths take this lock.
             unsafe { thread::wake(waiter) };
         }
     }
