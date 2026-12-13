@@ -3,16 +3,26 @@
 **Repository:** `Tolu23456/XeroOs`<br>
 **Reviewed commit:** `6adac48` (`origin/master`)<br>
 **Review branch:** `security/audit-2026-12-13`<br>
-**Method:** read-only source review across boot/build, x86_64 architecture, memory/address spaces, process/thread/job lifecycle, capabilities/IPC/user pointers, devices/IOMMU/DMA, filesystem, ELF/exec, signals/syscall boundaries, userland, and `tools/xpm`; project-defined integration and unit tests were run in isolated emulation/host-test configurations.<br>
+**Method:** read-only source review across boot/build, x86_64 architecture, memory/address spaces, process/thread/job lifecycle, capabilities/IPC/user pointers, devices/IOMMU/DMA, filesystem, ELF/exec, signals/syscall boundaries, userland, and `tools/xpm`; active guest probes covered xsh input boundaries, malformed filesystem pointers, resource limits, and job kills in isolated QEMU TCG.<br>
 **Changes to OS source:** none. This branch adds only this report.
 
 ## Executive summary
 
-The review identified **five source-level security/robustness candidates**, including a reproduced SMP thread-cap panic and a reproduced `xpm` directory-replacement race, plus **one test-harness defect**. The most serious source-level candidate is a process-exit/waiter lifetime race that can make the kernel wake a freed thread record. Two other kernel candidates involve a user-memory copy racing remote capability revocation and a failed `exec` rollback returning to a partially unmapped old image. The APIC implementation accepts ACPI x2APIC entries while its local-APIC access path is xAPIC-only, which can prevent operation on affected hardware/configurations.
+The audit now records **eight security and robustness findings** plus **one test-harness defect**. Four findings have reproducible behavior: an SMP thread-cap panic, an `xpm` directory-replacement race, xsh execution of a truncated over-argument command, and xsh rejection of a script exactly at its buffer limit. The process-exit/waiter lifetime race remains the highest-risk source-derived kernel candidate. The user-memory copy/revocation race, failed `exec` rollback, and x2APIC mode mismatch also remain source-derived.
 
-The process-wait, user-copy/revocation, `exec` rollback, and x2APIC candidates remain source-derived. The SMP panic and `xpm` traversal race were reproduced; their test conditions are recorded below. No exploit payload, malicious firmware, process-wait race harness, user-copy/revocation race, or `exec` rollback fault injection was run. Severity is triage, not a claim of demonstrated exploitation. The test-harness issue is not a guest vulnerability and is listed separately.
+The process-wait, user-copy/revocation, `exec` rollback, and x2APIC candidates remain source-derived. The SMP panic, `xpm` traversal race, and both xsh behaviors were reproduced; test conditions are recorded below. The kill tests observed expected process statuses within a 250-ms wait timeout, but did not prove full resource reclaim within 250 ms. No process-wait race harness, user-copy/revocation race, or `exec` rollback fault injection was run. Severity is triage, not a claim of demonstrated exploitation. The test-harness issue is not a guest vulnerability and is listed separately.
 
 The checkout also contains a security audit dated 2026-12-12 documenting earlier issues and their reported remediation. Those older findings are not repeated here unless a distinct current-source issue was found.
+
+## Three Orders assessment
+
+| Order | Test result | Assessment |
+|---|---|---|
+| I — Yield | The frozen child and each of six spinning job members reported the kill status within individual 250-ms `SYS_WAIT` timeouts. | The stop path responded in the tested cases. This did not measure full thread, handle, and memory reclaim against one shared 250-ms deadline. The process-wait use-after-free candidate remains untested. |
+| II — Bound | The complete four-vCPU guest suite passed with 64 MiB assigned, including job thread/frame caps and the bounded fork-bomb probe. Separate six- and eight-vCPU runs reproduced a panic at the global 40-thread limit. | Per-job tested limits held, but global thread-cap exhaustion can still panic the kernel during SMP startup. This is a confirmed availability failure under the tested startup configuration. |
+| III — Consent | A null `SYS_OPEN` path pointer returned `EFAULT`; existing containment/read-only probes passed. No new unauthorized filesystem or capability access was reproduced. | The xsh over-argument behavior executes a requested child with truncated arguments, but the child received only the shell's existing directory capability. No authority escalation was demonstrated. The remote revocation/user-copy race remains source-derived. |
+
+The reproduced `xpm` traversal issue affects the host packaging utility, not the guest's filesystem capability boundary. The two xsh findings are command-validation defects, not demonstrated kernel Consent violations.
 
 ## Findings
 
@@ -100,6 +110,30 @@ Under x86_64 QEMU TCG with 512 MiB, the unmodified test worktree panicked during
 
 **Recommendation:** Make kernel-thread creation fallible at call sites that can exhaust the cap, reserve admission for essential kernel work, or size the cap to account for per-CPU baseline threads and startup workloads. Add a six- or eight-vCPU regression test that proves boot does not panic at the configured limit.
 
+### 7. xsh dispatches a truncated command after reporting too many arguments
+
+**Severity:** Low<br>
+**Confidence:** High<br>
+**Location:** `user/xsh/src/main.rs:271-289`
+
+When a script line exceeds `MAX_ARGS`, `run_script` prints `xsh: too many arguments` and sets status 2, but then dispatches the tokens accumulated before the overflow. A test line containing `run child alpha beta gamma delta epsilon zeta eta` printed the error and still spawned `child` with the truncated argument vector `child alpha beta gamma delta epsilon zeta`. The shell probe then failed because the shell exited nonzero.
+
+**Impact:** A malformed or over-limit command can still perform its prefix action. For `run`, the child runs with the shell's existing directory handle and truncated arguments. No capability escalation was observed, so this is not a demonstrated kernel Consent violation.
+
+**Recommendation:** Skip dispatch for the line as soon as token overflow is detected, and preserve the error status while continuing or stopping according to the shell's documented script policy.
+
+### 8. xsh rejects a script whose length equals `SCRIPT_MAX`
+
+**Severity:** Low<br>
+**Confidence:** High<br>
+**Location:** `user/xsh/src/main.rs:236-255`
+
+`run_script` checks `len == SCRIPT_MAX` before issuing the next read that would discover EOF. A 2047-byte script executed successfully. A 2048-byte script containing the same commands and harmless padding was rejected as `xsh: script: too long` before any command ran.
+
+**Impact:** The effective maximum is one byte below the declared 2048-byte limit. This is a boundary-handling defect, not a demonstrated Three Orders violation.
+
+**Recommendation:** When the buffer reaches its limit, probe for EOF without writing past the buffer; reject only if another byte exists.
+
 ## Test-harness issue (not a guest security finding)
 
 **Severity:** Low<br>
@@ -114,6 +148,10 @@ The test recipe appends `|| true` to the timed QEMU invocation, discarding both 
 - `PATH=/tmp/xero-cross/bin:$PATH make test ACCEL=tcg` — **PASS** on the ARM64 sandbox using x86_64 cross-compilers/binutils and QEMU TCG. The guest printed the expected boot, memory, paging, SMP, IRQ, IOMMU/DMA, filesystem, ELF/exec, IPC, signals, and userland markers; the recipe printed `PASS: xero booted ...`. QEMU was stopped by the test's 30-second timeout as designed. Because the recipe currently suppresses QEMU status, the marker-based PASS is not proof that no abnormal exit occurred after the last marker; see the harness issue above.
 - Five repeated four-vCPU TCG stress boots reached the guest test PASS marker and showed no `xero: PANIC` marker. The five runs used the disposable test worktree's 12-second timeout.
 - A separate four-vCPU TCG boot passed the complete test suite with 64 MiB assigned to QEMU; the guest reported 63 MiB total and 60 MiB free.
+- In the disposable worktree, a ring-3 `SYS_OPEN` call with a null path pointer and length 1 returned `EFAULT`; the extended filesystem probe then completed normally. The complete four-vCPU, 64-MiB guest suite passed.
+- The existing job probe was changed only in the disposable worktree so the frozen-child and spinning-child waits used 250-ms timeouts. The frozen child and all six fork-bomb children returned the expected kill status, and the complete suite passed. These per-child waits do not measure total job resource reclaim against a single 250-ms deadline.
+- An over-limit xsh script printed `xsh: too many arguments` and nevertheless ran the child with seven received arguments, proving that `run_script` dispatches the truncated prefix after overflow.
+- Boundary scripts of 2047 and 2048 bytes were tested. The 2047-byte case passed the shell integration probe; the 2048-byte case printed `xsh: script: too long` and did not execute the script. The latter run failed the normal shell-success marker as expected for this negative test.
 - The unmodified kernel panicked in six- and eight-vCPU TCG runs with 512 MiB. A temporary diagnostic print in the eight-vCPU run reported `THREAD SPAWN FAIL: name=irq-wait cpu=0 live=40`. In the disposable worktree only, increasing `MAX_THREADS` from 40 to 64 let the six- and eight-vCPU tests pass. The temporary instrumentation and Makefile changes were not included in this report branch.
 - A bounded race run against the freshly built, unmodified xpm executable made 20,159 atomic directory/symlink exchanges in a temporary package tree. One of 167 pack attempts produced a bundle containing the outside canary as `subdir/sentinel.txt`; the other 166 attempts rejected the symlink state. A separate test-only pause at the check/open boundary also reproduced the traversal. All fixtures and instrumentation stayed under `/tmp`.
 - `RUSTUP_TOOLCHAIN=nightly-aarch64-unknown-linux-gnu cargo test --offline --target aarch64-unknown-linux-gnu --manifest-path /home/ubuntu/xeroOS/tools/xpm/Cargo.toml` (run from `/tmp` to avoid the kernel custom-target Cargo config) — **19 passed, 0 failed**.
@@ -123,6 +161,6 @@ The x86_64 guest was run under emulation; this does not establish behavior on ph
 
 ## Coverage and limitations
 
-The source review covered the repository's boot path and build configuration; x86_64 architecture/interrupt/APIC/SMP/time; frame allocation, paging, heap and address spaces; process/thread/job lifecycle; capabilities, IPC, synchronization and user pointers; PCI, device grants, IRQ routing, IOMMU and DMA; filesystem/mount/descriptor paths; ELF loading and `exec`; signals and syscall-return boundaries; userland libraries/shell/probes; and the host-side `xpm` implementation. Project guidance and relevant architecture/ADR material were used to interpret intended invariants.
+The source review covered the repository's boot path and build configuration; x86_64 architecture/interrupt/APIC/SMP/time; frame allocation, paging, heap and address spaces; process/thread/job lifecycle; capabilities, IPC, synchronization and user pointers; PCI, device grants, IRQ routing, IOMMU and DMA; filesystem/mount/descriptor paths; ELF loading and `exec`; signals and syscall-return boundaries; userland libraries/shell/probes; and the host-side `xpm` implementation. Active tests now include xsh over-argument and script-size boundaries, a malformed filesystem pointer, per-child kill waits, existing filesystem containment/read-only/shared-cursor probes, and earlier SMP and xpm race tests. Project guidance and relevant architecture/ADR material were used to interpret intended invariants.
 
-The process-wait, user-copy/revocation, and `exec` rollback triggers remain source-derived and were not reproduced. The thread-cap panic and xpm directory-replacement race were reproduced; the APIC finding needs configuration-specific validation. No physical hardware/firmware matrix, exhaustive fuzzing, deterministic allocator-failure injection, sanitizer run, or formal proof was performed. A clean test run cannot rule out defects outside the exercised path.
+The process-wait, user-copy/revocation, and `exec` rollback triggers remain source-derived and were not reproduced. The thread-cap panic, xpm directory-replacement race, and two xsh defects were reproduced; the APIC finding needs configuration-specific validation. The guest kill test checked process status within per-process timeout windows, not complete resource reclaim under a shared 250-ms deadline. No physical hardware/firmware matrix, exhaustive fuzzing, deterministic allocator-failure injection, sanitizer run, or formal proof was performed. A clean test run cannot rule out defects outside the exercised path.
