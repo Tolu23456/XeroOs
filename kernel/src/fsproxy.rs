@@ -21,7 +21,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use crate::cap::{
     Cap, MemoryObject, Object, Rights, EACCES, EBADF, ENOMEM, ENOENT, ETIMEDOUT,
 };
-use crate::fs::{Dir, File, NAME_MAX, PATH_MAX};
+use crate::fs::{Dir, DirEntry, File, Stat, NAME_MAX, PATH_MAX};
 use crate::ipc::{self, Endpoint, Message};
 use crate::memory::phys_to_virt;
 use crate::sync::SpinLock;
@@ -125,6 +125,10 @@ pub const OP_CREATE: u8 = 5;
 pub const OP_UNLINK: u8 = 6;
 #[allow(dead_code)]
 pub const OP_CLOSE: u8 = 7;
+pub const OP_RENAME: u8 = 8;
+pub const OP_STAT: u8 = 9;
+pub const OP_ENUMERATE: u8 = 10;
+pub const OP_SYNC: u8 = 11;
 
 /// Trusted directory backend tag. User buffers never supply this value.
 #[derive(Clone)]
@@ -165,6 +169,12 @@ impl ServerProxy {
 
     fn attachment(&self) -> Result<Arc<Attachment>, u64> {
         self.attachment.clone().ok_or(EINVAL)
+    }
+
+    /// True when both proxies name the same mount at the same epoch. A rename
+    /// crosses no mount boundary unless this holds.
+    pub fn same_mount(&self, other: &ServerProxy) -> bool {
+        Arc::ptr_eq(&self.mount, &other.mount) && self.epoch == other.epoch
     }
 }
 
@@ -578,6 +588,7 @@ fn map_wire_error(status: i32) -> u64 {
         -7 => ENOENT,
         -8 => crate::fs::EEXIST,
         -9 => ESTALE,
+        -10 => crate::fs::EXDEV,
         _ => EIO,
     }
 }
@@ -1468,6 +1479,206 @@ pub fn unlink(dir: &Arc<Dir>, proxy: &ServerProxy, name: &[u8]) -> Result<(), u6
         return Err(map_wire_error(reply.status));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Phase C: rename, stat, enumerate, and sync.
+// ---------------------------------------------------------------------------
+
+fn decode_stat(bytes: &[u8]) -> Stat {
+    let field = |offset: usize| {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&bytes[offset..offset + 8]);
+        u64::from_le_bytes(word)
+    };
+    Stat {
+        size: field(0),
+        is_dir: field(8) != 0,
+        writable: field(16) != 0,
+        children: field(24),
+    }
+}
+
+fn decode_entry(bytes: &[u8]) -> DirEntry {
+    let mut word = [0u8; 8];
+    word.copy_from_slice(&bytes[0..8]);
+    let is_dir = u64::from_le_bytes(word) != 0;
+    word.copy_from_slice(&bytes[8..16]);
+    let len = u64::from_le_bytes(word) as usize;
+    let mut name = [0u8; NAME_MAX];
+    name.copy_from_slice(&bytes[16..16 + NAME_MAX]);
+    DirEntry {
+        name,
+        len: len.min(NAME_MAX),
+        is_dir,
+    }
+}
+
+/// Rename `source_name` in `source` to `dest_name` in `dest`.
+///
+/// Both handles must name the same mount at the same epoch; the kernel checks
+/// that before the request leaves, and the server checks the destination token
+/// again. `CREATE` on both parents is checked by the syscall layer.
+pub fn rename(
+    source: &Arc<Dir>,
+    source_proxy: &ServerProxy,
+    source_name: &[u8],
+    dest: &Arc<Dir>,
+    dest_proxy: &ServerProxy,
+    dest_name: &[u8],
+) -> Result<(), u64> {
+    if source_name.is_empty()
+        || source_name.len() > NAME_MAX
+        || dest_name.is_empty()
+        || dest_name.len() > NAME_MAX
+    {
+        return Err(EINVAL);
+    }
+    if !source_proxy.same_mount(dest_proxy) {
+        return Err(crate::fs::EXDEV);
+    }
+    let attachment = check_proxy(source_proxy, source.authority())?;
+    check_proxy(dest_proxy, dest.authority())?;
+    let reply = rpc(
+        &attachment,
+        source_proxy.epoch,
+        OP_RENAME,
+        source_proxy.token,
+        dest_proxy.token,
+        0,
+        source_name,
+        dest_name,
+        None,
+        &mut [],
+        None,
+        deadline(),
+    )?;
+    if reply.status != 0 {
+        return Err(map_wire_error(reply.status));
+    }
+    Ok(())
+}
+
+fn request_stat(
+    attachment: &Arc<Attachment>,
+    proxy: &ServerProxy,
+    path: &[u8],
+) -> Result<Stat, u64> {
+    if path.len() > PATH_MAX {
+        return Err(EINVAL);
+    }
+    let mut meta = [0u8; Stat::WIRE_BYTES];
+    let reply = rpc(
+        attachment,
+        proxy.epoch,
+        OP_STAT,
+        proxy.token,
+        0,
+        0,
+        path,
+        &[],
+        None,
+        &mut meta,
+        None,
+        deadline(),
+    )?;
+    if reply.status != 0 {
+        return Err(map_wire_error(reply.status));
+    }
+    if reply.payload != Stat::WIRE_BYTES {
+        return Err(EIO);
+    }
+    Ok(decode_stat(&meta))
+}
+
+/// Metadata for a path under a proxy directory, or for the directory itself.
+pub fn stat(dir: &Arc<Dir>, proxy: &ServerProxy, path: &[u8]) -> Result<Stat, u64> {
+    let attachment = check_proxy(proxy, dir.authority())?;
+    request_stat(&attachment, proxy, path)
+}
+
+/// Metadata for an open proxy description.
+pub fn stat_file(file: &File, proxy: &ServerProxy) -> Result<Stat, u64> {
+    let attachment = check_proxy(proxy, file.authority())?;
+    request_stat(&attachment, proxy, &[])
+}
+
+/// Copy up to `out.len()` directory entries starting at `cursor`.
+pub fn enumerate(
+    dir: &Arc<Dir>,
+    proxy: &ServerProxy,
+    cursor: u64,
+    out: &mut [DirEntry],
+) -> Result<usize, u64> {
+    let attachment = check_proxy(proxy, dir.authority())?;
+    if out.is_empty() {
+        return Ok(0);
+    }
+    let mut bytes = [0u8; MAX_IO];
+    let reply = rpc(
+        &attachment,
+        proxy.epoch,
+        OP_ENUMERATE,
+        proxy.token,
+        cursor,
+        out.len() as u64,
+        &[],
+        &[],
+        None,
+        &mut bytes,
+        None,
+        deadline(),
+    )?;
+    if reply.status != 0 {
+        return Err(map_wire_error(reply.status));
+    }
+    if reply.payload % DirEntry::WIRE_BYTES != 0 {
+        return Err(EIO);
+    }
+    let count = reply.payload / DirEntry::WIRE_BYTES;
+    if count > out.len() {
+        return Err(EIO);
+    }
+    for (index, entry) in out.iter_mut().take(count).enumerate() {
+        *entry = decode_entry(
+            &bytes[index * DirEntry::WIRE_BYTES..(index + 1) * DirEntry::WIRE_BYTES],
+        );
+    }
+    Ok(count)
+}
+
+/// Ask the server to commit through `level` and return its sequence number.
+pub fn sync_token(token: u64, attachment: &Arc<Attachment>, level: u64) -> Result<u64, u64> {
+    let reply = rpc(
+        attachment,
+        attachment.epoch,
+        OP_SYNC,
+        token,
+        level,
+        0,
+        &[],
+        &[],
+        None,
+        &mut [],
+        None,
+        deadline(),
+    )?;
+    if reply.status != 0 {
+        return Err(map_wire_error(reply.status));
+    }
+    Ok(reply.arg0)
+}
+
+/// Sync through a directory handle.
+pub fn sync_dir(dir: &Arc<Dir>, proxy: &ServerProxy, level: u64) -> Result<u64, u64> {
+    let attachment = check_proxy(proxy, dir.authority())?;
+    sync_token(proxy.token, &attachment, level)
+}
+
+/// Sync through an open description.
+pub fn sync_file(file: &File, proxy: &ServerProxy, level: u64) -> Result<u64, u64> {
+    let attachment = check_proxy(proxy, file.authority())?;
+    sync_token(proxy.token, &attachment, level)
 }
 
 /// Deterministic authority-tree checks used during boot.

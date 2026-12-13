@@ -68,6 +68,10 @@ pub mod sys {
     pub const SEEK: u64 = 28;
     pub const CREATE: u64 = 29;
     pub const UNLINK: u64 = 30;
+    pub const RENAME: u64 = 31;
+    pub const STAT: u64 = 32;
+    pub const ENUMERATE: u64 = 33;
+    pub const SYNC: u64 = 34;
     pub const FS_MOUNT: u64 = 35;
     pub const FS_ATTACH: u64 = 36;
     pub const SIGNAL: u64 = 37;
@@ -95,6 +99,7 @@ pub const ENOENT: i64 = -7;
 pub const EIO: i64 = -8;
 pub const EEXIST: i64 = -9;
 pub const ESTALE: i64 = -10;
+pub const EXDEV: i64 = -11;
 
 /// One endpoint message: an optional transferred capability handle followed by
 /// four words. The kernel writes this exact layout for `SYS_RECV`.
@@ -395,6 +400,106 @@ pub fn unlink(dir: u64, name: &[u8]) -> Result<()> {
     let (ptr, len) = ptr_len(name);
     // SAFETY: `name` is a live byte slice for `len`.
     result(unsafe { syscall3(sys::UNLINK, dir, ptr, len) }).map(|_| ())
+}
+
+/// Metadata returned by [`stat`], matching the kernel's 32-byte record.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Stat {
+    pub size: u64,
+    pub is_dir: u64,
+    pub writable: u64,
+    pub children: u64,
+}
+
+impl Stat {
+    pub fn is_dir(&self) -> bool {
+        self.is_dir != 0
+    }
+
+    pub fn writable(&self) -> bool {
+        self.writable != 0
+    }
+}
+
+/// One name returned by [`enumerate`], matching the kernel's 48-byte record.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DirEntry {
+    pub is_dir: u64,
+    pub name_len: u64,
+    pub name: [u8; 32],
+}
+
+impl DirEntry {
+    pub const fn empty() -> Self {
+        Self {
+            is_dir: 0,
+            name_len: 0,
+            name: [0; 32],
+        }
+    }
+
+    pub fn name(&self) -> &[u8] {
+        &self.name[..(self.name_len as usize).min(self.name.len())]
+    }
+}
+
+/// Rename `src` in `src_dir` to `dst` in `dst_dir`. Only files move, and both
+/// parents must be in the same mount.
+pub fn rename(src_dir: u64, src: &[u8], dst_dir: u64, dst: &[u8]) -> Result<()> {
+    let (src_ptr, src_len) = ptr_len(src);
+    let (dst_ptr, dst_len) = ptr_len(dst);
+    // SAFETY: both names are live slices for their lengths; the kernel checks
+    // the handles, rights, and mount identity.
+    result(unsafe {
+        syscall6(
+            sys::RENAME, src_dir, src_ptr, src_len, dst_dir, dst_ptr, dst_len,
+        )
+    })
+    .map(|_| ())
+}
+
+/// Metadata for `handle` itself when `path` is empty, or for `path` under a
+/// directory handle.
+pub fn stat(handle: u64, path: &[u8]) -> Result<Stat> {
+    let mut out = Stat::default();
+    let (ptr, len) = if path.is_empty() {
+        (0, 0)
+    } else {
+        ptr_len(path)
+    };
+    // SAFETY: `path` is live for `len`; `out` is a live 32-byte record.
+    result(unsafe {
+        syscall6(
+            sys::STAT,
+            handle,
+            ptr,
+            len,
+            &mut out as *mut Stat as u64,
+            core::mem::size_of::<Stat>() as u64,
+            0,
+        )
+    })
+    .map(|_| out)
+}
+
+/// Copy directory entries starting at `cursor`. Returns the number written;
+/// advance the cursor by it and stop at zero.
+pub fn enumerate(dir: u64, cursor: u64, out: &mut [DirEntry]) -> Result<usize> {
+    let (ptr, len) = (
+        out.as_mut_ptr() as u64,
+        (out.len() * core::mem::size_of::<DirEntry>()) as u64,
+    );
+    // SAFETY: `out` is a live writable slice of that many bytes.
+    result(unsafe { syscall6(sys::ENUMERATE, dir, cursor, ptr, len, 0, 0) })
+        .map(|count| count as usize)
+}
+
+/// Commit through `level` (0..=2). The volatile backends return sequence `0`.
+pub fn sync(handle: u64, level: u64) -> Result<u64> {
+    // SAFETY: no pointer arguments; the kernel validates the level and handle.
+    result(unsafe { syscall2(sys::SYNC, handle, level) })
 }
 
 /// Round-trip through the kernel fast path. Used to make a server delay long
