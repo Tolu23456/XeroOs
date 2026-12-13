@@ -6,7 +6,7 @@ phases A and B: `SYS_FS_MOUNT`/`SYS_FS_ATTACH` publish real mounts, and
 `SYS_OPEN` through `SYS_UNLINK` dispatch through a kernel proxy when the `Dir`
 carries the trusted `ServerProxy` tag. The kernel tmpfs remains the default
 backend for handles that do not. `RENAME`, `STAT`, `ENUMERATE`, and `SYNC` are
-specified but not assigned syscall numbers.
+implemented as syscalls 31–34 for both backends; §9 records their exact ABI.
 
 See [`../adr/0058-fs-server-implementation.md`](../adr/0058-fs-server-implementation.md)
 for the implemented layout, its limits, and the verification markers.
@@ -191,7 +191,7 @@ capability: the proxy masks requested rights against the rights in the kernel
 | `RENAME` | `CREATE` on source and destination `Dir` | both live subtree lineages and same-mount policy | atomic namespace change, collision/type policy |
 | `STAT` | `LOOKUP` on parent or `READ`/lookup token | token and output bounds | metadata visibility and node identity |
 | `ENUMERATE` | `LOOKUP` on `Dir` | token and output bounds | directory token and stable enumeration cursor |
-| `SYNC` | `CONTROL` on the mount or writable `Dir` by policy | control lineage and mount identity | flush/commit semantics for the storage backend |
+| `SYNC` | any live `Dir`/`File` handle (a durable mount will require `CONTROL`) | token and mount identity | flush/commit semantics for the storage backend |
 | `CLOSE` | the `File`/`Dir` capability itself | generation and lineage; second close is `EBADF` | release server token; duplicate close is harmless internally |
 
 The current `SYS_OPEN` checks `LOOKUP` on the directory, validates the path,
@@ -199,8 +199,9 @@ and creates file rights from the requested flags. The proxy replacement must
 also ensure that a server reply cannot turn a read-only proxy into a writable
 one. The current `SYS_FILE_WRITE` requires `WRITE`; `SYS_READ` requires `READ`;
 `SYS_SEEK` only checks that the handle is a live file; and `SYS_UNLINK` currently
-uses `CREATE`. The table intentionally records those current facts rather than
-pretending that a future `RENAME`, `STAT`, `ENUMERATE`, or `SYNC` syscall exists.
+uses `CREATE`. The table records the current policy: `RENAME`, `STAT`,
+`ENUMERATE`, and `SYNC` now exist, and their rows describe the implemented
+checks rather than a proposal.
 
 `LOOKUP` is an internal operation used by the proxy and is not necessarily a
 new user-visible syscall. `OPEN` may combine lookup and open-description
@@ -383,34 +384,51 @@ may read the same node concurrently. Directory enumeration uses a cursor tied
 to a directory generation; a mutation invalidates or restarts that cursor
 rather than returning a silently inconsistent list.
 
-## 9. ABI gaps and proposed future additions
+## 9. ABI gaps and implemented Phase C operations
 
 The current syscall set has `SYS_OPEN` 25, `SYS_READ` 26,
-`SYS_FILE_WRITE` 27, `SYS_SEEK` 28, `SYS_CREATE` 29, and `SYS_UNLINK` 30.
-There is no current kernel syscall for the following operations:
+`SYS_FILE_WRITE` 27, `SYS_SEEK` 28, `SYS_CREATE` 29, `SYS_UNLINK` 30, and the
+Phase C operations `SYS_RENAME` 31, `SYS_STAT` 32, `SYS_ENUMERATE` 33, and
+`SYS_SYNC` 34. The following operations and boundaries remain:
 
-- **`RENAME`:** proposed `SYS_RENAME` 31. Takes source and destination `Dir`
-  handles plus two bounded component names. Requires `CREATE` on both; same
-  mount only; atomically replaces a name according to a documented
-  file-versus-directory policy. Not implemented by this task.
-- **`STAT`:** proposed `SYS_STAT` 32. Takes a `Dir` handle and relative path or
-  a live file/dir handle and writes a bounded fixed metadata struct. Requires
-  `LOOKUP` for a path or liveness of the object handle. Not implemented.
-- **`ENUMERATE`:** proposed `SYS_ENUMERATE` 33. Takes a `Dir` handle and cursor,
-  writes a bounded list, and returns a new cursor plus directory generation.
-  Requires `LOOKUP`. Not implemented.
-- **`SYNC`:** proposed `SYS_SYNC` 34. Takes a mount/control handle and a
-  durability level; returns the committed sequence. Requires `CONTROL`.
-  Not implemented.
+- **`RENAME`:** implemented as `SYS_RENAME` 31. Takes source and destination
+  `Dir` handles plus two bounded component names (`rdi`/`rsi`/`rdx`,
+  `r10`/`r8`/`r9`). Requires `CREATE` on both; both parents must name the same
+  mount and epoch, otherwise the call returns `EXDEV`. Only files move. An
+  existing destination file is replaced atomically under both directory locks;
+  an existing destination directory is refused with `EACCES`. A server mount
+  dispatches `RENAME` with the source directory token, the destination token in
+  `arg0`, the source name as the path field, and the destination name in the
+  payload after it.
+- **`STAT`:** implemented as `SYS_STAT` 32. Takes a `Dir` handle and relative
+  path, or a live file/dir handle (`rdx` zero), and writes a fixed 32-byte
+  struct `{size, is_dir, writable, children}` as four little-endian `u64`s to
+  `r10`; `r8` must be at least 32. Requires `LOOKUP` for a path and only
+  liveness for the object handle. A server mount answers `STAT` from either a
+  directory token or an open-description token.
+- **`ENUMERATE`:** implemented as `SYS_ENUMERATE` 33. Takes a `Dir` handle,
+  cursor, destination, and byte length (`rdx`/`r10`; the length must be a
+  multiple of 48). Writes up to `length / 48` records of
+  `{is_dir, name_len, name[32]}`, each little-endian, and returns the number
+  written. Advance the cursor by the result and stop at zero. Requires
+  `LOOKUP`. The tmpfs has no generation counter, so a concurrent mutation is
+  observed by re-reading rather than invalidating a cursor.
+- **`SYNC`:** implemented as `SYS_SYNC` 34. Takes a `Dir` or `File` handle and
+  a durability level (`0..=2`). Both the volatile tmpfs and the in-memory
+  server return committed sequence `0`; a durable backend must return its
+  commit sequence and require `CONTROL` on a mount handle when that handle
+  type exists.
 - **Server bootstrap/mount:** no current syscall creates a server-backed `Dir`
   proxy, installs an epoch, or attaches a per-client ring pair. ADR-0053 assigns
   `SYS_FS_MOUNT` 35 and `SYS_FS_ATTACH` 36. The decision uses a distinct
   boot-issued `FsManager`, kernel-checked mount epochs, and per-attachment
   capabilities; descendant revocation also needs a proxy lineage tree because
-  current `SYS_OPEN` creates fresh lineages. It is not implemented and must not
-  be hidden in `SYS_OPEN`. Delivering reduced server-side rights also needs a
-  kernel-internal attenuated-transfer helper: current `SYS_SEND_CAP` and
-  `SYS_SPAWN_FDS` preserve the transferred rights.
+  current `SYS_OPEN` creates fresh lineages. `SYS_FS_MOUNT` validates its
+  handles and timeout and then refuses with `EIO` until the mount slice lands.
+  It is not implemented and must not be hidden in `SYS_OPEN`. Delivering
+  reduced server-side rights also needs a kernel-internal attenuated-transfer
+  helper: current `SYS_SEND_CAP` and `SYS_SPAWN_FDS` preserve the transferred
+  rights.
 - **File bulk mapping:** no current syscall maps a file range into a client.
   The shared-memory rings described here are explicit I/O bulk transport, not
   file `mmap`; file-backed mappings remain an open M9 item.
@@ -426,10 +444,10 @@ There is no current kernel syscall for the following operations:
   journal. Atomic rename and block recovery are server protocol guarantees and
   need no user-visible transaction syscall for the initial slice.
 
-Numbers 31–34 remain proposals for rename/stat/enumerate/sync and are not
-assigned by these documents. ADR-0053 assigns 35–36 for mount/attach; they are
-not implemented until the kernel mount slice lands. This document adds no
-kernel code and does not itself change the implemented ABI (0–30 and 40–42).
+Numbers 31–34 are now implemented for the kernel tmpfs and the server-backed
+proxy. ADR-0053 assigns 35–36 for mount/attach; they are not implemented. This
+document adds no kernel code itself and does not change the rest of the
+implemented ABI (0–30 and 37–38 and 40–42 outside the filesystem range).
 
 ## 10. Worked traces
 

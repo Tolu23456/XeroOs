@@ -14,9 +14,9 @@
 #![no_main]
 
 use libxero::{
-    attenuate, close, create, exit, file_write, fs_attach, fs_mount, job_kill, map, open, ping,
-    println, read, recv, revoke, rights, seek, send_cap, spawn_fds, unlink, wait, BootInfo, EACCES,
-    ESTALE,
+    attenuate, close, create, enumerate, exit, file_write, fs_attach, fs_mount, job_kill, map,
+    open, ping, println, read, recv, rename, revoke, rights, seek, send_cap, spawn_fds, stat, sync,
+    unlink, wait, BootInfo, DirEntry, EACCES, ENOENT, ESTALE,
 };
 
 const MODE_CREATE: u64 = 0;
@@ -224,6 +224,65 @@ fn run(boot: &BootInfo) -> i32 {
     let _ = close(note);
     let _ = close(tmp);
     println!("fs-mount: read-write ok");
+
+    // Phase C over the server proxy: stat, rename, enumerate, and sync go
+    // through the rings rather than the kernel tmpfs.
+    let Ok(phasec_dir) = open(client_a, b"tmp", READ_WRITE) else {
+        return fail("phasec open tmp");
+    };
+    let Ok(phasec) = create(phasec_dir, b"phasec") else {
+        return fail("phasec create");
+    };
+    if file_write(phasec, b"abc").is_err() {
+        return fail("phasec write");
+    }
+    match stat(phasec, b"") {
+        Ok(info) if info.size == 3 && !info.is_dir() && info.writable() => {}
+        _ => return fail("phasec stat handle"),
+    }
+    if rename(phasec_dir, b"phasec", phasec_dir, b"phasec2").is_err() {
+        return fail("phasec rename");
+    }
+    match stat(phasec_dir, b"phasec") {
+        Err(code) if code == ENOENT => {}
+        _ => return fail("phasec old name"),
+    }
+    match stat(phasec_dir, b"phasec2") {
+        Ok(info) if info.size == 3 && !info.is_dir() => {}
+        _ => return fail("phasec new name"),
+    }
+    let mut cursor = 0u64;
+    let mut found = false;
+    loop {
+        let mut entries = [DirEntry::empty(); 8];
+        let count = match enumerate(phasec_dir, cursor, &mut entries) {
+            Ok(count) => count,
+            Err(_) => return fail("phasec enumerate"),
+        };
+        if count == 0 {
+            break;
+        }
+        for entry in &entries[..count] {
+            if entry.name() == b"phasec2" && entry.is_dir == 0 {
+                found = true;
+            }
+        }
+        cursor += count as u64;
+    }
+    if !found {
+        return fail("phasec enumerate entry");
+    }
+    match sync(phasec_dir, 2) {
+        Ok(0) => {}
+        _ => return fail("phasec sync"),
+    }
+    if unlink(phasec_dir, b"phasec2").is_err() {
+        return fail("phasec unlink");
+    }
+    let _ = close(phasec);
+    let _ = close(phasec_dir);
+    println!("fs-phasec: proxy ok (rename, stat, enumerate, sync)");
+
     println!("fs-rpc: ok (protocol v2, rings, credit)");
 
     // The server has 16 descriptors. Dropping a File must publish CLOSE, or

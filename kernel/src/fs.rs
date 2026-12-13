@@ -103,16 +103,32 @@ fn current_quota() -> Arc<FsQuota> {
 
 /// The name already exists in this directory.
 pub const EEXIST: u64 = u64::MAX - 8;
+/// A rename tried to cross a mount boundary.
+pub const EXDEV: u64 = u64::MAX - 10;
 
 /// One file or directory node. A node holds only data, never another kernel
 /// object, so the capability graph cannot grow a cycle through the filesystem.
+///
+/// A node's name lives behind a lock because `SYS_RENAME` changes it in place:
+/// open descriptions and other directory entries may share the same node, so a
+/// rename must never reallocate it. Every tmpfs node also carries the identity
+/// of the tree that owns it, so a rename can prove both parents belong to the
+/// same mount before it moves a name.
 pub struct Node {
-    name: [u8; NAME_MAX],
-    name_len: usize,
+    name: SpinLock<Name>,
     /// Job whose storage share pays for this node's bytes.
     quota: Arc<FsQuota>,
+    /// Identity of the tree this node belongs to. Children inherit it.
+    mount: u64,
     kind: Kind,
 }
+
+struct Name {
+    len: usize,
+    bytes: [u8; NAME_MAX],
+}
+
+static NEXT_TMPFS_MOUNT: AtomicU64 = AtomicU64::new(1);
 
 enum Kind {
     File {
@@ -125,20 +141,29 @@ enum Kind {
 }
 
 impl Node {
-    fn dir(name: &[u8], quota: Arc<FsQuota>) -> Arc<Self> {
+    fn dir(name: &[u8], quota: Arc<FsQuota>, mount: u64) -> Arc<Self> {
         let mut stored = [0u8; NAME_MAX];
         stored[..name.len()].copy_from_slice(name);
         Arc::new(Self {
-            name: stored,
-            name_len: name.len(),
+            name: SpinLock::new(Name {
+                len: name.len(),
+                bytes: stored,
+            }),
             quota,
+            mount,
             kind: Kind::Dir {
                 entries: SpinLock::new(Vec::new()),
             },
         })
     }
 
-    fn file(name: &[u8], data: &[u8], writable: bool, quota: Arc<FsQuota>) -> Arc<Self> {
+    fn file(
+        name: &[u8],
+        data: &[u8],
+        writable: bool,
+        quota: Arc<FsQuota>,
+        mount: u64,
+    ) -> Arc<Self> {
         assert!(
             charge(&quota, data.len()),
             "fs: embedded file exceeds the tmpfs budget"
@@ -146,9 +171,12 @@ impl Node {
         let mut stored = [0u8; NAME_MAX];
         stored[..name.len()].copy_from_slice(name);
         Arc::new(Self {
-            name: stored,
-            name_len: name.len(),
+            name: SpinLock::new(Name {
+                len: name.len(),
+                bytes: stored,
+            }),
             quota,
+            mount,
             kind: Kind::File {
                 data: SpinLock::new(data.to_vec()),
                 writable,
@@ -161,7 +189,36 @@ impl Node {
     }
 
     fn has_name(&self, name: &[u8]) -> bool {
-        &self.name[..self.name_len] == name
+        let stored = self.name.lock();
+        &stored.bytes[..stored.len] == name
+    }
+
+    /// Give this node a new name while a rename holds the directory locks.
+    fn set_name(&self, name: &[u8]) {
+        let mut stored = self.name.lock();
+        stored.bytes = [0u8; NAME_MAX];
+        stored.bytes[..name.len()].copy_from_slice(name);
+        stored.len = name.len();
+    }
+
+    /// Size, kind, writability, and child count for `SYS_STAT`.
+    pub fn stat(&self) -> Stat {
+        match &self.kind {
+            Kind::File { data, writable } => Stat {
+                size: data.lock().len() as u64,
+                is_dir: false,
+                writable: *writable,
+                children: 0,
+            },
+            Kind::Dir { entries } => Stat {
+                size: 0,
+                is_dir: true,
+                // A directory accepts a child whenever it has room; there is no
+                // separate read-only directory bit in the tmpfs.
+                writable: true,
+                children: entries.lock().len() as u64,
+            },
+        }
     }
 
     fn entries(&self) -> Option<&SpinLock<Vec<Arc<Node>>>> {
@@ -190,7 +247,7 @@ impl Node {
 
     /// Add a directory and return it.
     fn add_dir(&self, name: &[u8]) -> Arc<Node> {
-        let node = Node::dir(name, self.quota.clone());
+        let node = Node::dir(name, self.quota.clone(), self.mount);
         self.entries()
             .expect("fs: add_dir on a file")
             .lock()
@@ -203,7 +260,13 @@ impl Node {
         self.entries()
             .expect("fs: add_file on a file")
             .lock()
-            .push(Node::file(name, data, writable, self.quota.clone()));
+            .push(Node::file(
+                name,
+                data,
+                writable,
+                self.quota.clone(),
+                self.mount,
+            ));
     }
 }
 
@@ -215,6 +278,53 @@ impl Drop for Node {
             let bytes = data.lock().len();
             uncharge(&self.quota, bytes);
         }
+    }
+}
+
+/// Fixed metadata for `SYS_STAT`. The wire encoding is little-endian and
+/// exactly [`Stat::WIRE_BYTES`] bytes: size, is-dir, writable, children.
+#[derive(Clone, Copy)]
+pub struct Stat {
+    pub size: u64,
+    pub is_dir: bool,
+    pub writable: bool,
+    pub children: u64,
+}
+
+impl Stat {
+    pub const WIRE_BYTES: usize = 32;
+
+    pub fn encode(&self, out: &mut [u8; Self::WIRE_BYTES]) {
+        out[0..8].copy_from_slice(&self.size.to_le_bytes());
+        out[8..16].copy_from_slice(&(self.is_dir as u64).to_le_bytes());
+        out[16..24].copy_from_slice(&(self.writable as u64).to_le_bytes());
+        out[24..32].copy_from_slice(&self.children.to_le_bytes());
+    }
+}
+
+/// One name returned by `SYS_ENUMERATE`. The wire encoding is little-endian
+/// and exactly [`DirEntry::WIRE_BYTES`] bytes: is-dir, name length, name bytes
+/// padded to [`NAME_MAX`].
+#[derive(Clone, Copy)]
+pub struct DirEntry {
+    pub name: [u8; NAME_MAX],
+    pub len: usize,
+    pub is_dir: bool,
+}
+
+const EMPTY_DIR_ENTRY: DirEntry = DirEntry {
+    name: [0; NAME_MAX],
+    len: 0,
+    is_dir: false,
+};
+
+impl DirEntry {
+    pub const WIRE_BYTES: usize = 8 + 8 + NAME_MAX;
+
+    pub fn encode(&self, out: &mut [u8; Self::WIRE_BYTES]) {
+        out[0..8].copy_from_slice(&(self.is_dir as u64).to_le_bytes());
+        out[8..16].copy_from_slice(&(self.len as u64).to_le_bytes());
+        out[16..].copy_from_slice(&self.name);
     }
 }
 
@@ -262,7 +372,7 @@ impl Dir {
 
     pub(crate) fn server_proxy_with(proxy: ServerProxy, authority: Arc<ProxyNode>) -> Self {
         Self {
-            node: Node::dir(b"proxy", current_quota()),
+            node: Node::dir(b"proxy", current_quota(), 0),
             backend: DirBackend::ServerProxy(proxy),
             authority: Some(authority),
         }
@@ -272,7 +382,7 @@ impl Dir {
     /// capability-graph check can be exercised without a live server.
     pub(crate) fn authority_probe(authority: Option<Arc<ProxyNode>>) -> Self {
         Self {
-            node: Node::dir(b"probe", current_quota()),
+            node: Node::dir(b"probe", current_quota(), 0),
             backend: DirBackend::KernelTmpfs,
             authority,
         }
@@ -342,7 +452,7 @@ impl Dir {
         if entries.iter().any(|node| node.has_name(name)) {
             return Err(EEXIST);
         }
-        let node = Node::file(name, &[], true, self.node.quota.clone());
+        let node = Node::file(name, &[], true, self.node.quota.clone(), self.node.mount);
         entries.push(node.clone());
         Ok(node)
     }
@@ -371,6 +481,134 @@ impl Dir {
         entries.remove(index);
         Ok(())
     }
+
+    /// Metadata for this directory itself or for a relative path below it.
+    pub fn stat(&self, path: &[u8]) -> Result<Stat, u64> {
+        if path.is_empty() {
+            return Ok(self.node.stat());
+        }
+        Ok(self.resolve(path)?.stat())
+    }
+
+    /// Move `source` in this directory to `dest_name` in `dest`.
+    ///
+    /// Only files move; directories would need a recursive policy that the
+    /// tmpfs does not have. Both directories must belong to the same mount,
+    /// which the node's mount id proves. An existing destination file is
+    /// replaced atomically under both directory locks; an existing destination
+    /// directory is refused. A source and destination in the same directory
+    /// take one lock; otherwise the two locks are taken in address order so a
+    /// pair of concurrent renames cannot deadlock.
+    pub fn rename(&self, source: &[u8], dest: &Dir, dest_name: &[u8]) -> Result<(), u64> {
+        check_name(source)?;
+        check_name(dest_name)?;
+        if self.node.mount != dest.node.mount {
+            return Err(EXDEV);
+        }
+        if Arc::ptr_eq(&self.node, &dest.node) {
+            let mut entries = self.node.entries().ok_or(EINVAL)?.lock();
+            let index = entries
+                .iter()
+                .position(|node| node.has_name(source))
+                .ok_or(ENOENT)?;
+            if source == dest_name {
+                return Ok(());
+            }
+            if entries[index].is_dir() {
+                return Err(EACCES);
+            }
+            if let Some(existing) = entries.iter().position(|node| node.has_name(dest_name)) {
+                if entries[existing].is_dir() {
+                    return Err(EACCES);
+                }
+                entries[index].set_name(dest_name);
+                entries.remove(existing);
+            } else {
+                entries[index].set_name(dest_name);
+            }
+            return Ok(());
+        }
+
+        let source_dir = self.node.clone();
+        let dest_dir = dest.node.clone();
+        let (first, second) = if Arc::as_ptr(&source_dir) < Arc::as_ptr(&dest_dir) {
+            (source_dir, dest_dir)
+        } else {
+            (dest_dir, source_dir)
+        };
+        let first_entries = first.entries().ok_or(EINVAL)?;
+        let second_entries = second.entries().ok_or(EINVAL)?;
+        let mut first_guard = first_entries.lock();
+        let mut second_guard = second_entries.lock();
+        let (source_entries, dest_entries) = if Arc::ptr_eq(&first, &self.node) {
+            (&mut *first_guard, &mut *second_guard)
+        } else {
+            (&mut *second_guard, &mut *first_guard)
+        };
+        let index = source_entries
+            .iter()
+            .position(|node| node.has_name(source))
+            .ok_or(ENOENT)?;
+        if source_entries[index].is_dir() {
+            return Err(EACCES);
+        }
+        let existing = dest_entries
+            .iter()
+            .position(|node| node.has_name(dest_name));
+        if let Some(existing) = existing {
+            if dest_entries[existing].is_dir() {
+                return Err(EACCES);
+            }
+        } else if dest_entries.len() >= MAX_CHILDREN {
+            return Err(ENOMEM);
+        }
+        let node = source_entries.remove(index);
+        node.set_name(dest_name);
+        if let Some(existing) = existing {
+            dest_entries.remove(existing);
+        }
+        dest_entries.push(node);
+        Ok(())
+    }
+
+    /// Copy up to `out.len()` names starting at `cursor` into `out`.
+    ///
+    /// Returns how many entries were written. A caller advances its cursor by
+    /// that count and stops when the result is zero. The tmpfs has no
+    /// generation counter: a concurrent mutation is observed by re-reading the
+    /// directory, which is the documented weaker contract for this backend.
+    pub fn enumerate(&self, cursor: usize, out: &mut [DirEntry]) -> usize {
+        let Some(entries) = self.node.entries() else {
+            return 0;
+        };
+        let entries = entries.lock();
+        let mut written = 0;
+        for node in entries.iter().skip(cursor) {
+            if written == out.len() {
+                break;
+            }
+            let name = node.name.lock();
+            let mut entry = EMPTY_DIR_ENTRY;
+            entry.name[..name.len].copy_from_slice(&name.bytes[..name.len]);
+            entry.len = name.len;
+            entry.is_dir = node.is_dir();
+            out[written] = entry;
+            written += 1;
+        }
+        written
+    }
+}
+
+fn check_name(name: &[u8]) -> Result<(), u64> {
+    if name.is_empty()
+        || name.len() > NAME_MAX
+        || name.contains(&b'/')
+        || name == b"."
+        || name == b".."
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
 }
 
 /// An open file description.
@@ -413,7 +651,7 @@ impl File {
     /// Construct a server-backed open description only from kernel code.
     pub(crate) fn server_proxy(proxy: ServerProxy, authority: Option<Arc<ProxyNode>>) -> Self {
         Self {
-            node: Node::dir(b"proxy", current_quota()),
+            node: Node::dir(b"proxy", current_quota(), 0),
             offset: AtomicU64::new(0),
             backend: FileBackend::ServerProxy(proxy),
             authority,
@@ -479,6 +717,11 @@ impl File {
         data[offset..end].copy_from_slice(input);
         self.offset.store(end as u64, Ordering::Relaxed);
         Ok(input.len())
+    }
+
+    /// Metadata for this open description's node.
+    pub fn stat(&self) -> Stat {
+        self.node.stat()
     }
 
     /// Move the offset. `whence` is 0 (set), 1 (current), or 2 (end).
@@ -560,7 +803,7 @@ pub fn seed() -> (Arc<Node>, Arc<Node>) {
 /// Build a demo tree charged to `quota`. The quota self-test uses this to
 /// simulate two competing jobs without spawning them.
 fn seed_with(quota: Arc<FsQuota>) -> (Arc<Node>, Arc<Node>) {
-    let root = Node::dir(b"xero", quota);
+    let root = Node::dir(b"xero", quota, NEXT_TMPFS_MOUNT.fetch_add(1, Ordering::Relaxed));
     let base = root.add_dir(b"base");
     base.add_file(b"hello", b"hello from tmpfs\n", false);
     let docs = base.add_dir(b"docs");
@@ -648,6 +891,97 @@ pub fn self_test() {
         base.unlink(b"docs").err(),
         Some(EACCES),
         "fs: unlink directory"
+    );
+
+    // Phase C tmpfs primitives: stat, rename, and enumeration.
+    let stat = tmp.stat(b"keep").expect("fs: stat keep");
+    assert!(stat.is_dir && stat.children == 0, "fs: stat directory");
+    let node = tmp.create(b"phasec").expect("fs: create phasec");
+    let phasec = File::open(node, true).expect("fs: open phasec");
+    assert_eq!(phasec.write(b"xyz"), Ok(3), "fs: write phasec");
+    let stat = phasec.stat();
+    assert!(
+        !stat.is_dir && stat.writable && stat.size == 3,
+        "fs: stat open description"
+    );
+    assert_eq!(tmp.stat(b"phasec").map(|s| s.size), Ok(3), "fs: stat path");
+    // Same-directory rename replaces a destination file atomically.
+    tmp.create(b"taken").expect("fs: create taken");
+    assert_eq!(
+        tmp.rename(b"phasec", &tmp, b"taken"),
+        Ok(()),
+        "fs: rename replace"
+    );
+    assert_eq!(
+        tmp.stat(b"phasec").err(),
+        Some(ENOENT),
+        "fs: rename removed source name"
+    );
+    assert_eq!(
+        tmp.stat(b"taken").map(|s| s.size),
+        Ok(3),
+        "fs: rename kept contents"
+    );
+    // Cross-directory rename inside one mount, and the open description still
+    // reaches the moved node.
+    assert_eq!(
+        tmp.rename(b"taken", &base, b"moved"),
+        Ok(()),
+        "fs: rename across directories"
+    );
+    assert_eq!(
+        base.stat(b"moved").map(|s| s.size),
+        Ok(3),
+        "fs: moved bytes"
+    );
+    assert_eq!(
+        phasec.seek(0, 0),
+        Ok(0),
+        "fs: moved description rewind"
+    );
+    assert_eq!(phasec.read(&mut small), 3, "fs: moved description read");
+    // A different mount, a directory, and dot names are refused.
+    let other = Dir::new(seed().1).expect("fs: other mount directory");
+    assert_eq!(
+        base.rename(b"moved", &other, b"nope"),
+        Err(EXDEV),
+        "fs: rename across mounts"
+    );
+    assert_eq!(
+        base.rename(b"docs", &base, b"docs2"),
+        Err(EACCES),
+        "fs: rename directory"
+    );
+    assert_eq!(
+        base.rename(b"moved", &base, b".."),
+        Err(EINVAL),
+        "fs: rename dotdot"
+    );
+    assert_eq!(
+        base.rename(b"moved", &base, b"moved"),
+        Ok(()),
+        "fs: rename to same name"
+    );
+    // Enumeration walks the whole directory and reports types.
+    let mut entries = [EMPTY_DIR_ENTRY; MAX_CHILDREN];
+    let count = base.enumerate(0, &mut entries);
+    assert!(count >= 3, "fs: enumerate count");
+    assert!(
+        entries[..count]
+            .iter()
+            .any(|entry| &entry.name[..entry.len] == b"moved" && !entry.is_dir),
+        "fs: enumerate moved file"
+    );
+    assert!(
+        entries[..count]
+            .iter()
+            .any(|entry| &entry.name[..entry.len] == b"docs" && entry.is_dir),
+        "fs: enumerate directory"
+    );
+    assert_eq!(
+        base.enumerate(count, &mut entries),
+        0,
+        "fs: enumerate end"
     );
 
     // Per-job storage accounting. One job may fill its own share, but it cannot

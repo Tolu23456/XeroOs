@@ -111,6 +111,28 @@ pub const SYS_CREATE: u64 = 29;
 /// Remove a file name: `rdi` directory handle, `rsi` name pointer, `rdx`
 /// length. An open description keeps the file alive.
 pub const SYS_UNLINK: u64 = 30;
+/// Rename a file: `rdi` source directory handle, `rsi` source name pointer,
+/// `rdx` source length, `r10` destination directory handle, `r8` destination
+/// name pointer, `r9` destination length. Requires `CREATE` on both parents;
+/// the parents must belong to the same mount. Only files move, and an existing
+/// destination file is replaced atomically.
+pub const SYS_RENAME: u64 = 31;
+/// Read metadata: `rdi` handle (directory or file), `rsi` relative path pointer
+/// (`0` for the handle itself), `rdx` path length, `r10` destination pointer,
+/// `r8` destination length (at least 32). A path requires `LOOKUP` on the
+/// directory. Writes `{size, is_dir, writable, children}` as four
+/// little-endian `u64`s.
+pub const SYS_STAT: u64 = 32;
+/// Enumerate a directory: `rdi` directory handle, `rsi` cursor, `rdx`
+/// destination pointer, `r10` destination length (a multiple of 48), `r8`
+/// unused. Requires `LOOKUP`. Writes up to `r10 / 48` entries of
+/// `{is_dir, name_len, name[32]}` and returns the number written; advance the
+/// cursor by the result and stop at zero.
+pub const SYS_ENUMERATE: u64 = 33;
+/// Commit a mount: `rdi` directory or file handle, `rsi` durability level
+/// (0..=2). Returns the committed sequence number; the volatile tmpfs and the
+/// in-memory server both return `0`.
+pub const SYS_SYNC: u64 = 34;
 /// Mount or restart a server-backed filesystem; F1 validates then returns EIO.
 pub const SYS_FS_MOUNT: u64 = 35;
 /// Attach to a server-backed directory; F1 validates then returns EIO.
@@ -200,6 +222,8 @@ static SIGNALS_ALTSTACK_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/signals_altstack.bin"));
 /// Ring-3 deterministic F1 mount/attach refusal probe.
 static MOUNTPROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mountprobe.bin"));
+/// Phase C rename/stat/enumerate/sync probe over a real tmpfs `Dir`.
+static FSPHASEC_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fsphasec.bin"));
 
 /// Ring-3 ELF loader probe (embeds a real ELF64 payload plus a W^X variant).
 static ELF_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elfprobe.bin"));
@@ -2221,6 +2245,210 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 Err(code) => code,
             };
         }
+        SYS_RENAME => {
+            let domain = current_domain();
+            let mut source = [0u8; crate::fs::NAME_MAX];
+            let mut dest = [0u8; crate::fs::NAME_MAX];
+            frame.rax = match (
+                domain.cap(frame.rdi, Rights::CREATE),
+                domain.cap(frame.r10, Rights::CREATE),
+            ) {
+                (Ok(source_cap), Ok(dest_cap)) => {
+                    match (source_cap.object.dir(), dest_cap.object.dir()) {
+                        (Some(source_dir), Some(dest_dir)) => {
+                            let result = (|| -> Result<(), u64> {
+                                let source_len = crate::user::copy_from_user(
+                                    frame.rsi as usize,
+                                    frame.rdx as usize,
+                                    &mut source,
+                                )?;
+                                let dest_len = crate::user::copy_from_user(
+                                    frame.r8 as usize,
+                                    frame.r9 as usize,
+                                    &mut dest,
+                                )?;
+                                match (source_dir.server_proxy(), dest_dir.server_proxy()) {
+                                    (Some(source_proxy), Some(dest_proxy)) => {
+                                        crate::fsproxy::rename(
+                                            source_dir,
+                                            source_proxy,
+                                            &source[..source_len],
+                                            dest_dir,
+                                            dest_proxy,
+                                            &dest[..dest_len],
+                                        )
+                                    }
+                                    (None, None) => source_dir.rename(
+                                        &source[..source_len],
+                                        dest_dir,
+                                        &dest[..dest_len],
+                                    ),
+                                    // A tmpfs handle and a server handle can never
+                                    // name the same mount.
+                                    _ => Err(EINVAL),
+                                }
+                            })();
+                            match result {
+                                Ok(()) => 0,
+                                Err(code) => code,
+                            }
+                        }
+                        _ => EBADF,
+                    }
+                }
+                (Err(code), _) => code,
+                (_, Err(code)) => code,
+            };
+        }
+        SYS_STAT => {
+            let domain = current_domain();
+            frame.rax = match domain.cap(frame.rdi, Rights::NONE) {
+                Ok(cap) => {
+                    let result = (|| -> Result<crate::fs::Stat, u64> {
+                        if let Some(dir) = cap.object.dir() {
+                            if frame.rdx == 0 {
+                                return match dir.server_proxy() {
+                                    Some(proxy) => crate::fsproxy::stat(dir, proxy, &[]),
+                                    None => dir.stat(&[]),
+                                };
+                            }
+                            if !cap.allows(Rights::LOOKUP) {
+                                return Err(EACCES);
+                            }
+                            let mut path = [0u8; crate::fs::PATH_MAX];
+                            let len = crate::user::copy_from_user(
+                                frame.rsi as usize,
+                                frame.rdx as usize,
+                                &mut path,
+                            )?;
+                            match dir.server_proxy() {
+                                Some(proxy) => crate::fsproxy::stat(dir, proxy, &path[..len]),
+                                None => dir.stat(&path[..len]),
+                            }
+                        } else if let Some(file) = cap.object.file() {
+                            if frame.rdx != 0 {
+                                return Err(EINVAL);
+                            }
+                            match file.server_proxy_ref() {
+                                Some(proxy) => crate::fsproxy::stat_file(file, proxy),
+                                None => Ok(file.stat()),
+                            }
+                        } else {
+                            Err(EBADF)
+                        }
+                    })();
+                    match result {
+                        Ok(stat) => {
+                            let mut bytes = [0u8; crate::fs::Stat::WIRE_BYTES];
+                            stat.encode(&mut bytes);
+                            if frame.r8 < bytes.len() as u64 {
+                                EINVAL
+                            } else {
+                                match crate::user::copy_to_user(frame.r10 as usize, &bytes) {
+                                    Ok(()) => 0,
+                                    Err(code) => code,
+                                }
+                            }
+                        }
+                        Err(code) => code,
+                    }
+                }
+                Err(code) => code,
+            };
+        }
+        SYS_ENUMERATE => {
+            let domain = current_domain();
+            frame.rax = match domain.cap(frame.rdi, Rights::LOOKUP) {
+                Ok(cap) => match cap.object.dir() {
+                    Some(dir) => {
+                        let out_len = frame.r10 as usize;
+                        if out_len % crate::fs::DirEntry::WIRE_BYTES != 0 {
+                            EINVAL
+                        } else {
+                            let limit = core::cmp::min(
+                                out_len / crate::fs::DirEntry::WIRE_BYTES,
+                                crate::fs::MAX_CHILDREN,
+                            );
+                            let result = (|| -> Result<usize, u64> {
+                                let mut entries = [crate::fs::DirEntry {
+                                    name: [0u8; crate::fs::NAME_MAX],
+                                    len: 0,
+                                    is_dir: false,
+                                }; crate::fs::MAX_CHILDREN];
+                                let count = match dir.server_proxy() {
+                                    Some(proxy) => crate::fsproxy::enumerate(
+                                        dir,
+                                        proxy,
+                                        frame.rsi,
+                                        &mut entries[..limit],
+                                    )?,
+                                    None => dir.enumerate(frame.rsi as usize, &mut entries[..limit]),
+                                };
+                                if count > limit {
+                                    return Err(EIO);
+                                }
+                                let mut bytes = [0u8; crate::fs::MAX_CHILDREN
+                                    * crate::fs::DirEntry::WIRE_BYTES];
+                                for (index, entry) in entries[..count].iter().enumerate() {
+                                    let start = index * crate::fs::DirEntry::WIRE_BYTES;
+                                    let end = start + crate::fs::DirEntry::WIRE_BYTES;
+                                    let mut record =
+                                        [0u8; crate::fs::DirEntry::WIRE_BYTES];
+                                    entry.encode(&mut record);
+                                    bytes[start..end].copy_from_slice(&record);
+                                }
+                                crate::user::copy_to_user(
+                                    frame.rdx as usize,
+                                    &bytes[..count * crate::fs::DirEntry::WIRE_BYTES],
+                                )?;
+                                Ok(count)
+                            })();
+                            match result {
+                                Ok(count) => count as u64,
+                                Err(code) => code,
+                            }
+                        }
+                    }
+                    None => EBADF,
+                },
+                Err(code) => code,
+            };
+        }
+        SYS_SYNC => {
+            let domain = current_domain();
+            if frame.rsi > 2 {
+                frame.rax = EINVAL;
+            } else {
+                frame.rax = match domain.cap(frame.rdi, Rights::NONE) {
+                    Ok(cap) => {
+                        let result = (|| -> Result<u64, u64> {
+                            if let Some(dir) = cap.object.dir() {
+                                match dir.server_proxy() {
+                                    Some(proxy) => {
+                                        crate::fsproxy::sync_dir(dir, proxy, frame.rsi)
+                                    }
+                                    None => Ok(0),
+                                }
+                            } else if let Some(file) = cap.object.file() {
+                                match file.server_proxy_ref() {
+                                    Some(proxy) => {
+                                        crate::fsproxy::sync_file(file, proxy, frame.rsi)
+                                    }
+                                    None => Ok(0),
+                                }
+                            } else {
+                                Err(EBADF)
+                            }
+                        })();
+                        match result {
+                            Ok(committed) => committed,
+                            Err(code) => code,
+                        }
+                    }
+                    Err(code) => code,
+                };
+            }
+        }
         SYS_FS_MOUNT => {
             // CREATE and RESTART have distinct handle shapes. Validate every
             // local handle before any handshake can publish state.
@@ -3021,6 +3249,19 @@ pub extern "C" fn mountprobe(_arg: usize) -> ! {
     let handle = domain.install_cap(object, Rights::DIR)
         .expect("mountprobe: directory handle");
     run_image2(MOUNTPROBE_IMAGE, 0, handle as usize)
+}
+
+/// Run the Phase C filesystem-syscall probe with a writable tmpfs `Dir`.
+pub extern "C" fn fsphasec(_arg: usize) -> ! {
+    let (_, tmp) = crate::fs::seed();
+    let domain = current_domain();
+    let tmp = crate::fs::Dir::new(tmp).expect("fsphasec: tmp directory");
+    let object = Object::try_arc(|| Object::Dir(Arc::new(tmp)))
+        .expect("fsphasec: directory object budget");
+    let handle = domain
+        .install_cap(object, Rights::DIR)
+        .expect("fsphasec: directory handle");
+    run_image2(FSPHASEC_IMAGE, 0, handle as usize)
 }
 
 static FSSERVER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fsserver.elf"));

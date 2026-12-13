@@ -455,6 +455,11 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
             .expect("mountprobe: address space"),
     );
     thread::spawn_in(mountprobe_domain, "mountprobe", sys::mountprobe, 0);
+    let fsphasec_domain = Arc::new(
+        domain::Domain::with_address_space(24, "fsphasec", 64, 128)
+            .expect("fsphasec: address space"),
+    );
+    thread::spawn_in(fsphasec_domain, "fsphasec", sys::fsphasec, 0);
 
     // Two domains share one endpoint through different capabilities: the
     // server gets RECV, the client gets SEND. Neither can do the other's job.

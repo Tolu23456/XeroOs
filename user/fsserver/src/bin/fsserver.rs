@@ -46,6 +46,10 @@ const OP_SEEK: u8 = 4;
 const OP_CREATE: u8 = 5;
 const OP_UNLINK: u8 = 6;
 const OP_CLOSE: u8 = 7;
+const OP_RENAME: u8 = 8;
+const OP_STAT: u8 = 9;
+const OP_ENUMERATE: u8 = 10;
+const OP_SYNC: u8 = 11;
 
 const PROTOCOL_VERSION: u64 = 2;
 const HEADER: usize = 64;
@@ -64,6 +68,10 @@ const MAX_DESCS: usize = 16;
 const MAX_PATH: usize = 128;
 /// Inline I/O bound: a 4 KiB slot minus the fixed header.
 const MAX_IO: usize = SLOT - HEADER;
+/// Wire size of one enumerate record: is-dir, name length, and name bytes.
+const ENTRY_WIRE: usize = 8 + 8 + NAME_MAX;
+/// Wire size of the stat record: size, is-dir, writable, children.
+const STAT_WIRE: usize = 32;
 /// Node whose first read stalls so the supervisor can kill a client with a
 /// request outstanding. It is still a normal read-only file later.
 const SLOW_NODE: usize = 5;
@@ -560,6 +568,178 @@ fn dispatch(
             }
             tree[dir].count -= 1;
             (0, 0, 0, 0)
+        }
+        OP_RENAME => {
+            let Some(source) = token.checked_sub(1).map(|value| value as usize) else {
+                return (EINVAL, 0, 0, 0);
+            };
+            let Some(dest) = arg0.checked_sub(1).map(|value| value as usize) else {
+                return (EINVAL, 0, 0, 0);
+            };
+            if source >= MAX_NODES
+                || dest >= MAX_NODES
+                || path.is_empty()
+                || path.len() > NAME_MAX
+                || path.contains(&b'/')
+                || path == b"."
+                || path == b".."
+                || data.is_empty()
+                || data.len() > NAME_MAX
+                || data.contains(&b'/')
+                || data == b"."
+                || data == b".."
+            {
+                return (EINVAL, 0, 0, 0);
+            }
+            if !tree[source].is_dir
+                || !tree[dest].is_dir
+                || !tree[source].writable
+                || !tree[dest].writable
+            {
+                return (EACCES, 0, 0, 0);
+            }
+            let Some(source_index) = tree[source].entries[..tree[source].count]
+                .iter()
+                .position(|entry| same_name(entry, path))
+            else {
+                return (ENOENT, 0, 0, 0);
+            };
+            let node = tree[source].entries[source_index].node as usize;
+            if node >= MAX_NODES || tree[node].is_dir {
+                return (EACCES, 0, 0, 0);
+            }
+            if source == dest && path == data {
+                return (0, 0, 0, 0);
+            }
+            let existing = tree[dest].entries[..tree[dest].count]
+                .iter()
+                .position(|entry| same_name(entry, data));
+            if let Some(index) = existing {
+                let target = tree[dest].entries[index].node as usize;
+                if target >= MAX_NODES || tree[target].is_dir {
+                    return (EACCES, 0, 0, 0);
+                }
+                if source == dest && index == source_index {
+                    return (0, 0, 0, 0);
+                }
+            } else if tree[dest].count >= MAX_ENTRIES {
+                return (ENOMEM, 0, 0, 0);
+            }
+
+            if source == dest {
+                write_name(&mut tree[dest].entries[source_index], data);
+                if let Some(index) = existing {
+                    if index != source_index {
+                        for slot in index..tree[dest].count - 1 {
+                            tree[dest].entries[slot] = tree[dest].entries[slot + 1];
+                        }
+                        tree[dest].count -= 1;
+                    }
+                }
+            } else {
+                for slot in source_index..tree[source].count - 1 {
+                    tree[source].entries[slot] = tree[source].entries[slot + 1];
+                }
+                tree[source].count -= 1;
+                if let Some(index) = existing {
+                    for slot in index..tree[dest].count - 1 {
+                        tree[dest].entries[slot] = tree[dest].entries[slot + 1];
+                    }
+                    tree[dest].count -= 1;
+                }
+                let entry = tree[dest].count;
+                write_name(&mut tree[dest].entries[entry], data);
+                tree[dest].entries[entry].node = node as u8;
+                tree[dest].count += 1;
+            }
+            (0, 0, 0, 0)
+        }
+        OP_STAT => {
+            let target = if path.is_empty() {
+                if let Some(index) = desc_index(token) {
+                    // SAFETY: single server thread.
+                    let desc = (unsafe { descs() })[index];
+                    if !desc.used || desc.node as usize >= MAX_NODES {
+                        return (EBADF, 0, 0, 0);
+                    }
+                    desc.node as usize
+                } else {
+                    match token.checked_sub(1).map(|value| value as usize) {
+                        Some(node) if node < MAX_NODES => node,
+                        _ => return (EBADF, 0, 0, 0),
+                    }
+                }
+            } else {
+                let Some(dir) = token.checked_sub(1).map(|value| value as usize) else {
+                    return (EINVAL, 0, 0, 0);
+                };
+                if dir >= MAX_NODES || !tree[dir].is_dir {
+                    return (EBADF, 0, 0, 0);
+                }
+                let Some((parts, count)) = split_path(path) else {
+                    return (EINVAL, 0, 0, 0);
+                };
+                let Some(target) = resolve_from(tree, dir, &parts, count) else {
+                    return (ENOENT, 0, 0, 0);
+                };
+                target
+            };
+            let node = &tree[target];
+            let mut meta = [0u8; STAT_WIRE];
+            let size = if node.is_dir { 0 } else { node.len as u64 };
+            let children = if node.is_dir { node.count as u64 } else { 0 };
+            meta[0..8].copy_from_slice(&size.to_le_bytes());
+            meta[8..16].copy_from_slice(&(node.is_dir as u64).to_le_bytes());
+            meta[16..24].copy_from_slice(&(node.writable as u64).to_le_bytes());
+            meta[24..32].copy_from_slice(&children.to_le_bytes());
+            copy_to_slot(reply, HEADER, &meta);
+            (0, 0, 0, STAT_WIRE)
+        }
+        OP_ENUMERATE => {
+            let Some(dir) = token.checked_sub(1).map(|value| value as usize) else {
+                return (EINVAL, 0, 0, 0);
+            };
+            if dir >= MAX_NODES || !tree[dir].is_dir {
+                return (EBADF, 0, 0, 0);
+            }
+            let cursor = arg0 as usize;
+            if cursor > tree[dir].count {
+                return (EINVAL, 0, 0, 0);
+            }
+            let room = MAX_INLINE / ENTRY_WIRE;
+            let want = (arg1 as usize)
+                .min(tree[dir].count - cursor)
+                .min(room);
+            for index in 0..want {
+                let entry = tree[dir].entries[cursor + index];
+                let child = entry.node as usize;
+                let is_dir = child < MAX_NODES && tree[child].is_dir;
+                let mut record = [0u8; ENTRY_WIRE];
+                record[0..8].copy_from_slice(&(is_dir as u64).to_le_bytes());
+                record[8..16].copy_from_slice(&(entry.len as u64).to_le_bytes());
+                record[16..16 + NAME_MAX].copy_from_slice(&entry.name);
+                copy_to_slot(reply, HEADER + index * ENTRY_WIRE, &record);
+            }
+            (0, (cursor + want) as u64, 0, want * ENTRY_WIRE)
+        }
+        OP_SYNC => {
+            if arg0 > 2 {
+                return (EINVAL, 0, 0, 0);
+            }
+            let live = if let Some(index) = desc_index(token) {
+                // SAFETY: single server thread.
+                (unsafe { descs() })[index].used
+            } else {
+                token
+                    .checked_sub(1)
+                    .is_some_and(|node| node < MAX_NODES as u64)
+            };
+            if live {
+                // The tree is volatile, so the committed sequence is always 0.
+                (0, 0, 0, 0)
+            } else {
+                (EBADF, 0, 0, 0)
+            }
         }
         OP_CLOSE => {
             if let Some(index) = desc_index(token) {
