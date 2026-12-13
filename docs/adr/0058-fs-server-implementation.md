@@ -116,6 +116,11 @@ a wider object.
 
 ### Failure and death
 
+Service startup is admitted from the kernel's reserved thread band and every
+spawn is fallible: a refusal prints a marker and parks the supervisor instead of
+panicking the boot CPU. [`0059-reserved-thread-capacity.md`](0059-reserved-thread-capacity.md)
+records why the band exists and how a ring-3 thread bomb is tested.
+
 A revoked attachment returns `EACCES` before any request is published. A
 restart makes the previous epoch stale. An in-flight test kills a client job
 while its read is outstanding: the kernel request is already published, so the

@@ -58,7 +58,9 @@ pub enum State {
     Killed = 2,
 }
 
-/// A job's ceilings. `usize::MAX` means unlimited; only the root job uses it.
+/// A job's ceilings. `usize::MAX` means unlimited. The root job itself is no
+/// longer unlimited in threads: only tests that need an unnarrowed child use
+/// the all-unlimited form.
 #[derive(Clone, Copy)]
 pub struct Limits {
     pub frames: usize,
@@ -417,14 +419,25 @@ impl Job {
         }))
     }
 
-    /// The unlimited job every boot-time domain starts in.
+    /// The job every boot-time domain starts in.
+    ///
+    /// Frames and children stay unbounded because boot itself needs them, but
+    /// the thread ceiling is finite and below [`crate::thread::USER_THREAD_LIMIT`].
+    /// A thread bomb that lands in this job therefore stops short of the user
+    /// ceiling, leaving room for another job to spawn, and the kernel's
+    /// reserved band still admits service spawns above that ceiling.
     pub fn root() -> Arc<Job> {
         static ROOT: SpinLock<Option<Arc<Job>>> = SpinLock::new(None);
         let mut root = ROOT.lock();
         if let Some(job) = root.as_ref() {
             return job.clone();
         }
-        let job = Job::new(b"root", Limits::UNLIMITED, None, None, true)
+        let limits = Limits {
+            frames: usize::MAX,
+            threads: crate::thread::ROOT_THREAD_LIMIT,
+            children: usize::MAX,
+        };
+        let job = Job::new(b"root", limits, None, None, true)
             .expect("job: root admission");
         *root = Some(job.clone());
         job
@@ -447,9 +460,19 @@ impl Job {
     pub fn child(self: &Arc<Self>, name: &[u8], request: Limits) -> Option<Arc<Job>> {
         // Snapshot before charging the child slot so the child ceiling describes
         // the parent's remaining resource budget, not its remaining child count.
+        //
+        // The root job is the exception: a child of root is not charged to
+        // root's thread counter (only root's own domains are), so clamping to
+        // "root threads left" would hand out a ceiling that shrinks as boot
+        // probes retire and has nothing to do with the arena. Children of root
+        // are bounded by the global arena instead.
         let remaining = Limits {
             frames: self.remaining_frames(),
-            threads: self.remaining_threads(),
+            threads: if self.root {
+                crate::thread::MAX_THREADS as usize
+            } else {
+                self.remaining_threads()
+            },
             children: self.remaining_children(),
         };
         if self.budget.killed() || !self.budget.reserve_child() {
@@ -613,6 +636,11 @@ pub fn killed_threads() -> usize {
 pub fn self_test() {
     let root = Job::root();
     assert!(root.budget().limits().frames == usize::MAX, "job: root unlimited");
+    assert_eq!(
+        root.budget().limits().threads,
+        crate::thread::ROOT_THREAD_LIMIT,
+        "job: root thread ceiling"
+    );
 
     let bomb = root
         .child(

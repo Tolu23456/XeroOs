@@ -55,6 +55,7 @@ pub mod sys {
     pub const NAMESPACE_CREATE: u64 = 11;
     pub const BIND: u64 = 12;
     pub const LOOKUP: u64 = 13;
+    pub const SPAWN: u64 = 14;
     pub const WAIT: u64 = 15;
     pub const ATTENUATE: u64 = 17;
     pub const REVOKE: u64 = 18;
@@ -553,6 +554,17 @@ pub fn fs_mount(
 pub fn fs_attach(dir: u64, timeout_ms: u64) -> Result<u64> {
     // SAFETY: handles and the timeout are plain values.
     result(unsafe { syscall3(sys::FS_ATTACH, dir, timeout_ms, 0) })
+}
+
+/// Start a flat image as a child process in the caller's job.
+///
+/// The bytes are mapped verbatim at `CODE_VIRT` rather than parsed as ELF, so a
+/// caller can start a two-byte `jmp $` without shipping an ELF. This is the
+/// original `SYS_SPAWN` path.
+pub fn spawn(image: &[u8]) -> Result<u64> {
+    let (ptr, len) = ptr_len(image);
+    // SAFETY: `image` is live for `len` bytes for the duration of the call.
+    result(unsafe { syscall2(sys::SPAWN, ptr, len) })
 }
 
 /// Load a static ELF64 executable into a fresh process.

@@ -28,10 +28,31 @@ pub const STACK_SIZE: usize = 16 * 1024;
 ///
 /// Every thread reserves a 16 KiB kernel stack from the 1 MiB heap. Without a
 /// bound, a ring-3 fork bomb could exhaust the arena and turn a failed
-/// allocation into a kernel panic. 40 threads (about 640 KiB of stacks) leaves
+/// allocation into a kernel panic. 48 threads (about 768 KiB of stacks) leaves
 /// headroom for the allocator's own metadata while still allowing a service to
 /// spawn a reasonable number of children.
-pub const MAX_THREADS: u64 = 40;
+pub const MAX_THREADS: u64 = 48;
+
+/// Slots the kernel keeps for its own services.
+///
+/// A ring-3 spawn is admitted only below [`USER_THREAD_LIMIT`]. Without this
+/// band, a job that fills every user slot can make the next kernel service
+/// fail to spawn; that is a denial of service by an unprivileged process. The
+/// band is fixed and small, so it cannot be turned into unbounded kernel
+/// memory, and it is not reachable through any ring-3 call.
+pub const RESERVED_THREADS: u64 = 8;
+
+/// Highest live count a ring-3 spawn may reach.
+pub const USER_THREAD_LIMIT: u64 = MAX_THREADS - RESERVED_THREADS;
+
+/// Thread ceiling for the boot/root job.
+///
+/// An unprivileged `SYS_SPAWN` with job handle `0` lands in the root job, so
+/// this ceiling is the one that bounds a spawn bomb that never creates a job
+/// of its own. It is deliberately below [`USER_THREAD_LIMIT`]: the difference
+/// is room that every other job can still use, so one job filling its own
+/// share cannot refuse another job's spawn.
+pub const ROOT_THREAD_LIMIT: usize = USER_THREAD_LIMIT as usize - 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -375,7 +396,10 @@ fn spawn_on_process(
     arg: usize,
     process: Option<Arc<crate::process::Process>>,
 ) -> *mut Thread {
-    try_spawn_on_process(cpu_id, domain, name, entry, arg, process)
+    // Boot-phase spawns run before any ring-3 image exists, so the pool is
+    // reached only through the scheduler's own sequence. They use the whole
+    // arena; only calls reachable from ring 3 are held to the user ceiling.
+    try_spawn_on_process(cpu_id, domain, name, entry, arg, process, MAX_THREADS)
         .expect("thread: spawn failed")
 }
 
@@ -391,6 +415,33 @@ pub fn try_spawn_in_process(
     arg: usize,
     process: Arc<crate::process::Process>,
 ) -> Option<*mut Thread> {
+    try_spawn_in_process_with(domain, name, entry, arg, process, USER_THREAD_LIMIT)
+}
+
+/// Spawn a ring-3 process into the kernel's reserved thread band.
+///
+/// Only kernel service startup uses this. A ring-3 caller cannot name it: every
+/// spawn syscall goes through [`try_spawn_in_process`], which stops at
+/// [`USER_THREAD_LIMIT`]. This is what keeps a user thread bomb from stopping
+/// a boot service.
+pub fn try_spawn_reserved_in_process(
+    domain: Arc<Domain>,
+    name: &'static str,
+    entry: extern "C" fn(usize) -> !,
+    arg: usize,
+    process: Arc<crate::process::Process>,
+) -> Option<*mut Thread> {
+    try_spawn_in_process_with(domain, name, entry, arg, process, MAX_THREADS)
+}
+
+fn try_spawn_in_process_with(
+    domain: Arc<Domain>,
+    name: &'static str,
+    entry: extern "C" fn(usize) -> !,
+    arg: usize,
+    process: Arc<crate::process::Process>,
+    limit: u64,
+) -> Option<*mut Thread> {
     let cpu = cpu::current();
     try_spawn_on_process(
         cpu.id.load(Ordering::Relaxed) as usize,
@@ -399,6 +450,7 @@ pub fn try_spawn_in_process(
         entry,
         arg,
         Some(process),
+        limit,
     )
 }
 
@@ -409,12 +461,13 @@ fn try_spawn_on_process(
     entry: extern "C" fn(usize) -> !,
     arg: usize,
     process: Option<Arc<crate::process::Process>>,
+    limit: u64,
 ) -> Option<*mut Thread> {
     // Any domain that runs a thread may hold user mappings, so join the
     // revocation registry here: it is the one chokepoint every user thread
     // passes through. Registration deduplicates and drops dead entries.
     crate::domain::register(&domain);
-    let thread = create(cpu_id, domain, name, entry, arg, process)?;
+    let thread = create_capped(cpu_id, domain, name, entry, arg, process, limit)?;
     cpu::by_id(cpu_id)
         .run_queue
         .lock()

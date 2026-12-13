@@ -18,3 +18,7 @@ path = "src/bin/fssupervisor.rs"
 [[bin]]
 name = "fsclient"
 path = "src/bin/fsclient.rs"
+
+[[bin]]
+name = "fsthreadbomb"
+path = "src/bin/fsthreadbomb.rs"
