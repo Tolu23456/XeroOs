@@ -60,6 +60,27 @@ return `0`, which is honest: they cannot promise durability across a crash. A
 future durable mount must require `CONTROL` on a mount handle and return its
 commit sequence; this slice does not invent that handle type.
 
+### `SYS_CREATE` 29 and `SYS_UNLINK` 30 directory mode
+
+`SYS_CREATE` reads a mode word from `r10`; bit 0 creates an empty directory and
+returns a `Dir` handle, and every other bit is `EINVAL`. `SYS_UNLINK` reads the
+same mode word; bit 0 removes an empty directory and every other bit is
+`EINVAL`. Both require `CREATE` on the parent, exactly like the file forms, so
+a directory cannot be created or removed through a handle that could not
+create a file. A non-empty directory is refused with `EACCES` because recursive
+removal needs a policy the backends do not have, and a mode-0 unlink of a
+directory is refused the same way. The mode word is `arg1` on the server wire
+protocol.
+
+Because a writable subtree can now nest, the tmpfs bounds node count, not just
+bytes: `MAX_TMPFS_NODES` (512) across the mount and `MAX_JOB_FS_NODES` (128)
+per job, reserved when a node is created and refunded when its last reference
+drops. Without that, a loop that creates an empty directory inside the previous
+one pins unbounded kernel heap while charging no bytes. Boot trees and the
+stateless proxy placeholder nodes are built before any ring-3 caller exists and
+stay outside the counter; their size is fixed by construction, and the
+per-domain handle table already bounds the placeholders.
+
 ### Server wire operations
 
 The protocol gains `RENAME` (8), `STAT` (9), `ENUMERATE` (10), and `SYNC` (11).
@@ -83,14 +104,26 @@ directory movement needs a cycle-free subtree policy that the tmpfs does not
 have. `SYS_SYNC` is a no-op today; a durable backend must add real commit
 semantics and a mount/control handle rather than weakening this contract.
 
+The server's table is bounded but recycled: 32 nodes, 16 entries per directory,
+4032-byte files, and 16 open descriptions. `UNLINK` clears a node's name and
+frees the slot once the last open description closes, and a same-directory
+rename that replaces a name now removes the destination before renaming the
+source, so an entry earlier in the directory cannot shift the wrong entry. The
+phase-C supervisor proves this by running 40 create/write/unlink cycles over a
+table that starts with only six seeded nodes. Per-attachment byte accounting is
+still open: the mount-wide bound applies, but one attachment can consume it.
+
 ## Verification
 
 Boot checks cover both backends:
 
 - `fs-phasec: ok (rename, stat, enumerate, sync)` — a ring-3 flat probe over a
-  real tmpfs `Dir`.
+  real tmpfs `Dir`. It also creates a directory, refuses a non-empty `rmdir`,
+  creates and unlinks a child, and removes the empty directory.
 - `fs-phasec: proxy ok (rename, stat, enumerate, sync)` — the T6 supervisor
-  over a live server mount through the request/reply rings.
+  over a live server mount through the request/reply rings. It repeats the
+  mkdir/rmdir sequence, checks that a stale directory handle cannot name a
+  recycled server slot, and runs 40 create/write/unlink cycles.
 
 Both markers pass under KVM and TCG.
 

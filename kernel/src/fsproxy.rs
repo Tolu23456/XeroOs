@@ -1443,6 +1443,10 @@ pub fn create(
     if reply.status != 0 {
         return Err(map_wire_error(reply.status));
     }
+    // A file create must not hand back a directory token.
+    if reply.arg1 != 0 {
+        return Err(EIO);
+    }
     let child = ProxyNode::child(dir.authority().ok_or(EACCES)?);
     let proxy = ServerProxy::new(proxy.mount.clone(), proxy.epoch, reply.arg0, Some(attachment));
     let object = Object::try_arc(|| Object::File(Arc::new(File::server_proxy(proxy, Some(child)))))
@@ -1468,6 +1472,80 @@ pub fn unlink(dir: &Arc<Dir>, proxy: &ServerProxy, name: &[u8]) -> Result<(), u6
         proxy.token,
         0,
         0,
+        name,
+        &[],
+        None,
+        &mut [],
+        None,
+        deadline(),
+    )?;
+    if reply.status != 0 {
+        return Err(map_wire_error(reply.status));
+    }
+    Ok(())
+}
+
+/// Create a directory in a proxy parent and install a directory handle.
+pub fn create_dir(
+    domain: &crate::domain::Domain,
+    dir: &Arc<Dir>,
+    proxy: &ServerProxy,
+    name: &[u8],
+    parent_rights: Rights,
+) -> Result<u64, u64> {
+    if name.is_empty() || name.len() > NAME_MAX {
+        return Err(EINVAL);
+    }
+    let attachment = check_proxy(proxy, dir.authority())?;
+    if !domain.has_free_handle() {
+        return Err(ENOMEM);
+    }
+    let reply = rpc(
+        &attachment,
+        proxy.epoch,
+        OP_CREATE,
+        proxy.token,
+        0,
+        1,
+        name,
+        &[],
+        None,
+        &mut [],
+        None,
+        deadline(),
+    )?;
+    if reply.status != 0 {
+        return Err(map_wire_error(reply.status));
+    }
+    // The server reports the created kind in `arg1`; a mismatch means the
+    // token does not name what this syscall promised to install.
+    if reply.arg1 != 1 {
+        return Err(EIO);
+    }
+    let child = ProxyNode::child(dir.authority().ok_or(EACCES)?);
+    let proxy = ServerProxy::new(proxy.mount.clone(), proxy.epoch, reply.arg0, Some(attachment));
+    let object = Object::try_arc(|| Object::Dir(Arc::new(Dir::server_proxy_with(proxy, child))))
+        .ok_or(ENOMEM)?;
+    // A child directory is the same subtree authority narrowed to what the
+    // parent handle actually held; otherwise creating a name could mint a
+    // handle with MORE rights than the parent (for example, GRANT or CONTROL).
+    let rights = Rights::DIR.intersection(parent_rights);
+    domain.install_cap(object, rights).ok_or(ENOMEM)
+}
+
+/// Remove an empty directory name from a proxy parent.
+pub fn remove_dir(dir: &Arc<Dir>, proxy: &ServerProxy, name: &[u8]) -> Result<(), u64> {
+    if name.is_empty() || name.len() > NAME_MAX {
+        return Err(EINVAL);
+    }
+    let attachment = check_proxy(proxy, dir.authority())?;
+    let reply = rpc(
+        &attachment,
+        proxy.epoch,
+        OP_UNLINK,
+        proxy.token,
+        0,
+        1,
         name,
         &[],
         None,

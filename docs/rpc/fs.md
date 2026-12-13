@@ -261,14 +261,18 @@ header. The following arguments are normative:
 - `SEEK`: `arg0` is a signed offset and `arg1` is whence 0/1/2; reply `arg0` is
   the new offset.
 - `CREATE` and `UNLINK`: parent directory token plus one name component;
-  `CREATE` returns a new open-description token.
+  `arg1` bit 0 selects a directory (`CREATE` makes an empty directory and
+  returns its token in `arg0`; `UNLINK` removes an empty directory). All other
+  mode bits are reserved and rejected. A file `CREATE` returns a new
+  open-description token.
 - `RENAME`: source directory token, destination directory token, and two
   component names in the payload. Both parents must be on the same mount.
 - `STAT`: token plus a fixed metadata reply containing kind, size, mode,
   generation, and link/name state. It does not expose host inode numbers.
 - `ENUMERATE`: directory token and an opaque cursor in `arg0`; reply payload is
   a bounded sequence of `(name length, name, kind, node generation)` entries and
-  the next cursor in `arg0`.
+  `arg0` is the number written. Advance the cursor by that count and stop at
+  zero; the server does not return a new cursor.
 - `SYNC`: mount token or control token and a requested durability level in
   `arg0`; reply reports the committed sequence.
 - `CLOSE`: token in `client_token`; no payload; success releases the server
@@ -341,8 +345,9 @@ lifecycle event and must reopen from a newly granted `Dir` capability.
 
 The first backend is an in-memory tmpfs with the current bounds as a starting
 policy: 16 children per directory, 16 KiB per file, 128 KiB aggregate data,
-and 4032-byte current kernel proxy I/O chunks. Those are implementation limits,
-not wire-format permissions; a server may negotiate larger ring transfers while
+512 nodes across the mount, 128 nodes per job, and 4032-byte current kernel
+proxy I/O chunks. Those are implementation limits, not wire-format
+permissions; a server may negotiate larger ring transfers while
 retaining a job budget. A block-backed backend is later work and must provide a
 journaled commit point, recovery, and `SYNC` durability semantics.
 
@@ -391,6 +396,12 @@ The current syscall set has `SYS_OPEN` 25, `SYS_READ` 26,
 Phase C operations `SYS_RENAME` 31, `SYS_STAT` 32, `SYS_ENUMERATE` 33, and
 `SYS_SYNC` 34. The following operations and boundaries remain:
 
+- **`MKDIR`/`RMDIR`:** `SYS_CREATE` 29 with `r10` bit 0 set creates an empty
+  directory and returns a `Dir` handle; `SYS_UNLINK` 30 with `r10` bit 0 set
+  removes an empty directory. Any other mode bit returns `EINVAL`. Both require
+  `CREATE` on the parent. A non-empty directory is refused with `EACCES`
+  because a recursive policy does not exist, and a mode-0 unlink of a directory
+  is refused the same way. On a server mount `r10` becomes wire `arg1`.
 - **`RENAME`:** implemented as `SYS_RENAME` 31. Takes source and destination
   `Dir` handles plus two bounded component names (`rdi`/`rsi`/`rdx`,
   `r10`/`r8`/`r9`). Requires `CREATE` on both; both parents must name the same

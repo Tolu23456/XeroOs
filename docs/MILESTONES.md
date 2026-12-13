@@ -37,7 +37,7 @@ EOF, seek, short read, create, `EEXIST`, `ENOENT`, containment, the read-only
 rules, and `EBADF` after close, while a sibling subtree is unnameable. A
 per-domain namespace then binds the subtree under a name and resolves a fresh
 handle, so the mount view is names-to-capabilities; unlinking a file leaves an
-open description readable, and a directory is refused.
+open description readable, and removing a non-empty directory is refused.
 
 The filesystem now runs as a ring-3 server, so M9 is complete. `SYS_FS_MOUNT`
 35 and `SYS_FS_ATTACH` 36 publish live mounts over one-way request and reply
@@ -60,9 +60,20 @@ Phase C fills in the metadata operations: `SYS_RENAME` 31, `SYS_STAT` 32,
 parents share a mount, replaces a destination file under both directory locks,
 and refuses directories and cross-mount moves with `EXDEV`; stat returns a fixed
 32-byte record; enumerate returns 48-byte records from a caller-held cursor; and
-sync reports committed sequence 0 for the volatile tmpfs and server. The boot
-suite asserts `fs-phasec: ok (rename, stat, enumerate, sync)` from a ring-3
-tmpfs probe and `fs-phasec: proxy ok (...)` from the supervisor over live rings.
+sync reports committed sequence 0 for the volatile tmpfs and server.
+`SYS_CREATE` 29 and `SYS_UNLINK` 30 also read a mode word from `r10`: bit 0
+creates an empty directory or removes one, any other bit is `EINVAL`, and a
+non-empty directory is refused. Because a writable subtree can now nest, the
+tmpfs also bounds node count: 512 nodes across the mount and 128 per job, so
+empty directories cannot pin unbounded heap. The server table is bounded but
+recycled (32 nodes, 16 entries per directory, 4032-byte files, 16 open
+descriptions), with a node freed only after its name is gone and its last open
+description closes, and directory tokens carrying a generation so a stale handle
+cannot name a recycled slot. The boot suite asserts
+`fs-phasec: ok (rename, stat, enumerate, sync)`
+from a ring-3 tmpfs probe and `fs-phasec: proxy ok (...)` from the supervisor
+over live rings, including mkdir/rmdir and 40 create/write/unlink cycles over a
+six-node seed.
 See [ADR-0053](adr/0053-mount-attach-abi.md), ADR-0058, and ADR-0061.
 
 Deferred beyond the milestone: a unified per-domain view of several mounted

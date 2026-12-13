@@ -165,6 +165,7 @@ _start:
     mov rdi, r12
     lea rsi, [rip + note_name]
     mov edx, note_name_end - note_name
+    xor r10d, r10d              /* mode 0: regular file */
     mov eax, 29                 /* SYS_CREATE */
     syscall
     test rax, rax
@@ -204,6 +205,7 @@ _start:
     mov rdi, r12
     lea rsi, [rip + note_name]
     mov edx, note_name_end - note_name
+    xor r10d, r10d              /* mode 0: regular file */
     mov eax, 29
     syscall
     cmp rax, -9                 /* EEXIST */
@@ -259,6 +261,7 @@ _start:
     mov rdi, rbx
     lea rsi, [rip + new_name]
     mov edx, new_name_end - new_name
+    xor r10d, r10d              /* mode 0: regular file */
     mov eax, 29                 /* SYS_CREATE */
     syscall
     cmp rax, -4                 /* EACCES */
@@ -269,6 +272,7 @@ _start:
     mov rdi, r12
     lea rsi, [rip + gone_name]
     mov edx, gone_name_end - gone_name
+    xor r10d, r10d              /* mode 0: regular file */
     mov eax, 29                 /* SYS_CREATE */
     syscall
     test rax, rax
@@ -294,6 +298,7 @@ _start:
     mov rdi, r12
     lea rsi, [rip + gone_name]
     mov edx, gone_name_end - gone_name
+    xor r10d, r10d              /* mode 0: unlink a file */
     mov eax, 30                 /* SYS_UNLINK */
     syscall
     test rax, rax
@@ -327,6 +332,7 @@ _start:
     mov rdi, r12
     lea rsi, [rip + keep_name]
     mov edx, keep_name_end - keep_name
+    xor r10d, r10d              /* mode 0: a file unlink cannot remove it */
     mov eax, 30
     syscall
     cmp rax, -4                 /* EACCES */

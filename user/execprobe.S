@@ -49,6 +49,7 @@ _start:
     mov rdi, r12
     lea rsi, [rip + note_name]
     mov edx, note_name_end - note_name
+    xor r10d, r10d              /* mode 0: regular file */
     mov eax, 29                 /* SYS_CREATE */
     syscall
     test rax, rax

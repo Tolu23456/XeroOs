@@ -2154,6 +2154,14 @@ pub fn dispatch(frame: &mut InterruptFrame) {
         }
         SYS_CREATE => {
             let domain = current_domain();
+            // `r10` bit 0 asks for a directory instead of a file. No other
+            // mode bit is defined yet, so reject them rather than ignore.
+            let mode = frame.r10;
+            if mode & !1 != 0 {
+                frame.rax = EINVAL;
+                return;
+            }
+            let directory = mode & 1 != 0;
             // Check before the name is created: a full table must fail the
             // open, not leave a file no handle can reach.
             if !domain.has_free_handle() {
@@ -2171,12 +2179,55 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         Ok(len) => {
                             let name = &name[..len];
                             if let Some(proxy) = dir.server_proxy() {
-                                match crate::fsproxy::create(&domain, dir, proxy, name) {
+                                let created = if directory {
+                                    crate::fsproxy::create_dir(
+                                        &domain,
+                                        dir,
+                                        proxy,
+                                        name,
+                                        cap.rights,
+                                    )
+                                } else {
+                                    crate::fsproxy::create(&domain, dir, proxy, name)
+                                };
+                                match created {
                                     Ok(handle) => handle,
                                     Err(code) => code,
                                 }
                             } else if !domain.has_free_handle() {
                                 ENOMEM
+                            } else if directory {
+                                match dir.mkdir(name) {
+                                    Ok(node) => match crate::fs::Dir::new(node) {
+                                        Some(child) => {
+                                            match Object::try_arc(|| {
+                                                Object::Dir(Arc::new(child))
+                                            }) {
+                                                Some(object) => {
+                                                    match domain.install_cap(
+                                                        object,
+                                                        Rights::DIR.intersection(cap.rights),
+                                                    ) {
+                                                        Some(handle) => handle,
+                                                        None => {
+                                                            let _ = dir.rmdir(name);
+                                                            ENOMEM
+                                                        }
+                                                    }
+                                                }
+                                                None => {
+                                                    let _ = dir.rmdir(name);
+                                                    ENOMEM
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            let _ = dir.rmdir(name);
+                                            ENOMEM
+                                        }
+                                    },
+                                    Err(code) => code,
+                                }
                             } else {
                                 match dir.create(name) {
                                     Ok(node) => match crate::fs::File::open(node, true) {
@@ -2219,6 +2270,13 @@ pub fn dispatch(frame: &mut InterruptFrame) {
         }
         SYS_UNLINK => {
             let domain = current_domain();
+            // `r10` bit 0 asks to remove an empty directory.
+            let mode = frame.r10;
+            if mode & !1 != 0 {
+                frame.rax = EINVAL;
+                return;
+            }
+            let directory = mode & 1 != 0;
             let mut name = [0u8; crate::fs::NAME_MAX];
             frame.rax = match domain.cap(frame.rdi, Rights::CREATE) {
                 Ok(cap) => match cap.object.dir() {
@@ -2230,8 +2288,20 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         Ok(len) => {
                             let name = &name[..len];
                             let outcome = match dir.server_proxy() {
-                                Some(proxy) => crate::fsproxy::unlink(dir, proxy, name),
-                                None => dir.unlink(name),
+                                Some(proxy) => {
+                                    if directory {
+                                        crate::fsproxy::remove_dir(dir, proxy, name)
+                                    } else {
+                                        crate::fsproxy::unlink(dir, proxy, name)
+                                    }
+                                }
+                                None => {
+                                    if directory {
+                                        dir.rmdir(name)
+                                    } else {
+                                        dir.unlink(name)
+                                    }
+                                }
                             };
                             match outcome {
                                 Ok(()) => 0,

@@ -15,8 +15,8 @@
 
 use libxero::{
     attenuate, close, create, enumerate, exit, file_write, fs_attach, fs_mount, job_kill, map,
-    open, ping, println, read, recv, rename, revoke, rights, seek, send_cap, spawn_fds, stat, sync,
-    unlink, wait, BootInfo, DirEntry, EACCES, ENOENT, ESTALE,
+    mkdir, open, ping, println, read, recv, rename, revoke, rights, rmdir, seek, send_cap,
+    spawn_fds, stat, sync, unlink, wait, BootInfo, DirEntry, EACCES, ENOENT, ESTALE,
 };
 
 const MODE_CREATE: u64 = 0;
@@ -279,6 +279,55 @@ fn run(boot: &BootInfo) -> i32 {
     if unlink(phasec_dir, b"phasec2").is_err() {
         return fail("phasec unlink");
     }
+    // Recycle across the whole node table. A create/write/unlink cycle must
+    // reuse slots, including when an unlink leaves an open description holding
+    // the bytes, or the backend runs out after a handful of files.
+    for index in 0..40 {
+        let Ok(file) = create(phasec_dir, b"churn") else {
+            return fail("phasec churn create");
+        };
+        if file_write(file, b"zz").is_err() {
+            return fail("phasec churn write");
+        }
+        if index % 2 == 0 {
+            let _ = close(file);
+            if unlink(phasec_dir, b"churn").is_err() {
+                return fail("phasec churn unlink");
+            }
+        } else {
+            if unlink(phasec_dir, b"churn").is_err() {
+                return fail("phasec churn unlink");
+            }
+            let _ = close(file);
+        }
+    }
+    // Directories: mkdir, refuse a non-empty rmdir, then remove the empty one.
+    let Ok(sub) = mkdir(phasec_dir, b"sub") else {
+        return fail("phasec mkdir");
+    };
+    let Ok(inner) = create(sub, b"inner") else {
+        return fail("phasec mkdir child");
+    };
+    if file_write(inner, b"q").is_err() {
+        return fail("phasec mkdir child write");
+    }
+    if rmdir(phasec_dir, b"sub").is_ok() {
+        return fail("phasec rmdir non-empty");
+    }
+    if unlink(sub, b"inner").is_err() {
+        return fail("phasec mkdir child unlink");
+    }
+    let _ = close(inner);
+    if rmdir(phasec_dir, b"sub").is_err() {
+        return fail("phasec rmdir");
+    }
+    // The still-open directory handle must not name the recycled slot: the
+    // server tags directory tokens with a generation.
+    if create(sub, b"ghost").is_ok() {
+        return fail("phasec stale directory handle");
+    }
+    let _ = close(sub);
+
     let _ = close(phasec);
     let _ = close(phasec_dir);
     println!("fs-phasec: proxy ok (rename, stat, enumerate, sync)");

@@ -391,15 +391,32 @@ pub fn seek(file: u64, offset: i64, whence: u8) -> Result<u64> {
 /// Create a writable file in `dir` and return its open description.
 pub fn create(dir: u64, name: &[u8]) -> Result<u64> {
     let (ptr, len) = ptr_len(name);
-    // SAFETY: `name` is a live byte slice for `len`.
-    result(unsafe { syscall3(sys::CREATE, dir, ptr, len) })
+    // SAFETY: `name` is a live byte slice for `len`; `r10` is the mode word and
+    // zero selects a regular file.
+    result(unsafe { syscall6(sys::CREATE, dir, ptr, len, 0, 0, 0) })
 }
 
 /// Remove a name from `dir`. An open description keeps the bytes alive.
 pub fn unlink(dir: u64, name: &[u8]) -> Result<()> {
     let (ptr, len) = ptr_len(name);
-    // SAFETY: `name` is a live byte slice for `len`.
-    result(unsafe { syscall3(sys::UNLINK, dir, ptr, len) }).map(|_| ())
+    // SAFETY: `name` is a live byte slice for `len`; `r10` is the mode word and
+    // zero selects a file unlink.
+    result(unsafe { syscall6(sys::UNLINK, dir, ptr, len, 0, 0, 0) }).map(|_| ())
+}
+
+/// Create a directory named `name` under `dir` and return its handle.
+pub fn mkdir(dir: u64, name: &[u8]) -> Result<u64> {
+    let (ptr, len) = ptr_len(name);
+    // SAFETY: `name` is a live byte slice for `len`; `r10` bit 0 asks for a
+    // directory and no other mode bit is defined.
+    result(unsafe { syscall6(sys::CREATE, dir, ptr, len, 1, 0, 0) })
+}
+
+/// Remove an empty directory named `name` from `dir`.
+pub fn rmdir(dir: u64, name: &[u8]) -> Result<()> {
+    let (ptr, len) = ptr_len(name);
+    // SAFETY: as `mkdir`; `r10` bit 0 selects directory removal.
+    result(unsafe { syscall6(sys::UNLINK, dir, ptr, len, 1, 0, 0) }).map(|_| ())
 }
 
 /// Metadata returned by [`stat`], matching the kernel's 32-byte record.

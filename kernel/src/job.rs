@@ -84,6 +84,14 @@ impl Limits {
 /// than the mount ceiling so at least two jobs always fit.
 pub const MAX_JOB_FS_BYTES: usize = 64 * 1024;
 
+/// Most tmpfs nodes one job may own at once.
+///
+/// Bytes alone do not bound a tree: a writable directory can nest empty
+/// directories, and each node costs kernel heap even with zero data. This
+/// keeps one job from taking every node slot in the mount-wide ceiling and
+/// refusing a sibling's `mkdir`.
+pub const MAX_JOB_FS_NODES: usize = 128;
+
 /// Ring-3 thread records every live job is guaranteed.
 ///
 /// A job below this floor may take a free ring-3 slot even when another job is
@@ -120,12 +128,14 @@ static JOBS: SpinLock<Vec<Weak<Job>>> = SpinLock::new(Vec::new());
 /// at a node, so the capability graph cannot grow a cycle through it.
 pub struct FsQuota {
     used: AtomicUsize,
+    nodes: AtomicUsize,
 }
 
 impl FsQuota {
     pub fn new() -> Self {
         Self {
             used: AtomicUsize::new(0),
+            nodes: AtomicUsize::new(0),
         }
     }
 
@@ -157,6 +167,32 @@ impl FsQuota {
 
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Acquire)
+    }
+
+    /// Reserve one node slot against this job's share.
+    pub fn reserve_node(&self) -> bool {
+        let mut nodes = self.nodes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = nodes.checked_add(1) else {
+                return false;
+            };
+            if next > MAX_JOB_FS_NODES {
+                return false;
+            }
+            match self.nodes.compare_exchange_weak(
+                nodes,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(current) => nodes = current,
+            }
+        }
+    }
+
+    pub fn release_node(&self) {
+        self.nodes.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

@@ -40,7 +40,17 @@ pub const MAX_CHILDREN: usize = 16;
 /// of the kernel heap. This shared budget keeps the whole filesystem small.
 pub const MAX_TMPFS_BYTES: usize = 128 * 1024;
 
+/// Nodes all tmpfs trees created by ring 3 may hold together.
+///
+/// A directory cap alone bounds nothing once directories can nest: a writable
+/// subtree could walk down an endless chain of new directories, each one an
+/// allocated `Node`. Bytes cannot cover that either, because empty nodes hold
+/// no data. This ceiling plus [`crate::job::MAX_JOB_FS_NODES`] bounds the heap a
+/// single job can pin with names, and keeps half the slots for a sibling.
+pub const MAX_TMPFS_NODES: usize = 512;
+
 static TMPFS_BYTES: AtomicUsize = AtomicUsize::new(0);
+static TMPFS_NODES: AtomicUsize = AtomicUsize::new(0);
 
 /// Reserve `bytes` from the mount-wide budget and the owning job's share.
 ///
@@ -89,6 +99,41 @@ fn uncharge(quota: &FsQuota, bytes: usize) {
     quota.release(bytes);
 }
 
+/// Reserve one node among the mount ceiling and the owning job's share.
+///
+/// The two counters are separate because node cost is metadata, not file
+/// bytes: an empty directory has no data to charge but still holds a `Node`.
+fn reserve_node(quota: &FsQuota) -> bool {
+    let mut nodes = TMPFS_NODES.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = nodes.checked_add(1) else {
+            return false;
+        };
+        if next > MAX_TMPFS_NODES {
+            return false;
+        }
+        match TMPFS_NODES.compare_exchange_weak(
+            nodes,
+            next,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(current) => nodes = current,
+        }
+    }
+    if !quota.reserve_node() {
+        TMPFS_NODES.fetch_sub(1, Ordering::AcqRel);
+        return false;
+    }
+    true
+}
+
+fn release_node(quota: &FsQuota) {
+    TMPFS_NODES.fetch_sub(1, Ordering::AcqRel);
+    quota.release_node();
+}
+
 /// The calling job's storage share.
 ///
 /// Boot self-tests run before the scheduler installs a current thread for this
@@ -120,6 +165,12 @@ pub struct Node {
     quota: Arc<FsQuota>,
     /// Identity of the tree this node belongs to. Children inherit it.
     mount: u64,
+    /// True when this node holds one of the mount-wide node slots.
+    ///
+    /// Boot trees and the proxy placeholders are built before any ring-3
+    /// caller exists and are bounded by construction, so they start `false`
+    /// and skip the refund.
+    charged: bool,
     kind: Kind,
 }
 
@@ -151,6 +202,7 @@ impl Node {
             }),
             quota,
             mount,
+            charged: false,
             kind: Kind::Dir {
                 entries: SpinLock::new(Vec::new()),
             },
@@ -177,6 +229,7 @@ impl Node {
             }),
             quota,
             mount,
+            charged: false,
             kind: Kind::File {
                 data: SpinLock::new(data.to_vec()),
                 writable,
@@ -277,6 +330,31 @@ impl Drop for Node {
         if let Some(data) = self.data() {
             let bytes = data.lock().len();
             uncharge(&self.quota, bytes);
+        }
+        if self.charged {
+            release_node(&self.quota);
+        }
+    }
+}
+
+/// Reserve a node slot and mark a freshly built node as its holder.
+///
+/// The node is still uniquely held here, so `Arc::get_mut` always succeeds; a
+/// failure would mean a caller shared it too early, and is treated as a
+/// refused reservation rather than an unaccounted node.
+fn charge_node(node: Arc<Node>, quota: &FsQuota) -> Option<Arc<Node>> {
+    if !reserve_node(quota) {
+        return None;
+    }
+    let mut node = node;
+    match Arc::get_mut(&mut node) {
+        Some(inner) => {
+            inner.charged = true;
+            Some(node)
+        }
+        None => {
+            release_node(quota);
+            None
         }
     }
 }
@@ -452,9 +530,66 @@ impl Dir {
         if entries.iter().any(|node| node.has_name(name)) {
             return Err(EEXIST);
         }
-        let node = Node::file(name, &[], true, self.node.quota.clone(), self.node.mount);
+        let node = charge_node(
+            Node::file(name, &[], true, self.node.quota.clone(), self.node.mount),
+            &self.node.quota,
+        )
+        .ok_or(ENOMEM)?;
         entries.push(node.clone());
         Ok(node)
+    }
+
+    /// Create an empty child directory.
+    pub fn mkdir(&self, name: &[u8]) -> Result<Arc<Node>, u64> {
+        check_name(name)?;
+        let entries = self.node.entries().ok_or(EINVAL)?;
+        let mut entries = entries.lock();
+        if entries.len() >= MAX_CHILDREN {
+            return Err(ENOMEM);
+        }
+        if entries.iter().any(|node| node.has_name(name)) {
+            return Err(EEXIST);
+        }
+        let node = charge_node(
+            Node::dir(name, self.node.quota.clone(), self.node.mount),
+            &self.node.quota,
+        )
+        .ok_or(ENOMEM)?;
+        entries.push(node.clone());
+        Ok(node)
+    }
+
+    /// Remove an empty child directory. A non-empty directory needs a recursive
+    /// policy that does not exist yet, so it is refused.
+    pub fn rmdir(&self, name: &[u8]) -> Result<(), u64> {
+        check_name(name)?;
+        let entries = self.node.entries().ok_or(EINVAL)?;
+        let node = {
+            let entries = entries.lock();
+            let index = entries
+                .iter()
+                .position(|node| node.has_name(name))
+                .ok_or(ENOENT)?;
+            entries[index].clone()
+        };
+        if !node.is_dir() {
+            return Err(EACCES);
+        }
+        if node.entries().ok_or(EINVAL)?.lock().len() != 0 {
+            return Err(EACCES);
+        }
+        // Re-check under the parent lock: the name may have moved while the
+        // child lock was held, and this order (child before parent) cannot
+        // deadlock against rename's address-ordered pair.
+        let mut entries = entries.lock();
+        let Some(index) = entries
+            .iter()
+            .position(|entry| entry.has_name(name) && Arc::ptr_eq(entry, &node))
+        else {
+            return Err(ENOENT);
+        };
+        entries.remove(index);
+        Ok(())
     }
 
     /// Remove a name from this directory.
@@ -982,6 +1117,57 @@ pub fn self_test() {
         base.enumerate(count, &mut entries),
         0,
         "fs: enumerate end"
+    );
+
+    // mkdir/rmdir: only an empty directory is removable, a file is not a
+    // directory, and an existing name is refused.
+    let sub_node = tmp.mkdir(b"sub").expect("fs: mkdir");
+    let sub = Dir::new(sub_node).expect("fs: mkdir is a directory");
+    assert_eq!(tmp.mkdir(b"sub").err(), Some(EEXIST), "fs: mkdir existing");
+    assert_eq!(
+        tmp.mkdir(b"note").err(),
+        Some(EEXIST),
+        "fs: mkdir over file"
+    );
+    let inner = sub.create(b"inner").expect("fs: mkdir child");
+    let inner = File::open(inner, true).expect("fs: mkdir child open");
+    assert_eq!(inner.write(b"x"), Ok(1), "fs: mkdir child write");
+    assert_eq!(tmp.rmdir(b"sub"), Err(EACCES), "fs: rmdir non-empty");
+    assert_eq!(tmp.rmdir(b"note"), Err(EACCES), "fs: rmdir a file");
+    sub.unlink(b"inner").expect("fs: mkdir child unlink");
+    tmp.rmdir(b"sub").expect("fs: rmdir empty");
+    assert_eq!(tmp.stat(b"sub").err(), Some(ENOENT), "fs: rmdir removed");
+    drop(inner);
+
+    // Node ceiling: mkdir lets a writable subtree nest, so the per-directory
+    // child cap no longer bounds the tree. A job stops at its own node share
+    // even when every level is one empty directory, and the slots come back
+    // when the tree is dropped.
+    let nodes_before = TMPFS_NODES.load(Ordering::Acquire);
+    {
+        let quota = Arc::new(FsQuota::new());
+        let (_, wall) = seed_with(quota);
+        let mut deep = Dir::new(wall).expect("fs: node ceiling root");
+        // Keep every ancestor handle: a dropped parent also drops the child
+        // entry that keeps the tree linked, which would hide the leak the
+        // ceiling exists to stop.
+        let mut levels = Vec::new();
+        for _ in 0..crate::job::MAX_JOB_FS_NODES {
+            let node = deep.mkdir(b"n").expect("fs: node ceiling mkdir");
+            let child = Dir::new(node).expect("fs: node ceiling dir");
+            levels.push(deep);
+            deep = child;
+        }
+        assert_eq!(
+            deep.mkdir(b"n").err(),
+            Some(ENOMEM),
+            "fs: job node share"
+        );
+    }
+    assert_eq!(
+        TMPFS_NODES.load(Ordering::Acquire),
+        nodes_before,
+        "fs: node slots refunded"
     );
 
     // Per-job storage accounting. One job may fill its own share, but it cannot

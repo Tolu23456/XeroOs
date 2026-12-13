@@ -61,9 +61,12 @@ const RING_PAGES: usize = SLOTS + 1;
 /// Bytes available after the header in one 4 KiB slot.
 const MAX_INLINE: usize = 4096 - HEADER;
 const NAME_MAX: usize = 32;
-const MAX_NODES: usize = 12;
-const MAX_DATA: usize = 2048;
-const MAX_ENTRIES: usize = 8;
+/// Node slots. Six are reserved for the seeded tree; the rest are shared by
+/// created files and recycled once an unlink and every open description drop.
+const MAX_NODES: usize = 32;
+/// Largest file the in-memory backend stores. One inline write can fill a file.
+const MAX_DATA: usize = MAX_IO;
+const MAX_ENTRIES: usize = 16;
 const MAX_DESCS: usize = 16;
 const MAX_PATH: usize = 128;
 /// Inline I/O bound: a 4 KiB slot minus the fixed header.
@@ -78,7 +81,7 @@ const SLOW_NODE: usize = 5;
 /// Kernel round trips burned by that stall. Chosen to outlast the supervisor's
 /// observation window without dominating boot time.
 const SLOW_SPINS: usize = 20_000;
-/// Marks an open-description token. Directory tokens are node + 1.
+/// Marks an open-description token. Directory tokens are `gen << 32 | node + 1`.
 const DESC_TAG: u64 = 0x8000_0000;
 
 /// Negative wire status values. The kernel maps these to its errno set.
@@ -107,6 +110,14 @@ const EMPTY_ENTRY: Entry = Entry {
 struct Node {
     is_dir: bool,
     writable: bool,
+    /// True while some directory entry names this node. An unlinked node stays
+    /// alive until the last open description drops.
+    named: bool,
+    /// Open descriptions pointing at this node.
+    refs: u8,
+    /// Bumped whenever the slot is recycled. Directory tokens carry this value
+    /// so a handle to a removed node cannot name its replacement.
+    generation: u32,
     len: usize,
     data: [u8; MAX_DATA],
     entries: [Entry; MAX_ENTRIES],
@@ -116,6 +127,9 @@ struct Node {
 const EMPTY_NODE: Node = Node {
     is_dir: false,
     writable: false,
+    named: false,
+    refs: 0,
+    generation: 0,
     len: 0,
     data: [0; MAX_DATA],
     entries: [EMPTY_ENTRY; MAX_ENTRIES],
@@ -178,6 +192,7 @@ fn set_file(node: usize, contents: &[u8], writable: bool) {
     let tree = unsafe { tree() };
     tree[node].is_dir = false;
     tree[node].writable = writable;
+    tree[node].named = true;
     tree[node].len = contents.len();
     tree[node].data[..contents.len()].copy_from_slice(contents);
 }
@@ -187,6 +202,7 @@ fn set_dir(node: usize, writable: bool) {
     let tree = unsafe { tree() };
     tree[node].is_dir = true;
     tree[node].writable = writable;
+    tree[node].named = true;
     tree[node].count = 0;
 }
 
@@ -347,7 +363,28 @@ fn resolve_from(
     Some(node)
 }
 
-fn alloc_desc(node: usize) -> Option<usize> {
+/// True when no directory entry names this node and no open description holds
+/// it, so the slot may be recycled.
+fn node_free(node: &Node) -> bool {
+    !node.named && node.refs == 0
+}
+
+/// Clear a node that is both unlinked and unreferenced. An unlinked node with a
+/// live open description keeps its bytes until the last description closes.
+/// The generation bump happens before the clear so a stale token cannot match
+/// the recycled slot.
+fn release_node(tree: &mut [Node; MAX_NODES], index: usize) {
+    if index < MAX_NODES && node_free(&tree[index]) {
+        let generation = tree[index].generation.wrapping_add(1);
+        tree[index] = EMPTY_NODE;
+        tree[index].generation = generation;
+    }
+}
+
+fn alloc_desc(tree: &mut [Node; MAX_NODES], node: usize) -> Option<usize> {
+    if node >= MAX_NODES || tree[node].refs == u8::MAX {
+        return None;
+    }
     // SAFETY: single server thread.
     let descs = unsafe { descs() };
     for (index, desc) in descs.iter_mut().enumerate() {
@@ -357,6 +394,7 @@ fn alloc_desc(node: usize) -> Option<usize> {
                 offset: 0,
                 used: true,
             };
+            tree[node].refs += 1;
             return Some(index);
         }
     }
@@ -374,8 +412,38 @@ fn desc_index(token: u64) -> Option<usize> {
     Some(index - 1)
 }
 
-fn node_token(node: usize) -> u64 {
-    node as u64 + 1
+/// Drop one open description and release the node it kept alive, if any.
+fn release_desc(tree: &mut [Node; MAX_NODES], index: usize) -> bool {
+    // SAFETY: single server thread.
+    let descs = unsafe { descs() };
+    if index >= descs.len() || !descs[index].used {
+        return false;
+    }
+    let node = descs[index].node as usize;
+    descs[index] = EMPTY_DESC;
+    if node < MAX_NODES && tree[node].refs > 0 {
+        tree[node].refs -= 1;
+    }
+    release_node(tree, node);
+    true
+}
+
+/// Encode a directory token. The high 32 bits carry the node's generation, so
+/// a handle to a removed directory cannot name a recycled slot.
+fn node_token(tree: &[Node; MAX_NODES], node: usize) -> u64 {
+    ((tree[node].generation as u64) << 32) | (node as u64 + 1)
+}
+
+/// Resolve a directory token and reject a wrong or stale generation.
+fn dir_node(tree: &[Node; MAX_NODES], token: u64) -> Option<usize> {
+    let node = ((token & 0xffff_ffff) as usize).checked_sub(1)?;
+    if node >= MAX_NODES || !tree[node].is_dir {
+        return None;
+    }
+    if (token >> 32) as u32 != tree[node].generation {
+        return None;
+    }
+    Some(node)
 }
 
 fn desc_token(index: usize) -> u64 {
@@ -397,12 +465,9 @@ fn dispatch(
     let tree = unsafe { tree() };
     match op {
         OP_OPEN => {
-            let Some(dir) = token.checked_sub(1).map(|value| value as usize) else {
-                return (EINVAL, 0, 0, 0);
-            };
-            if dir >= MAX_NODES || !tree[dir].is_dir {
+            let Some(dir) = dir_node(tree, token) else {
                 return (EBADF, 0, 0, 0);
-            }
+            };
             let Some((parts, count)) = split_path(path) else {
                 return (EINVAL, 0, 0, 0);
             };
@@ -415,12 +480,12 @@ fn dispatch(
                 return (EINVAL, 0, 0, 0);
             }
             if tree[target].is_dir {
-                return (0, node_token(target), 1, 0);
+                return (0, node_token(tree, target), 1, 0);
             }
             if write_requested && !tree[target].writable {
                 return (EACCES, 0, 0, 0);
             }
-            match alloc_desc(target) {
+            match alloc_desc(tree, target) {
                 Some(desc) => (0, desc_token(desc), 0, 0),
                 None => (ENOMEM, 0, 0, 0),
             }
@@ -506,11 +571,15 @@ fn dispatch(
             (0, target as u64, 0, 0)
         }
         OP_CREATE => {
-            let Some(dir) = token.checked_sub(1).map(|value| value as usize) else {
-                return (EINVAL, 0, 0, 0);
+            let Some(dir) = dir_node(tree, token) else {
+                return (EBADF, 0, 0, 0);
             };
-            if dir >= MAX_NODES
-                || path.is_empty()
+            // `arg1` bit 0 creates a directory. Reject undefined mode bits.
+            if arg1 & !1 != 0 {
+                return (EINVAL, 0, 0, 0);
+            }
+            let directory = arg1 & 1 != 0;
+            if path.is_empty()
                 || path.len() > NAME_MAX
                 || path.contains(&b'/')
                 || path == b"."
@@ -518,7 +587,7 @@ fn dispatch(
             {
                 return (EINVAL, 0, 0, 0);
             }
-            if !tree[dir].is_dir || !tree[dir].writable {
+            if !tree[dir].writable {
                 return (EACCES, 0, 0, 0);
             }
             if tree[dir].count >= MAX_ENTRIES {
@@ -530,31 +599,46 @@ fn dispatch(
             {
                 return (EEXIST, 0, 0, 0);
             }
-            let child = (5..MAX_NODES).find(|&index| {
-                !tree[index].is_dir && tree[index].len == 0 && tree[index].count == 0
-            });
+            let child = (5..MAX_NODES).find(|&index| node_free(&tree[index]));
             let Some(child) = child else {
                 return (ENOMEM, 0, 0, 0);
             };
+            let generation = tree[child].generation;
             tree[child] = EMPTY_NODE;
+            tree[child].generation = generation;
             tree[child].writable = true;
+            tree[child].named = true;
+            tree[child].is_dir = directory;
             let entry = tree[dir].count;
             write_name(&mut tree[dir].entries[entry], path);
             tree[dir].entries[entry].node = child as u8;
             tree[dir].count += 1;
-            match alloc_desc(child) {
+            if directory {
+                // A directory token is stateless, so no description is needed.
+                return (0, node_token(tree, child), 1, 0);
+            }
+            match alloc_desc(tree, child) {
                 Some(desc) => (0, desc_token(desc), 0, 0),
-                None => (ENOMEM, 0, 0, 0),
+                None => {
+                    tree[dir].count -= 1;
+                    tree[child].named = false;
+                    release_node(tree, child);
+                    (ENOMEM, 0, 0, 0)
+                }
             }
         }
         OP_UNLINK => {
-            let Some(dir) = token.checked_sub(1).map(|value| value as usize) else {
-                return (EINVAL, 0, 0, 0);
+            let Some(dir) = dir_node(tree, token) else {
+                return (EBADF, 0, 0, 0);
             };
-            if dir >= MAX_NODES || path.is_empty() || path.len() > NAME_MAX {
+            if arg1 & !1 != 0 {
                 return (EINVAL, 0, 0, 0);
             }
-            if !tree[dir].is_dir || !tree[dir].writable {
+            let directory = arg1 & 1 != 0;
+            if path.is_empty() || path.len() > NAME_MAX {
+                return (EINVAL, 0, 0, 0);
+            }
+            if !tree[dir].writable {
                 return (EACCES, 0, 0, 0);
             }
             let Some(index) = tree[dir].entries[..tree[dir].count]
@@ -563,22 +647,30 @@ fn dispatch(
             else {
                 return (ENOENT, 0, 0, 0);
             };
+            let child = tree[dir].entries[index].node as usize;
+            if child >= MAX_NODES || tree[child].is_dir != directory {
+                return (EACCES, 0, 0, 0);
+            }
+            if directory && tree[child].count != 0 {
+                // Recursive removal needs a policy the backend does not have.
+                return (EACCES, 0, 0, 0);
+            }
             for slot in index..tree[dir].count - 1 {
                 tree[dir].entries[slot] = tree[dir].entries[slot + 1];
             }
             tree[dir].count -= 1;
+            tree[child].named = false;
+            release_node(tree, child);
             (0, 0, 0, 0)
         }
         OP_RENAME => {
-            let Some(source) = token.checked_sub(1).map(|value| value as usize) else {
-                return (EINVAL, 0, 0, 0);
+            let Some(source) = dir_node(tree, token) else {
+                return (EBADF, 0, 0, 0);
             };
-            let Some(dest) = arg0.checked_sub(1).map(|value| value as usize) else {
-                return (EINVAL, 0, 0, 0);
+            let Some(dest) = dir_node(tree, arg0) else {
+                return (EBADF, 0, 0, 0);
             };
-            if source >= MAX_NODES
-                || dest >= MAX_NODES
-                || path.is_empty()
+            if path.is_empty()
                 || path.len() > NAME_MAX
                 || path.contains(&b'/')
                 || path == b"."
@@ -627,25 +719,36 @@ fn dispatch(
             }
 
             if source == dest {
-                write_name(&mut tree[dest].entries[source_index], data);
+                let mut src = source_index;
                 if let Some(index) = existing {
-                    if index != source_index {
-                        for slot in index..tree[dest].count - 1 {
-                            tree[dest].entries[slot] = tree[dest].entries[slot + 1];
-                        }
-                        tree[dest].count -= 1;
+                    if index == source_index {
+                        return (0, 0, 0, 0);
                     }
+                    let target = tree[dest].entries[index].node as usize;
+                    for slot in index..tree[dest].count - 1 {
+                        tree[dest].entries[slot] = tree[dest].entries[slot + 1];
+                    }
+                    tree[dest].count -= 1;
+                    if index < src {
+                        src -= 1;
+                    }
+                    tree[target].named = false;
+                    release_node(tree, target);
                 }
+                write_name(&mut tree[dest].entries[src], data);
             } else {
                 for slot in source_index..tree[source].count - 1 {
                     tree[source].entries[slot] = tree[source].entries[slot + 1];
                 }
                 tree[source].count -= 1;
                 if let Some(index) = existing {
+                    let target = tree[dest].entries[index].node as usize;
                     for slot in index..tree[dest].count - 1 {
                         tree[dest].entries[slot] = tree[dest].entries[slot + 1];
                     }
                     tree[dest].count -= 1;
+                    tree[target].named = false;
+                    release_node(tree, target);
                 }
                 let entry = tree[dest].count;
                 write_name(&mut tree[dest].entries[entry], data);
@@ -664,18 +767,15 @@ fn dispatch(
                     }
                     desc.node as usize
                 } else {
-                    match token.checked_sub(1).map(|value| value as usize) {
-                        Some(node) if node < MAX_NODES => node,
-                        _ => return (EBADF, 0, 0, 0),
+                    match dir_node(tree, token) {
+                        Some(node) => node,
+                        None => return (EBADF, 0, 0, 0),
                     }
                 }
             } else {
-                let Some(dir) = token.checked_sub(1).map(|value| value as usize) else {
-                    return (EINVAL, 0, 0, 0);
-                };
-                if dir >= MAX_NODES || !tree[dir].is_dir {
+                let Some(dir) = dir_node(tree, token) else {
                     return (EBADF, 0, 0, 0);
-                }
+                };
                 let Some((parts, count)) = split_path(path) else {
                     return (EINVAL, 0, 0, 0);
                 };
@@ -696,12 +796,9 @@ fn dispatch(
             (0, 0, 0, STAT_WIRE)
         }
         OP_ENUMERATE => {
-            let Some(dir) = token.checked_sub(1).map(|value| value as usize) else {
-                return (EINVAL, 0, 0, 0);
-            };
-            if dir >= MAX_NODES || !tree[dir].is_dir {
+            let Some(dir) = dir_node(tree, token) else {
                 return (EBADF, 0, 0, 0);
-            }
+            };
             let cursor = arg0 as usize;
             if cursor > tree[dir].count {
                 return (EINVAL, 0, 0, 0);
@@ -730,9 +827,7 @@ fn dispatch(
                 // SAFETY: single server thread.
                 (unsafe { descs() })[index].used
             } else {
-                token
-                    .checked_sub(1)
-                    .is_some_and(|node| node < MAX_NODES as u64)
+                dir_node(tree, token).is_some()
             };
             if live {
                 // The tree is volatile, so the committed sequence is always 0.
@@ -743,9 +838,11 @@ fn dispatch(
         }
         OP_CLOSE => {
             if let Some(index) = desc_index(token) {
-                // SAFETY: single server thread.
-                (unsafe { descs() })[index] = EMPTY_DESC;
-                (0, 0, 0, 0)
+                if release_desc(tree, index) {
+                    (0, 0, 0, 0)
+                } else {
+                    (EBADF, 0, 0, 0)
+                }
             } else {
                 (EBADF, 0, 0, 0)
             }

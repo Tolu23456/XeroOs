@@ -14,6 +14,7 @@ _start:
     cld
     mov r12, rsi                  /* tmpfs Dir handle */
     lea rbp, [rsp]                /* stat_buf at [rbp], entries at [rbp+32] */
+    xor r10d, r10d                /* CREATE/UNLINK mode: regular file */
 
     /* 1: create pc1 */
     mov rdi, r12
@@ -151,6 +152,7 @@ enumerated:
     mov rdi, r12
     lea rsi, [rip + name_two]
     mov edx, name_two_end - name_two
+    xor r10d, r10d                /* mode 0: unlink a file */
     mov eax, 30
     syscall
     test rax, rax
@@ -163,6 +165,67 @@ enumerated:
     syscall
     test rax, rax
     jne fail16
+
+    /* 17: mkdir pd through the tmp directory */
+    mov rdi, r12
+    lea rsi, [rip + dir_name]
+    mov edx, dir_name_end - dir_name
+    mov r10d, 1
+    mov eax, 29
+    syscall
+    cmp rax, -4096
+    jae fail17
+    mov r13, rax                  /* pd handle */
+
+    /* 18: create pd/inner */
+    mov rdi, r13
+    lea rsi, [rip + inner_name]
+    mov edx, inner_name_end - inner_name
+    xor r10d, r10d                /* mode 0: regular file */
+    mov eax, 29
+    syscall
+    cmp rax, -4096
+    jae fail18
+    mov r14, rax
+
+    /* 19: rmdir of a non-empty directory is EACCES */
+    mov rdi, r12
+    lea rsi, [rip + dir_name]
+    mov edx, dir_name_end - dir_name
+    mov r10d, 1
+    mov eax, 30
+    syscall
+    cmp rax, -4
+    jne fail19
+
+    /* 20: unlink the child through the pd handle */
+    mov rdi, r13
+    lea rsi, [rip + inner_name]
+    mov edx, inner_name_end - inner_name
+    xor r10d, r10d                /* mode 0: unlink a file */
+    mov eax, 30
+    syscall
+    test rax, rax
+    jne fail20
+
+    /* 21: rmdir now succeeds, and the name is gone */
+    mov rdi, r12
+    lea rsi, [rip + dir_name]
+    mov edx, dir_name_end - dir_name
+    mov r10d, 1
+    mov eax, 30
+    syscall
+    test rax, rax
+    jne fail21
+    mov rdi, r12
+    lea rsi, [rip + dir_name]
+    mov edx, dir_name_end - dir_name
+    mov r10, rbp
+    mov r8d, 32
+    mov eax, 32
+    syscall
+    cmp rax, -7
+    jne fail22
 
     lea rdi, [rip + ok]
     mov esi, ok_end - ok
@@ -203,6 +266,18 @@ fail14: mov al, 'e'
 fail15: mov al, 'f'
         jmp fail_step
 fail16: mov al, 'g'
+        jmp fail_step
+fail17: mov al, 'h'
+        jmp fail_step
+fail18: mov al, 'i'
+        jmp fail_step
+fail19: mov al, 'j'
+        jmp fail_step
+fail20: mov al, 'k'
+        jmp fail_step
+fail21: mov al, 'l'
+        jmp fail_step
+fail22: mov al, 'm'
 fail_step:
     push rax
     mov rdi, rsp
@@ -227,6 +302,10 @@ name_one: .ascii "pc1"
 name_one_end:
 name_two: .ascii "pc2"
 name_two_end:
+dir_name: .ascii "pd"
+dir_name_end:
+inner_name: .ascii "inner"
+inner_name_end:
 payload: .ascii "abc"
 payload_end:
 ok: .ascii "fs-phasec: ok (rename, stat, enumerate, sync)\n"

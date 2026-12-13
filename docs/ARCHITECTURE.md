@@ -969,12 +969,19 @@ size and the file size are bounded so a ring-3 loop cannot grow the kernel heap
 without limit. Bytes are charged to the mount-wide ceiling and to the job that
 created the node, with a 64 KiB per-job share, so a shared writable subtree
 cannot let one workload consume the allowance every other job needs; a node
-keeps that owner until its last reference drops. A per-domain namespace binds a
+keeps that owner until its last reference drops. Because a writable directory
+can now nest, node count is bounded too: 512 nodes across the mount and 128 per
+job, charged on creation and refunded when the last reference drops. A
+per-domain namespace binds a
 subtree under a name and resolves
 it to a fresh handle, so the mount view is a name-to-capability table inside the
 domain rather than a kernel path table. Unlinking a file drops the name while an
-open description keeps the bytes alive; a directory needs a recursive policy
-that does not exist yet, so it is refused. The storage now runs in a ring-3
+open description keeps the bytes alive; removing a non-empty directory needs a
+recursive policy that does not exist yet, so it is refused. `SYS_CREATE` (29)
+and `SYS_UNLINK` (30) read a mode word from `r10`: bit 0 creates an empty
+directory or removes an empty one, every other bit is `EINVAL`, and both need
+`CREATE` on the parent, so a directory can be made and removed only through the
+same authority that could create a file. The storage now runs in a ring-3
 server: `SYS_FS_MOUNT` (35) and `SYS_FS_ATTACH` (36) publish live mounts over
 one-way request and reply rings, the kernel proxy dispatches `SYS_OPEN` through
 `SYS_SYNC` to it, and a per-mount epoch makes a restarted server stale. The
@@ -994,12 +1001,17 @@ moves only files, and replaces a destination file under both directory locks;
 `SYS_STAT` (32) writes a 32-byte `{size, is_dir, writable, children}` record;
 `SYS_ENUMERATE` (33) writes 48-byte records from a caller-held cursor;
 `SYS_SYNC` (34) validates a durability level and returns the backend's commit
-sequence, which is 0 for the volatile tmpfs and server. The boot suite proves
-the tmpfs path from a flat ring-3 probe and the proxy path through the T6
-supervisor, including mount, restart, stale epoch, revocation, and in-flight
-close. Still open past M9: `mmap` of files, descriptor inheritance across
-`SYS_SPAWN_IN`, and a block-backed backend with real sync semantics. See
-`kernel/src/fsproxy.rs`, ADR-0053, ADR-0058, and ADR-0061.
+sequence, which is 0 for the volatile tmpfs and server. The server table is
+bounded but recycled: 32 nodes, 16 entries per directory, 4032-byte files, and
+16 open descriptions, with a node freed only after its name is gone and its last
+description closes, and directory tokens carrying a generation so a stale handle
+cannot name a recycled slot. The boot suite proves the tmpfs path from a flat
+ring-3 probe and the proxy path through the T6 supervisor, including mount,
+restart, stale epoch, revocation, in-flight close, mkdir/rmdir, and 40
+create/write/unlink cycles over a six-node seed. Still open past M9: `mmap` of
+files, descriptor inheritance across `SYS_SPAWN_IN`, and a block-backed backend
+with real sync semantics. See `kernel/src/fsproxy.rs`, ADR-0053, ADR-0058, and
+ADR-0061.
 
 ## Efficiency targets
 
