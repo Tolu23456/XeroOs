@@ -6,16 +6,17 @@
 **Review branch:** `security/audit-2026-12-13`<br>
 **Method:** read-only source review across boot/build, x86_64 architecture, memory/address spaces, process/thread/job lifecycle, capabilities/IPC/user pointers, devices/IOMMU/DMA, filesystem, ELF/exec, signals/syscall boundaries, userland, and `tools/xpm`; active guest probes covered xsh input boundaries, malformed filesystem pointers, resource limits, job kills, and multi-vCPU boot in isolated QEMU TCG.<br>
 **Changes to OS source:** none. This branch adds only this report.<br>
-**Status note:** findings 1, 6, 7, and 8 are fixed on `master` after this review; findings 2–5 remain open. Remediation is recorded under each finding and in *Remediation after this report*. The findings were originally reported against `8ee63df`.
+**Status note:** findings 1–8 are fixed on `master` after this review. Remediation is recorded under each finding and in *Remediation after this report*. The findings were originally reported against `8ee63df`.
 
 ## Executive summary
 
-The audit records **eight security and robustness findings** plus **one test-harness defect**. At the original review commit, four findings had reproducible behavior: an SMP thread-cap panic, an `xpm` directory-replacement race, xsh execution of a truncated over-argument command, and xsh rejection of a script exactly at its buffer limit. The process-exit/waiter lifetime race remains the highest-risk source-derived kernel candidate. The user-memory copy/revocation race, failed `exec` rollback, and x2APIC mode mismatch also remain source-derived.
+The audit records **eight security and robustness findings** plus **one test-harness defect**. At the original review commit, four findings had reproducible behavior: an SMP thread-cap panic, an `xpm` directory-replacement race, xsh execution of a truncated over-argument command, and xsh rejection of a script exactly at its buffer limit. The process-exit/waiter lifetime race was the highest-risk source-derived kernel candidate at the review commit. The user-memory copy/revocation race, failed `exec` rollback, and x2APIC mode mismatch were also source-derived.
 
-On current `master` (`8ee63df`), finding 6 is fixed: the thread pool is 48 slots with an 8-slot kernel-reserved band, ring-3 spawns stop at 40, and a refused kernel spawn reports `thread: spawn refused (<name>)` and returns null instead of panicking. Six- and eight-vCPU TCG boots no longer panic. The capacity ceiling still binds at those widths, so late boot probes are refused and parts of the boot suite fail; the panic became a reported availability degradation, not a full fix. ADR-0059 and ADR-0060 record the design.
+On `master` at `8ee63df`, finding 6 is fixed: the thread pool is 48 slots with an 8-slot kernel-reserved band, ring-3 spawns stop at 40, and a refused kernel spawn reports `thread: spawn refused (<name>)` and returns null instead of panicking. Six- and eight-vCPU TCG boots no longer panic. The capacity ceiling still binds at those widths, so late boot probes are refused and parts of the boot suite fail; the panic became a reported availability degradation, not a full fix. ADR-0059 and ADR-0060 record the design.
 
-Findings 2–5 remain open on current `master`; findings 1, 7, and 8 are fixed,
-and finding 6 was fixed by PR #8. The test-harness `|| true` remains. No
+Findings 1–8 are fixed on current `master`: finding 1, 7, and 8 by `ba3570b`
+and `a3f742f`, finding 6 by PR #8, and findings 2–5 by `ed4a20d`. The
+test-harness `|| true` remains. No
 process-wait race harness, user-copy/revocation race, or `exec` rollback fault
 injection was run. Severity is triage, not a claim of demonstrated exploitation.
 The test-harness issue is not a guest vulnerability and is listed separately.
@@ -59,7 +60,7 @@ still missing.
 
 ### 2. Capability revocation can race a validated user-buffer copy
 
-**Status at `8ee63df`:** Open (source-derived; unchanged)<br>
+**Status at `8ee63df`:** Open (source-derived); fixed on `master` by `ed4a20d`<br>
 **Severity:** Medium<br>
 **Confidence:** High<br>
 **Locations:** `kernel/src/user.rs:61-90, 95-121`; `kernel/src/domain.rs:885-911, 1316-1338`; `kernel/src/arch/x86_64/interrupts.rs:200-246`
@@ -72,9 +73,20 @@ still missing.
 
 **Recommendation:** Pin or otherwise stabilize validated mappings for the full copy and synchronize revocation/unmap with that pin, or use a fault-contained copy routine that safely reports `EFAULT`. Do not rely on local interrupt disabling to protect against remote CPUs. Add an SMP test that revokes during both copy directions.
 
+**Remediation (`ed4a20d`):** `copy_from_user` and `copy_to_user` validate and
+copy inside `with_mapped_pages`, which holds the paging lock across the whole
+range check and the copy. `unmap_page_in_domain`, `prune_revoked_mappings`,
+soft-quota reclaim, and `Domain::destroy` all take that lock before clearing a
+PTE, so a revocation on another CPU cannot remove a page between validation
+and access. A range that fails revalidation now returns `EFAULT`; the
+supervisor-mode page fault is no longer reachable from this race. SMAP is
+re-enabled before the lock is released. The recommended SMP
+revoke-during-copy test is still missing; the evidence is the source ordering
+plus the KVM and TCG boot suites.
+
 ### 3. Failed `exec` rollback can return to a partially unmapped old image
 
-**Status at `8ee63df`:** Open (source-derived; unchanged)<br>
+**Status at `8ee63df`:** Open (source-derived); fixed on `master` by `ed4a20d`<br>
 **Severity:** Medium<br>
 **Confidence:** High<br>
 **Locations:** `kernel/src/elf.rs:438-455`; `kernel/src/domain.rs:793-824`; `kernel/src/sys.rs:1626-1686`
@@ -87,9 +99,21 @@ When replacement-image installation fails, `elf::exec` removes partial new mappi
 
 **Recommendation:** Preserve the old image until restoration is guaranteed, reserve resources needed for rollback, or terminate the process if rollback cannot restore a runnable image. Add fault injection for restore-time page-table allocation and assert that the syscall never resumes with incomplete mappings.
 
+**Remediation (`ed4a20d`):** detach now clears only leaf entries and keeps
+every page table allocated, and the partial replacement cleanup does the same.
+Restoring the old image therefore writes into tables that already exist and
+cannot fail for lack of a frame; the old frames are never freed before the
+replacement is installed. If a concurrent revocation nevertheless makes the
+restore fail, `elf::exec` returns the internal `EROLLBACK` code and the syscall
+kills the process with a fault status instead of returning to a partial image.
+On success the empty old tables are pruned without touching leaves the new
+image reuses, so repeated exec does not accumulate table frames. The
+recommended fault-injection test is still missing; KVM and TCG boot the exec
+probe and assert that the domain charge equals its owned frames afterwards.
+
 ### 4. `xpm pack` can traverse a concurrently substituted directory symlink
 
-**Status at `8ee63df`:** Open (source-derived; unchanged)<br>
+**Status at `8ee63df`:** Open (source-derived); fixed on `master` by `ed4a20d`<br>
 **Severity:** Low<br>
 **Confidence:** High<br>
 **Location:** `tools/xpm/src/main.rs:906-959`
@@ -102,9 +126,19 @@ When replacement-image installation fails, `elf::exec` removes partial new mappi
 
 **Recommendation:** Traverse using already-open directory handles and no-follow semantics, binding validation and enumeration to the same inode; otherwise detect inode/type changes before recursion and file reads. Add a race-oriented test that verifies outside files are never collected.
 
+**Remediation (`ed4a20d`):** `collect_bundle` opens the package root as a
+`DirHandle` and walks it through `/proc/self/fd/N` on Linux, so children are
+resolved against the open inode rather than a fresh pathname lookup. Each
+subdirectory is opened with `O_NOFOLLOW | O_DIRECTORY` and the handle that is
+recursed into is the object whose type was checked. The manifest is read
+through the same root handle. Other Unix hosts keep a path fallback and the
+documented check-then-open window. The recommended race test has not been
+added; the host-side xpm suite and a manual symlink-substitution check are the
+available evidence.
+
 ### 5. x2APIC inventory is accepted by an xAPIC-only implementation
 
-**Status at `8ee63df`:** Open (source-derived; unchanged)<br>
+**Status at `8ee63df`:** Open (source-derived); fixed on `master` by `ed4a20d`<br>
 **Severity:** Low<br>
 **Confidence:** High<br>
 **Locations:** `kernel/src/acpi.rs:441-460`; `kernel/src/arch/x86_64/apic.rs:56-93, 160-180`
@@ -116,6 +150,16 @@ The MADT parser records enabled Local x2APIC entries, including 32-bit APIC IDs.
 **Impact:** Timer/IPI delivery or AP startup may fail on an affected configuration, reducing availability or preventing boot. This was not tested on hardware or an x2APIC-configured emulator.
 
 **Recommendation:** Implement mode-aware x2APIC access and full-width destination IDs, or explicitly detect and reject unsupported x2APIC mode/IDs before publishing those CPUs as usable.
+
+**Remediation (`ed4a20d`):** `apic::bind_xapic` clears the x2APIC mode bit in
+the APIC base MSR and sets enable on the BSP and on each AP before the first
+MMIO access, pinning the driver to the xAPIC interface it implements.
+`send_ipi` refuses a destination wider than the 8-bit xAPIC field instead of
+truncating it. `acpi::parse_madt` no longer publishes an enabled processor
+whose APIC ID does not fit that field, so a wide-ID-only configuration boots
+with a smaller CPU set rather than sending IPIs to the wrong CPU. The
+recommended mode-aware x2APIC path is not implemented; hardware and
+x2APIC-configured emulator validation remains outstanding.
 
 ### 6. SMP startup can panic when the global thread limit is reached
 
@@ -173,22 +217,26 @@ cover the shell probe.
 
 ## Remediation after this report
 
-Four findings are fixed on `master` after the report:
+Eight findings are fixed on `master` after the report:
 
 | Finding | Fix | Commit | Verification |
 |---|---|---|---|
 | 1. Waiter use-after-free on process exit | `Process::exit` holds the state lock across the wake loop | `ba3570b` | `make test`, `make test ACCEL=tcg` |
+| 2. Revocation/user-copy race | user copies run under the paging lock via `with_mapped_pages`; failed revalidation returns `EFAULT` | `ed4a20d` | KVM + TCG boot; SMP revoke-during-copy test still missing |
+| 3. Failed `exec` rollback | allocation-free restore keeps detached tables; unrecoverable restore returns `EROLLBACK` and kills the process; empty old tables pruned on success | `ed4a20d` | KVM + TCG exec probe, charge equals owned frames; fault injection still missing |
+| 4. `xpm pack` symlink race | traversal bound to open directory handles via `/proc/self/fd` and `O_NOFOLLOW\|O_DIRECTORY` on Linux | `ed4a20d` | host xpm suite; race test still missing |
+| 5. x2APIC mode/ID mismatch | xAPIC mode pinned in the APIC base MSR; wide destination IDs refused; wide-ID processors not published | `ed4a20d` | KVM + TCG boot; hardware/x2APIC matrix still missing |
 | 6. SMP thread-cap panic | Reserved thread band, fallible spawns, reported refusal (ADR-0059, ADR-0060) | PR #8 | six- and eight-vCPU boots |
 | 7. Truncated over-argument line runs | whole-line rejection on token overflow | `a3f742f` | shell probe, KVM + TCG |
 | 8. Script exactly `SCRIPT_MAX` rejected | one-byte EOF probe at the limit | `a3f742f` | shell probe, KVM + TCG |
 
-Findings 2 (revocation/user-copy race), 3 (`exec` rollback), 4 (`xpm pack`
-symlink race), and 5 (x2APIC mode mismatch) remain open. The test-harness
-`|| true` also remains; `make test` still asserts required marker lines, so the
-`PASS` line only proves the markers appeared, not the QEMU exit status.
+The test-harness `|| true` also remains; `make test` still asserts required
+marker lines, so the `PASS` line only proves the markers appeared, not the QEMU
+exit status.
 
 M9 filesystem work also landed after this report (T6 server and Phase C
-syscalls 31–34); it is described in ADR-0058, ADR-0061, and
+syscalls 31–34, plus empty-directory create/remove and bounded node counts) in
+`d6c6fc6`; it is described in ADR-0058, ADR-0061, and
 [`MILESTONES.md`](MILESTONES.md) rather than here.
 
 ## Test-harness issue (not a guest security finding)
