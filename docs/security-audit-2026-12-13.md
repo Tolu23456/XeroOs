@@ -8,9 +8,9 @@
 
 ## Executive summary
 
-The review identified **five source-level security/robustness candidates** and **one test-harness defect**. The most serious candidate is a process-exit/waiter lifetime race that can make the kernel wake a freed thread record. Two other kernel candidates involve a user-memory copy racing remote capability revocation and a failed `exec` rollback returning to a partially unmapped old image. The host-side `xpm pack` traversal has a directory-replacement TOCTOU under concurrent local mutation. The APIC implementation accepts ACPI x2APIC entries while its local-APIC access path is xAPIC-only, which can prevent operation on affected hardware/configurations.
+The review identified **five source-level security/robustness candidates**, **one reproduced SMP thread-cap panic**, and **one test-harness defect**. The most serious source-level candidate is a process-exit/waiter lifetime race that can make the kernel wake a freed thread record. Two other kernel candidates involve a user-memory copy racing remote capability revocation and a failed `exec` rollback returning to a partially unmapped old image. The host-side `xpm pack` traversal has a directory-replacement TOCTOU under concurrent local mutation. The APIC implementation accepts ACPI x2APIC entries while its local-APIC access path is xAPIC-only, which can prevent operation on affected hardware/configurations.
 
-These findings are based on source inspection; **no exploit payload, malicious firmware, race harness, or resource-fault injection was run**. Severity is triage, not a claim of demonstrated exploitation. The test-harness issue is not a guest vulnerability and is listed separately.
+The five source-level candidates remain un-reproduced. A separate SMP stress test reproduced a kernel panic when the global thread limit was reached; the finding below records that evidence. No exploit payload, malicious firmware, process-wait race harness, user-copy/revocation race, `exec` rollback fault injection, or `xpm` symlink race was run. Severity is triage, not a claim of demonstrated exploitation. The test-harness issue is not a guest vulnerability and is listed separately.
 
 The checkout also contains a security audit dated 2026-12-12 documenting earlier issues and their reported remediation. Those older findings are not repeated here unless a distinct current-source issue was found.
 
@@ -86,6 +86,20 @@ The MADT parser records enabled Local x2APIC entries, including 32-bit APIC IDs.
 
 **Recommendation:** Implement mode-aware x2APIC access and full-width destination IDs, or explicitly detect and reject unsupported x2APIC mode/IDs before publishing those CPUs as usable.
 
+### 6. SMP startup can panic when the global thread limit is reached
+
+**Severity:** Medium<br>
+**Confidence:** High<br>
+**Locations:** `kernel/src/thread.rs:27-34, 143-177, 370-380`; `kernel/src/irq.rs:290-299`; `kernel/src/main.rs:485`
+
+The kernel limits all live threads to 40, including per-CPU idle and worker threads. `try_spawn_on_process` returns `None` at the limit or when stack allocation fails. The kernel-only `spawn` wrapper converts either failure into a panic. The boot self-test later calls this wrapper to create the `irq-wait` thread.
+
+Under x86_64 QEMU TCG with 512 MiB, the unmodified test worktree panicked during six- and eight-vCPU runs. An instrumented eight-vCPU run identified the failed spawn as `irq-wait` on CPU 0 with 40 live threads. The same six- and eight-vCPU tests passed after raising the limit to 64 only in the disposable test worktree. Earlier four-vCPU stress runs passed. This isolates a live-thread-capacity failure rather than a low-memory failure.
+
+**Impact:** A supported SMP configuration can panic during boot instead of reporting or recovering from thread-admission failure. The reproduction exercised built-in test threads and does not establish that an unprivileged user can trigger the same panic in normal operation.
+
+**Recommendation:** Make kernel-thread creation fallible at call sites that can exhaust the cap, reserve admission for essential kernel work, or size the cap to account for per-CPU baseline threads and startup workloads. Add a six- or eight-vCPU regression test that proves boot does not panic at the configured limit.
+
 ## Test-harness issue (not a guest security finding)
 
 **Severity:** Low<br>
@@ -98,13 +112,15 @@ The test recipe appends `|| true` to the timed QEMU invocation, discarding both 
 ## Verification performed
 
 - `PATH=/tmp/xero-cross/bin:$PATH make test ACCEL=tcg` — **PASS** on the ARM64 sandbox using x86_64 cross-compilers/binutils and QEMU TCG. The guest printed the expected boot, memory, paging, SMP, IRQ, IOMMU/DMA, filesystem, ELF/exec, IPC, signals, and userland markers; the recipe printed `PASS: xero booted ...`. QEMU was stopped by the test's 30-second timeout as designed. Because the recipe currently suppresses QEMU status, the marker-based PASS is not proof that no abnormal exit occurred after the last marker; see the harness issue above.
+- Five repeated four-vCPU TCG stress boots reached the guest test PASS marker and showed no `xero: PANIC` marker. The five runs used the disposable test worktree's 12-second timeout.
+- The unmodified kernel panicked in six- and eight-vCPU TCG runs with 512 MiB. A temporary diagnostic print in the eight-vCPU run reported `THREAD SPAWN FAIL: name=irq-wait cpu=0 live=40`. In the disposable worktree only, increasing `MAX_THREADS` from 40 to 64 let the six- and eight-vCPU tests pass. The temporary instrumentation and Makefile changes were not included in this report branch.
 - `RUSTUP_TOOLCHAIN=nightly-aarch64-unknown-linux-gnu cargo test --offline --target aarch64-unknown-linux-gnu --manifest-path /home/ubuntu/xeroOS/tools/xpm/Cargo.toml` (run from `/tmp` to avoid the kernel custom-target Cargo config) — **19 passed, 0 failed**.
 - `git diff --check` — passed; the working tree was clean before adding this report.
 
-The x86_64 guest was run under emulation; this does not establish behavior on physical hardware or prove timing-sensitive races. No exploit payload, firmware manipulation, memory-pressure fault injection, race reproducer, or destructive test was run.
+The x86_64 guest was run under emulation; this does not establish behavior on physical hardware or prove timing-sensitive races. The runs did not include deterministic allocator-failure injection, process-wait or revocation race reproducers, sanitizer runs, or destructive host tests.
 
 ## Coverage and limitations
 
 The source review covered the repository's boot path and build configuration; x86_64 architecture/interrupt/APIC/SMP/time; frame allocation, paging, heap and address spaces; process/thread/job lifecycle; capabilities, IPC, synchronization and user pointers; PCI, device grants, IRQ routing, IOMMU and DMA; filesystem/mount/descriptor paths; ELF loading and `exec`; signals and syscall-return boundaries; userland libraries/shell/probes; and the host-side `xpm` implementation. Project guidance and relevant architecture/ADR material were used to interpret intended invariants.
 
-The five security/robustness candidates are source-grounded but their race and injected-failure triggers were not reproduced. The APIC finding needs configuration-specific validation. No physical hardware/firmware matrix, exhaustive fuzzing, sanitizer run, fault injection, or formal proof was performed. A clean test run cannot rule out defects outside the exercised path.
+The five source-level security/robustness candidates are source-grounded but their race and injected-failure triggers were not reproduced. The thread-cap panic was reproduced under emulation; the APIC finding needs configuration-specific validation. No physical hardware/firmware matrix, exhaustive fuzzing, deterministic allocator-failure injection, sanitizer run, or formal proof was performed. A clean test run cannot rule out defects outside the exercised path.
