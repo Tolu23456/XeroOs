@@ -19,15 +19,14 @@ promise; it is an artifact.
 | M11 | Linux | Linux syscall personality, run busybox |
 | M12 | Network | virtio-net driver, TCP/IP server, sockets |
 
-**Status:** M0–M8 are complete, M9 is in progress, and M10 stages B1–B6c are
-complete. Memory objects map zero-copy
+**Status:** M0–M9 are complete, and M10 stages B1–B6c are complete. Memory objects map zero-copy
 into several domains, capability handles transfer over endpoints, blocked IPC has
 deadlines, and a user-space ring over a shared page carries bulk records with
 only a small notification through the kernel. A kernel `Channel` object and
 page-fault demand mapping are deferred until a service needs them.
 
-M9 is in progress: the kernel now has open file descriptions and a bounded
-tmpfs addressed through directory capabilities. `SYS_OPEN`, `SYS_READ`,
+M9 built the kernel half first: the kernel has open file descriptions and a
+bounded tmpfs addressed through directory capabilities. `SYS_OPEN`, `SYS_READ`,
 `SYS_FILE_WRITE`, `SYS_SEEK`, and `SYS_CREATE` work on relative paths inside a
 granted subtree, `..` is refused rather than clamped, and a read-only file or a
 read-only handle cannot be written. File bytes are charged to the mount-wide
@@ -38,30 +37,37 @@ EOF, seek, short read, create, `EEXIST`, `ENOENT`, containment, the read-only
 rules, and `EBADF` after close, while a sibling subtree is unnameable. A
 per-domain namespace then binds the subtree under a name and resolves a fresh
 handle, so the mount view is names-to-capabilities; unlinking a file leaves an
-open description readable, and a directory is refused. Still
-open for M9: the filesystem as a restarted ring-3 server, the RPC wire protocol,
-`rename`, a per-domain mount view, `mmap` of files, descriptor
-inheritance across `SYS_SPAWN_IN`, and a block-backed filesystem. T6 in
-[`TASKS.md`](TASKS.md) is the open handoff for the server transport, restart,
-epochs, and the positive proxy path.
+open description readable, and a directory is refused.
 
-The mount/attach boundary is reserved: `SYS_FS_MOUNT` 35 and `SYS_FS_ATTACH` 36
-are assigned by [ADR-0053](adr/0053-mount-attach-abi.md), and the F1 kernel
-slice implements their validation while refusing with `EIO` because no server
-transport exists. A boot-installed `FsManager` held only by `init` carries the
-distinct `MOUNT` right; mount setup validates the operation, manager identity,
-timeout bounds, restart root, live server process, and bootstrap endpoint, and
-attach validates the handle, `LOOKUP`, the trusted backend tag, and the timeout.
-Directories now carry a kernel-owned tmpfs-or-proxy backend tag, so the existing
-file syscalls refuse a proxy with `EIO` instead of resolving it against tmpfs.
-`ESTALE` is reserved for an old mount epoch, and a proxy authority chain with
-weak parent links gives mount-root revocation descendant coverage without
-revoking siblings. Mount setup gets a kernel-internal attenuated capability
-transfer that strips `GRANT`; the public transfer calls are unchanged. The
-ring-3 `mountprobe` proves the refusals and the monitor reports
-`fs-mount: refusals ok`. No rings, server, proxy file description, restart, or
-stale-epoch path exists yet. See
-[ADR-0053](adr/0053-mount-attach-abi.md).
+The filesystem now runs as a ring-3 server, so M9 is complete. `SYS_FS_MOUNT`
+35 and `SYS_FS_ATTACH` 36 publish live mounts over one-way request and reply
+rings; a boot-installed `FsManager` held only by `init` carries the distinct
+`MOUNT` right, and setup validates the operation, manager identity, timeout
+bounds, restart root, live server process, and bootstrap endpoint while attach
+validates the handle, `LOOKUP`, the trusted backend tag, and the timeout. A
+per-mount epoch makes a restarted server stale with `ESTALE`, and the proxy
+authority chain revokes a mount subtree without touching siblings. The kernel
+proxy dispatches `SYS_OPEN` through `SYS_SYNC` to the server when a `Dir` carries
+the proxy tag; the tmpfs stays the default backend for handles that do not.
+Mount setup uses a kernel-internal attenuated transfer that strips `GRANT`, so
+one client cannot hand another the right to re-grant a mount. The supervisor
+proves mount, attach, read/write, multi-attach, restart, stale epoch,
+revocation, concurrent attach, forged widening refusal, and in-flight close from
+ring 3.
+
+Phase C fills in the metadata operations: `SYS_RENAME` 31, `SYS_STAT` 32,
+`SYS_ENUMERATE` 33, and `SYS_SYNC` 34 work on both backends. Rename proves both
+parents share a mount, replaces a destination file under both directory locks,
+and refuses directories and cross-mount moves with `EXDEV`; stat returns a fixed
+32-byte record; enumerate returns 48-byte records from a caller-held cursor; and
+sync reports committed sequence 0 for the volatile tmpfs and server. The boot
+suite asserts `fs-phasec: ok (rename, stat, enumerate, sync)` from a ring-3
+tmpfs probe and `fs-phasec: proxy ok (...)` from the supervisor over live rings.
+See [ADR-0053](adr/0053-mount-attach-abi.md), ADR-0058, and ADR-0061.
+
+Deferred beyond the milestone: a unified per-domain view of several mounted
+subtrees, `mmap` of files, descriptor inheritance across `SYS_SPAWN_IN`, and a
+block-backed backend that gives `SYS_SYNC` real commit semantics instead of 0.
 
 M8 is complete: device vectors `0x50..=0x5F` route through an `IrqLine`
 capability, `SYS_IRQ_WAIT` blocks a driver on the line with deadline semantics,

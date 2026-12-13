@@ -2,11 +2,12 @@
 
 - **Status:** accepted and implemented for T6 phases A and B (2026-12-12),
   with the follow-up slice for multiple attachments, concurrent in-flight
-  requests, best-effort close on drop, and single-copy proxy I/O (2026-12-13)
+  requests, best-effort close on drop, and single-copy proxy I/O (2026-12-13);
+  the metadata calls landed as Phase C in
+  [ADR-0061](0061-phase-c-filesystem-syscalls.md)
 - **Context:** M9 filesystem, ADR-0050, ADR-0053, version 2 of
   [`../rpc/fs.md`](../rpc/fs.md)
-- **Leaves open:** metadata calls `RENAME`/`STAT`/`ENUMERATE`/`SYNC`
-  (proposed 31–34), file `mmap`, and block-backed storage
+- **Leaves open:** file `mmap` and block-backed storage
 
 ## Problem
 

@@ -141,16 +141,21 @@ stack. The ring-3 probe posts across processes, proves a masked request survives
 alternate-stack entry, nesting, and clear. See ADR-0054, ADR-0055, and
 ADR-0056.
 
-The filesystem server boundary is reserved but not yet transportable.
-`SYS_FS_MOUNT` (35) and `SYS_FS_ATTACH` (36) validate a boot-installed
-`FsManager` capability, timeout bounds, a restart root, a live server process,
-and a bootstrap endpoint, then refuse with `EIO` because no server transport
-exists. Directories carry a kernel-owned tmpfs-or-proxy tag, so the existing
-file syscalls refuse a proxy instead of resolving it silently; `ESTALE` is
-reserved for an old mount epoch, and a proxy authority chain with weak parent
-links supports descendant revocation that spares siblings. Mount setup uses a
-kernel-internal attenuated transfer that strips `GRANT`, leaving the public
-transfer calls unchanged. See ADR-0053.
+The filesystem runs as a restarted ring-3 server. `SYS_FS_MOUNT` (35) and
+`SYS_FS_ATTACH` (36) validate a boot-installed `FsManager` capability, timeout
+bounds, a restart root, a live server process, and a bootstrap endpoint, then
+publish a mount over one-way request and reply rings. The kernel proxy
+dispatches `SYS_OPEN` through `SYS_SYNC` to the server when a `Dir` carries the
+trusted proxy tag, while the tmpfs stays the default backend. Directories carry
+a kernel-owned tmpfs-or-proxy tag, `ESTALE` marks an old mount epoch, and a
+proxy authority chain with weak parent links supports descendant revocation
+that spares siblings. Mount setup uses a kernel-internal attenuated transfer
+that strips `GRANT`, leaving the public transfer calls unchanged. `SYS_RENAME`
+(31), `SYS_STAT` (32), `SYS_ENUMERATE` (33), and `SYS_SYNC` (34) work on both
+backends: rename is same-mount and files-only (cross-mount returns `EXDEV`),
+stat returns a 32-byte metadata record, enumerate returns 48-byte records from
+a caller-held cursor, and sync reports sequence 0 for the volatile backends.
+See ADR-0053, ADR-0058, and ADR-0061.
 
 M8 is complete with interrupt routing: device vectors are delivered to an
 `IrqLine`, `SYS_IRQ_WAIT` blocks a driver on the line, and the I/O APIC is mapped

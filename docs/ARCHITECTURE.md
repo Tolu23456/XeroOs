@@ -974,27 +974,32 @@ subtree under a name and resolves
 it to a fresh handle, so the mount view is a name-to-capability table inside the
 domain rather than a kernel path table. Unlinking a file drops the name while an
 open description keeps the bytes alive; a directory needs a recursive policy
-that does not exist yet, so it is refused. The storage is still in the kernel;
-the server split, `rename`, `mmap`, descriptor inheritance, and a block-backed
-filesystem are the rest of M9.
+that does not exist yet, so it is refused. The storage now runs in a ring-3
+server: `SYS_FS_MOUNT` (35) and `SYS_FS_ATTACH` (36) publish live mounts over
+one-way request and reply rings, the kernel proxy dispatches `SYS_OPEN` through
+`SYS_SYNC` to it, and a per-mount epoch makes a restarted server stale. The
+control boundary is a boot-installed `FsManager` object owned by `init` with a
+distinct `MOUNT` right; setup checks the operation, manager identity, timeout
+bounds, restart root, live server process, and bootstrap endpoint, and attach
+checks the handle, `LOOKUP`, the trusted backend tag, and the timeout, refusing
+tmpfs with `EINVAL`. Directories carry a kernel-owned `DirBackend` tag that no
+user buffer can set, `ESTALE` marks an old epoch, and a proxy authority chain
+with weak parent links lets a mount-root revocation reach descendants without
+revoking siblings or keeping an unreachable object alive. Mount setup uses a
+kernel-internal attenuated capability transfer that strips `GRANT`; the public
+transfer syscalls keep their preserve-rights behavior.
 
-ADR-0053 fixes the boundary that split needs. `SYS_FS_MOUNT` (35) and
-`SYS_FS_ATTACH` (36) are now reserved and their F1 slice is implemented as
-validation only: a boot-installed `FsManager` object owned by `init` carries a
-distinct `MOUNT` right, and mount setup checks the operation, manager identity,
-timeout bounds, restart root, live server process, and bootstrap endpoint
-before returning `EIO` without publishing state. Attach checks the handle,
-`LOOKUP`, the trusted backend tag, and the timeout, and refuses tmpfs with
-`EINVAL`. Directories carry a kernel-owned `DirBackend` tag that no user buffer
-can set, so `SYS_OPEN`, `SYS_CREATE`, and `SYS_UNLINK` refuse a server-proxy
-directory with `EIO` instead of resolving it against tmpfs. `ESTALE` is
-reserved for an old mount epoch, and a proxy authority chain with weak parent
-links lets a mount-root revocation reach descendants without revoking siblings
-or keeping an unreachable object alive. Mount setup uses a kernel-internal
-attenuated capability transfer that strips `GRANT`; the public transfer
-syscalls keep their preserve-rights behavior. No rings, server, or proxy file
-description exists yet, so the `fs-mount: refusals ok` marker proves the
-refusals only. See `kernel/src/fsproxy.rs` and ADR-0053.
+`SYS_RENAME` (31) requires `CREATE` on both parents, proves they share a mount,
+moves only files, and replaces a destination file under both directory locks;
+`SYS_STAT` (32) writes a 32-byte `{size, is_dir, writable, children}` record;
+`SYS_ENUMERATE` (33) writes 48-byte records from a caller-held cursor;
+`SYS_SYNC` (34) validates a durability level and returns the backend's commit
+sequence, which is 0 for the volatile tmpfs and server. The boot suite proves
+the tmpfs path from a flat ring-3 probe and the proxy path through the T6
+supervisor, including mount, restart, stale epoch, revocation, and in-flight
+close. Still open past M9: `mmap` of files, descriptor inheritance across
+`SYS_SPAWN_IN`, and a block-backed backend with real sync semantics. See
+`kernel/src/fsproxy.rs`, ADR-0053, ADR-0058, and ADR-0061.
 
 ## Efficiency targets
 

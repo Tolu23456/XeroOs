@@ -6,7 +6,7 @@
 **Review branch:** `security/audit-2026-12-13`<br>
 **Method:** read-only source review across boot/build, x86_64 architecture, memory/address spaces, process/thread/job lifecycle, capabilities/IPC/user pointers, devices/IOMMU/DMA, filesystem, ELF/exec, signals/syscall boundaries, userland, and `tools/xpm`; active guest probes covered xsh input boundaries, malformed filesystem pointers, resource limits, job kills, and multi-vCPU boot in isolated QEMU TCG.<br>
 **Changes to OS source:** none. This branch adds only this report.<br>
-**Status note:** finding 6 was fixed by PR #8 after the original review. The other findings are reported against `8ee63df` unless marked otherwise.
+**Status note:** findings 1, 6, 7, and 8 are fixed on `master` after this review; findings 2–5 remain open. Remediation is recorded under each finding and in *Remediation after this report*. The findings were originally reported against `8ee63df`.
 
 ## Executive summary
 
@@ -14,7 +14,11 @@ The audit records **eight security and robustness findings** plus **one test-har
 
 On current `master` (`8ee63df`), finding 6 is fixed: the thread pool is 48 slots with an 8-slot kernel-reserved band, ring-3 spawns stop at 40, and a refused kernel spawn reports `thread: spawn refused (<name>)` and returns null instead of panicking. Six- and eight-vCPU TCG boots no longer panic. The capacity ceiling still binds at those widths, so late boot probes are refused and parts of the boot suite fail; the panic became a reported availability degradation, not a full fix. ADR-0059 and ADR-0060 record the design.
 
-Findings 1–5, 7, and 8 remain open at this commit; the test-harness `|| true` remains. No process-wait race harness, user-copy/revocation race, or `exec` rollback fault injection was run. Severity is triage, not a claim of demonstrated exploitation. The test-harness issue is not a guest vulnerability and is listed separately.
+Findings 2–5 remain open on current `master`; findings 1, 7, and 8 are fixed,
+and finding 6 was fixed by PR #8. The test-harness `|| true` remains. No
+process-wait race harness, user-copy/revocation race, or `exec` rollback fault
+injection was run. Severity is triage, not a claim of demonstrated exploitation.
+The test-harness issue is not a guest vulnerability and is listed separately.
 
 The checkout also contains a security audit dated 2026-12-12 documenting earlier issues and their reported remediation. Those older findings are not repeated here unless a distinct current-source issue was found.
 
@@ -34,7 +38,7 @@ The reproduced `xpm` traversal issue affects the host packaging utility, not the
 
 **Severity:** High<br>
 **Confidence:** High<br>
-**Status at `8ee63df`:** Open (source-derived; unchanged)<br>
+**Status at `8ee63df`:** Open (source-derived); fixed on `master` by `ba3570b`<br>
 **Locations:** `kernel/src/process.rs:66-78, 104-138`; `kernel/src/thread.rs:248-260`
 
 `Process::exit` takes the waiter pointers out of `State.waiters` while holding the process lock, then releases that lock before iterating the detached vector and calling `thread::wake`. A concurrent job-kill wake can let a waiting thread leave `Process::wait` and be reaped. Its kill cleanup removes a pointer only from the shared `State.waiters` vector; after `mem::take`, it cannot remove a pointer already moved into `Process::exit`'s local vector. `reap` frees the `Thread` record, after which the exit path can still dereference the stale pointer. The comments at `process.rs:76-78` assume the state lock serializes the wake, but the lock is released before the wake loop runs.
@@ -44,6 +48,14 @@ The reproduced `xpm` traversal issue affects the host packaging utility, not the
 **Impact:** Kernel use-after-free, with potential memory corruption or system halt. The interleaving is source-derived and was not reproduced at runtime.
 
 **Recommendation:** Keep each waiter alive through notification using a lifetime pin/refcount or stable wait token, or use a lock-protected notification protocol that prevents reaping until the detached wake is complete. Add a deterministic race test covering exit, kill, wake, and reap.
+
+**Remediation (`ba3570b`):** `Process::exit` now holds the state lock across the
+whole waiter wake loop instead of detaching the pointers first, so a concurrent
+job kill cannot reap a waiter between the detach and its `thread::wake`. This is
+the same lock order (`process.state` then `thread::BLOCKED`) that
+`Job::wake_members` already uses, so it does not invert. `make test` and
+`make test ACCEL=tcg` pass. The deterministic exit/kill/wake/reap race test is
+still missing.
 
 ### 2. Capability revocation can race a validated user-buffer copy
 
@@ -126,7 +138,7 @@ The capacity limit itself still binds, so the fix converts a panic into a report
 
 ### 7. xsh dispatches a truncated command after reporting too many arguments
 
-**Status at `8ee63df`:** Open (source-derived; unchanged)<br>
+**Status at `8ee63df`:** Open (source-derived); fixed on `master` by `a3f742f`<br>
 **Severity:** Low<br>
 **Confidence:** High<br>
 **Location:** `user/xsh/src/main.rs:291-308`
@@ -137,9 +149,13 @@ When a script line exceeds `MAX_ARGS`, `run_script` prints `xsh: too many argume
 
 **Recommendation:** Skip dispatch for the line as soon as token overflow is detected, and preserve the error status while continuing or stopping according to the shell's documented script policy.
 
+**Remediation (`a3f742f`):** `run_script` now sets an overflow flag and skips
+dispatch for the whole line, so the truncated prefix never runs. The shell probe
+and both boot paths pass.
+
 ### 8. xsh rejects a script whose length equals `SCRIPT_MAX`
 
-**Status at `8ee63df`:** Open (source-derived; unchanged)<br>
+**Status at `8ee63df`:** Open (source-derived); fixed on `master` by `a3f742f`<br>
 **Severity:** Low<br>
 **Confidence:** High<br>
 **Location:** `user/xsh/src/main.rs:256-281`
@@ -149,6 +165,31 @@ When a script line exceeds `MAX_ARGS`, `run_script` prints `xsh: too many argume
 **Impact:** The effective maximum is one byte below the declared 2048-byte limit. This is a boundary-handling defect, not a demonstrated Three Orders violation.
 
 **Recommendation:** When the buffer reaches its limit, probe for EOF without writing past the buffer; reject only if another byte exists.
+
+**Remediation (`a3f742f`):** at `SCRIPT_MAX` the reader issues a one-byte read
+into a scratch buffer: EOF (`Ok(0)`) accepts the script, any byte rejects it as
+too long, and an error fails closed. `make test` and `make test ACCEL=tcg`
+cover the shell probe.
+
+## Remediation after this report
+
+Four findings are fixed on `master` after the report:
+
+| Finding | Fix | Commit | Verification |
+|---|---|---|---|
+| 1. Waiter use-after-free on process exit | `Process::exit` holds the state lock across the wake loop | `ba3570b` | `make test`, `make test ACCEL=tcg` |
+| 6. SMP thread-cap panic | Reserved thread band, fallible spawns, reported refusal (ADR-0059, ADR-0060) | PR #8 | six- and eight-vCPU boots |
+| 7. Truncated over-argument line runs | whole-line rejection on token overflow | `a3f742f` | shell probe, KVM + TCG |
+| 8. Script exactly `SCRIPT_MAX` rejected | one-byte EOF probe at the limit | `a3f742f` | shell probe, KVM + TCG |
+
+Findings 2 (revocation/user-copy race), 3 (`exec` rollback), 4 (`xpm pack`
+symlink race), and 5 (x2APIC mode mismatch) remain open. The test-harness
+`|| true` also remains; `make test` still asserts required marker lines, so the
+`PASS` line only proves the markers appeared, not the QEMU exit status.
+
+M9 filesystem work also landed after this report (T6 server and Phase C
+syscalls 31–34); it is described in ADR-0058, ADR-0061, and
+[`MILESTONES.md`](MILESTONES.md) rather than here.
 
 ## Test-harness issue (not a guest security finding)
 

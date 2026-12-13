@@ -1,6 +1,7 @@
 # ADR-0050: Restartable ring-3 filesystem server RPC
 
-- **Status:** proposed design for M9
+- **Status:** proposed design for M9; implemented by ADR-0058 (server, rings,
+  epochs) and ADR-0061 (syscalls 31–34)
 - **Date:** 2026-12-11
 
 ## Context
@@ -88,9 +89,9 @@ but a storage backend may still copy to a device or cache.
 A serialized metadata executor with bounded data workers provides atomic rename,
 per-open-description offset ordering, and fair multi-client scheduling. The
 server has a clear restart epoch but needs a future supervisor/mount ABI to
-create proxies and distribute per-client rings. Proposed syscall numbers 31–34
-are reserved in the design for rename, stat, enumerate, and sync, but this ADR
-does not change the fixed syscall ABI.
+create proxies and distribute per-client rings. Syscall numbers 31–34 were
+reserved by this design for rename, stat, enumerate, and sync and are now
+implemented by ADR-0061; this ADR does not itself change the fixed syscall ABI.
 
 ## Open implementation questions
 

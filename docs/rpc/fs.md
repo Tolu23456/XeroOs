@@ -418,17 +418,14 @@ Phase C operations `SYS_RENAME` 31, `SYS_STAT` 32, `SYS_ENUMERATE` 33, and
   server return committed sequence `0`; a durable backend must return its
   commit sequence and require `CONTROL` on a mount handle when that handle
   type exists.
-- **Server bootstrap/mount:** no current syscall creates a server-backed `Dir`
-  proxy, installs an epoch, or attaches a per-client ring pair. ADR-0053 assigns
-  `SYS_FS_MOUNT` 35 and `SYS_FS_ATTACH` 36. The decision uses a distinct
-  boot-issued `FsManager`, kernel-checked mount epochs, and per-attachment
-  capabilities; descendant revocation also needs a proxy lineage tree because
-  current `SYS_OPEN` creates fresh lineages. `SYS_FS_MOUNT` validates its
-  handles and timeout and then refuses with `EIO` until the mount slice lands.
-  It is not implemented and must not be hidden in `SYS_OPEN`. Delivering
-  reduced server-side rights also needs a kernel-internal attenuated-transfer
-  helper: current `SYS_SEND_CAP` and `SYS_SPAWN_FDS` preserve the transferred
-  rights.
+- **Server bootstrap/mount:** implemented as `SYS_FS_MOUNT` 35 and
+  `SYS_FS_ATTACH` 36 (ADR-0053, ADR-0058). A boot-issued `FsManager` held only
+  by `init` gates mount creation; the kernel checks mount epochs, publishes a
+  server-backed `Dir` proxy, and hands each attachment its own request/reply
+  ring pair. Descendant revocation uses the proxy lineage tree. A restarted
+  server is a new epoch, and an old proxy returns `ESTALE`. Delivering reduced
+  server-side rights uses a kernel-internal attenuated-transfer helper, so the
+  server cannot re-grant a mount. File `mmap` remains separate.
 - **File bulk mapping:** no current syscall maps a file range into a client.
   The shared-memory rings described here are explicit I/O bulk transport, not
   file `mmap`; file-backed mappings remain an open M9 item.
@@ -445,9 +442,9 @@ Phase C operations `SYS_RENAME` 31, `SYS_STAT` 32, `SYS_ENUMERATE` 33, and
   need no user-visible transaction syscall for the initial slice.
 
 Numbers 31–34 are now implemented for the kernel tmpfs and the server-backed
-proxy. ADR-0053 assigns 35–36 for mount/attach; they are not implemented. This
-document adds no kernel code itself and does not change the rest of the
-implemented ABI (0–30 and 37–38 and 40–42 outside the filesystem range).
+proxy. ADR-0053 assigns 35–36 for mount/attach, and ADR-0058 implements them.
+This document adds no kernel code itself and does not change the rest of the
+implemented ABI (0–30, 35–38, and 40–42 outside the filesystem range).
 
 ## 10. Worked traces
 

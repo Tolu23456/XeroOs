@@ -22,15 +22,16 @@ Rules:
 | T3 | Linux ABI coverage map | M10/M11 | `docs/linux-abi.md`, `docs/adr/0051-linux-personality.md` | deferred by owner (M11 out of scope for now) |
 | T4 | `xpm` content-addressed store and generations | M9 packaging | `tools/xpm/**`, `docs/adr/0052-xpm-store.md`, `docs/packaging.md` | merged in `3e3224b`, hardened in `74dabb8` |
 | T5 | Filesystem mount/attach ABI | M9 | `docs/adr/0053-mount-attach-abi.md`, `docs/rpc/fs.md` | design accepted; F1 validation slice merged |
-| T6 | Filesystem server end-to-end | M9 | `kernel/src/fsproxy.rs`, `kernel/src/fs.rs`, `kernel/src/cap.rs`, `kernel/src/domain.rs`, `kernel/src/ipc.rs`, `kernel/src/process.rs`, `kernel/src/sys.rs`, `kernel/src/main.rs`, `kernel/src/bench.rs`, `kernel/build.rs`, `Makefile`, `user/mountprobe.S`, `user/fsprobe.S`, `user/init.S`, `user/fsserver/**`, `user/libxero/**`, `user/Cargo.toml`, `user/Cargo.lock`, `docs/rpc/fs.md`, `docs/adr/0058-fs-server-implementation.md` | `docs/prompts/T6-fs-server.md` |
+| T6 | Filesystem server end-to-end | M9 | `kernel/src/fsproxy.rs`, `kernel/src/fs.rs`, `kernel/src/cap.rs`, `kernel/src/domain.rs`, `kernel/src/ipc.rs`, `kernel/src/process.rs`, `kernel/src/sys.rs`, `kernel/src/main.rs`, `kernel/src/bench.rs`, `kernel/build.rs`, `Makefile`, `user/mountprobe.S`, `user/fsprobe.S`, `user/init.S`, `user/fsserver/**`, `user/libxero/**`, `user/Cargo.toml`, `user/Cargo.lock`, `docs/rpc/fs.md`, `docs/adr/0058-fs-server-implementation.md` | merged in `a2f12e8`, follow-ups in `8ee63df` |
+| T7 | Waiter wake lifetime fix (audit 1) | M9 hardening | `kernel/src/process.rs` | merged in `ba3570b` |
+| T8 | `xsh` input boundaries (audit 7, 8) | M10 hardening | `user/xsh/**` | merged in `a3f742f` |
+| T9 | Phase C filesystem syscalls 31–34 | M9 | `kernel/src/fs.rs`, `kernel/src/fsproxy.rs`, `kernel/src/sys.rs`, `kernel/src/main.rs`, `kernel/build.rs`, `Makefile`, `user/fsserver/**`, `user/libxero/**`, `user/fsphasec.S`, `docs/rpc/fs.md`, `docs/adr/0061-phase-c-filesystem-syscalls.md` | merged in `45a8663` |
 
-T1, T2, and T4 are complete; see the merged commits. T3 is deferred by the
-owner because M11 is out of scope for now. T5 is merged: it decided the
-mount/attach boundary and the F1 kernel slice validates it. T6 is the open
-handoff: it implements the server-backed filesystem those decisions describe.
-The owner grants the reserved kernel and userland paths listed in T6 explicitly,
-because this is the integration slice that cannot be split further. B6 remains
-the owner's serialized kernel work and is complete through B6c.
+T1, T2, T4, T5, T6, T7, T8, and T9 are complete; see the merged commits. T3 is
+deferred by the owner because M11 is out of scope for now. T6 implemented the
+server-backed filesystem those decisions describe, and T9 closed the metadata
+gap so M9's filesystem surface is complete. B6 remains the owner's serialized
+kernel work and is complete through B6c.
 
 The tasks do not overlap each other. T3 stays deferred until M11 is scheduled.
 
@@ -237,6 +238,9 @@ Read first: ADR-0039 (files and descriptors), ADR-0050 (server RPC),
 ABI change committed without owner approval.
 
 ## T6 — Filesystem server end-to-end
+
+**Status:** complete; merged in `a2f12e8` with the follow-up slice in
+`8ee63df` and the Phase C metadata calls in `45a8663` (ADR-0061).
 
 Paste-ready prompt: [`prompts/T6-fs-server.md`](prompts/T6-fs-server.md).
 
