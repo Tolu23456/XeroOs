@@ -17,7 +17,7 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::cap::{Cap, MemoryObject, Revocation, Rights, EACCES, EBADF};
 
@@ -31,7 +31,8 @@ pub fn next_id() -> u64 {
 }
 use crate::memory::{
     alloc_frame, copy_entry, create_root, free_frame, map_kernel_trampoline, map_page_in,
-    pml4_phys, translate_in, unmap_page_in, unmap_page_in_domain, NX, PCD, PWT, USER, WRITABLE,
+    pml4_phys, prune_empty_tables_in_domain, translate_in, unmap_page_in,
+    unmap_page_in_domain, NX, PCD, PWT, USER, WRITABLE,
 };
 use crate::sync::SpinLock;
 
@@ -164,6 +165,15 @@ pub struct Domain {
     signal_flags: [AtomicU64; crate::signal::SIGNAL_SLOTS],
     focus_seq: AtomicU64,
     reclaimed: AtomicUsize,
+    /// Accounting evidence from this domain's last successful `SYS_EXEC`.
+    ///
+    /// It is per domain on purpose: a boot probe's evidence must not be
+    /// overwritten by a sibling process that execs while the monitor is still
+    /// waiting to read it.
+    exec_before: AtomicUsize,
+    exec_after: AtomicUsize,
+    exec_released: AtomicUsize,
+    exec_balanced: AtomicBool,
     kernel: bool,
 }
 
@@ -196,6 +206,10 @@ impl Domain {
             signal_flags: core::array::from_fn(|_| AtomicU64::new(0)),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
+            exec_before: AtomicUsize::new(0),
+            exec_after: AtomicUsize::new(0),
+            exec_released: AtomicUsize::new(0),
+            exec_balanced: AtomicBool::new(false),
             kernel: false,
         }
     }
@@ -221,6 +235,10 @@ impl Domain {
             signal_flags: core::array::from_fn(|_| AtomicU64::new(0)),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
+            exec_before: AtomicUsize::new(0),
+            exec_after: AtomicUsize::new(0),
+            exec_released: AtomicUsize::new(0),
+            exec_balanced: AtomicBool::new(false),
             kernel: true,
         }
     }
@@ -503,6 +521,18 @@ impl Domain {
         unmap_page_in_domain(self.root(), self.user_root(), virt, self);
     }
 
+    /// Clear one user page's leaf entry but keep its page tables allocated.
+    ///
+    /// Exec uses this for the old image and for a partially installed
+    /// replacement: the empty intermediate tables stay charged to the domain,
+    /// so remapping the old image needs no page-table allocation and does not
+    /// fail for lack of memory. `destroy` still frees them. Only the leaf is
+    /// cleared; the KPTI root shares the low-half tables, so it sees the same
+    /// entry.
+    fn clear_user_page(&self, virt: usize) {
+        unmap_page_in(self.root(), virt);
+    }
+
     /// Create a domain with its own full and KPTI page-table roots.
     pub fn with_address_space(
         id: u64,
@@ -741,11 +771,13 @@ impl Domain {
         true
     }
 
-    /// Remove one private region, unmap it, and free its frames.
+    /// Remove one private region and free its frames.
     ///
-    /// Used by exec to discard the image it is replacing. Returns false when no
-    /// region starts at `virt` with exactly `pages` frames, which lets a caller
-    /// clean up every segment after a partially successful mapping attempt.
+    /// Used by exec to discard a replacement it is abandoning. The page tables
+    /// are kept so [`restore_regions`](Self::restore_regions) can rebuild the
+    /// old image without allocating. Returns false when no region starts at
+    /// `virt` with exactly `pages` frames, which lets a caller clean up every
+    /// segment after a partially successful mapping attempt.
     pub fn release_region(&self, virt: usize, pages: usize) -> bool {
         let region = {
             let mut regions = self.regions.lock();
@@ -761,7 +793,7 @@ impl Domain {
         // Clear the PTEs first; dropping the frames after keeps a stale
         // translation from ever pointing at a freed frame.
         for i in 0..pages {
-            self.unmap_user_page(virt + i * 4096);
+            self.clear_user_page(virt + i * 4096);
         }
         for &frame in &region.frames {
             self.free_frame(frame);
@@ -772,8 +804,10 @@ impl Domain {
     /// Detach every private region from the domain without freeing its frames.
     ///
     /// The mappings are unmapped but the frame list survives, so an exec that
-    /// cannot install its replacement can put the old image back. The caller
-    /// must either [`restore_regions`](Self::restore_regions) or
+    /// cannot install its replacement can put the old image back. The leaf
+    /// entries are cleared without reclaiming the now-empty page tables, which
+    /// is what makes that restore allocation-free. The caller must either
+    /// [`restore_regions`](Self::restore_regions) or
     /// [`release_detached`](Self::release_detached) the result.
     pub fn detach_regions(&self) -> Vec<Region> {
         let regions = {
@@ -783,7 +817,7 @@ impl Domain {
         for region in &regions {
             if let Some(virt) = region.virt {
                 for i in 0..region.frames.len() {
-                    self.unmap_user_page(virt + i * 4096);
+                    self.clear_user_page(virt + i * 4096);
                 }
             }
         }
@@ -792,9 +826,13 @@ impl Domain {
 
     /// Remap detached regions and put them back into the reclaim list.
     ///
-    /// Failure is only possible when a page table cannot be allocated. The
-    /// region whose remap failed is unlinked and its frames are freed so the
-    /// domain's accounting stays balanced; the caller reports `ENOMEM`.
+    /// [`detach_regions`](Self::detach_regions) and the exec cleanup path keep
+    /// the old page tables allocated, so rebuilding the old image writes leaf
+    /// entries into tables that already exist and needs no frame allocation.
+    /// Failure is still handled defensively (only a concurrent revocation that
+    /// reclaims a table could reach it): a region whose remap fails is
+    /// unlinked and its frames are freed so the domain's accounting stays
+    /// balanced, and exec refuses to resume the image.
     pub fn restore_regions(&self, regions: Vec<Region>) -> bool {
         let mut restored = true;
         for region in regions {
@@ -812,8 +850,12 @@ impl Domain {
             if mapped == region.frames.len() {
                 self.regions.lock().push(region);
             } else {
+                // Clear only leaves: later regions in this rollback may still
+                // need these tables, and reclaiming one here would make their
+                // restore allocate. This path should be unreachable now, but
+                // it must not make a bad rollback worse.
                 for i in 0..mapped {
-                    self.unmap_user_page(virt + i * 4096);
+                    self.clear_user_page(virt + i * 4096);
                 }
                 for &frame in &region.frames {
                     self.free_frame(frame);
@@ -825,7 +867,24 @@ impl Domain {
     }
 
     /// Free the frames of regions returned by [`detach_regions`](Self::detach_regions).
+    ///
+    /// A successful exec never rolls back, so this also reclaims the page-table
+    /// levels that detaching left empty. A level the replacement image reuses
+    /// is not empty and stays. Without this, every exec that moved the image
+    /// would leave an empty table charged to the domain.
     pub fn release_detached(&self, regions: Vec<Region>) {
+        for region in &regions {
+            if let Some(virt) = region.virt {
+                for i in 0..region.frames.len() {
+                    prune_empty_tables_in_domain(
+                        self.root(),
+                        self.user_root(),
+                        virt + i * 4096,
+                        self,
+                    );
+                }
+            }
+        }
         for region in regions {
             for &frame in &region.frames {
                 self.free_frame(frame);
@@ -842,6 +901,30 @@ impl Domain {
             .map(|region| region.frames.len())
             .sum();
         regions + self.tables.lock().len()
+    }
+
+    /// Record the accounting evidence of a successful exec in this domain.
+    pub fn record_exec_evidence(
+        &self,
+        before: usize,
+        after: usize,
+        released: usize,
+        balanced: bool,
+    ) {
+        self.exec_before.store(before, Ordering::Release);
+        self.exec_after.store(after, Ordering::Release);
+        self.exec_released.store(released, Ordering::Release);
+        self.exec_balanced.store(balanced, Ordering::Release);
+    }
+
+    /// The last successful exec in this domain: before, after, released, balanced.
+    pub fn exec_evidence(&self) -> (usize, usize, usize, bool) {
+        (
+            self.exec_before.load(Ordering::Acquire),
+            self.exec_after.load(Ordering::Acquire),
+            self.exec_released.load(Ordering::Acquire),
+            self.exec_balanced.load(Ordering::Acquire),
+        )
     }
 
     /// Whether a shared or device mapping overlaps this page range.
@@ -952,6 +1035,33 @@ impl Domain {
         flags: u64,
         pinned: bool,
     ) -> Option<Vec<usize>> {
+        self.map_region_inner(virt, pages, flags, pinned, false)
+    }
+
+    /// As [`map_region`](Self::map_region), but keep the page tables of a
+    /// partial mapping attempt allocated on failure.
+    ///
+    /// Exec uses this for a replacement image: the old image's tables are still
+    /// allocated, and reclaiming an emptied one here would force the rollback
+    /// path to allocate a frame to restore the old image.
+    pub fn map_region_keeping_tables(
+        &self,
+        virt: usize,
+        pages: usize,
+        flags: u64,
+        pinned: bool,
+    ) -> Option<Vec<usize>> {
+        self.map_region_inner(virt, pages, flags, pinned, true)
+    }
+
+    fn map_region_inner(
+        &self,
+        virt: usize,
+        pages: usize,
+        flags: u64,
+        pinned: bool,
+        keep_tables: bool,
+    ) -> Option<Vec<usize>> {
         self.ensure_capacity(pages);
 
         let mut frames = Vec::with_capacity(pages);
@@ -970,7 +1080,11 @@ impl Domain {
         for (i, &phys) in frames.iter().enumerate() {
             if !self.map_user_page(virt + i * 4096, phys, flags) {
                 for j in 0..i {
-                    self.unmap_user_page(virt + j * 4096);
+                    if keep_tables {
+                        self.clear_user_page(virt + j * 4096);
+                    } else {
+                        self.unmap_user_page(virt + j * 4096);
+                    }
                 }
                 for &frame in &frames {
                     self.free_frame(frame);

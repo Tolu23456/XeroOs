@@ -476,6 +476,50 @@ pub fn unmap_page_in_domain(
 
     // SAFETY: all roots and tables are valid PML4s reachable through the direct
     // map, and the paging lock is held.
+    unsafe { walk_user_page(root, user_root, virt, domain, true) }
+}
+
+/// Reclaim page-table levels left empty by an earlier leaf clear.
+///
+/// Exec keeps tables allocated while it can still roll back to the old image.
+/// Once the replacement is installed it calls this for the old image's ranges.
+/// A table the new image reuses is not empty and stays; a live leaf is never
+/// cleared, so calling this for a range the replacement now occupies is
+/// harmless.
+pub fn prune_empty_tables_in_domain(
+    root: usize,
+    user_root: usize,
+    virt: usize,
+    domain: &Domain,
+) {
+    assert_eq!(
+        virt & 0xFFF,
+        0,
+        "prune_empty_tables_in_domain: unaligned address"
+    );
+
+    let _guard = PAGING.lock();
+
+    // SAFETY: all roots and tables are valid PML4s reachable through the direct
+    // map, and the paging lock is held.
+    unsafe {
+        walk_user_page(root, user_root, virt, domain, false);
+    }
+}
+
+/// Walk to one user leaf, optionally clearing it, and reclaim empty levels.
+///
+/// # Safety
+/// The paging lock must be held and both roots must be valid PML4s reached
+/// through the direct map.
+unsafe fn walk_user_page(
+    root: usize,
+    user_root: usize,
+    virt: usize,
+    domain: &Domain,
+    clear_leaf: bool,
+) -> Option<usize> {
+    // SAFETY: the caller guarantees valid roots and the lock.
     unsafe {
         let root_table = phys_to_virt(root) as *mut PageTable;
         let i4 = (virt >> 39) & 0x1FF;
@@ -504,11 +548,20 @@ pub fn unmap_page_in_domain(
 
         let i1 = (virt >> 12) & 0x1FF;
         let entry = (*pt).entries[i1];
-        if entry & PRESENT == 0 {
-            return None;
+        let leaf = entry & PRESENT != 0;
+        if clear_leaf {
+            // The leaf may already be absent (exec clears it while detaching
+            // the old image, then asks for the emptied tables back). Reclaiming
+            // empty levels is safe either way.
+            if leaf {
+                (*pt).entries[i1] = 0;
+                invlpg(virt as u64);
+            }
+        } else if leaf {
+            // A live leaf keeps this table non-empty, so there is nothing to
+            // reclaim.
+            return Some((entry & ADDR_MASK) as usize);
         }
-        (*pt).entries[i1] = 0;
-        invlpg(virt as u64);
 
         // Reclaim bottom-up. A table is freed only after its parent entry has
         // been cleared, so another walk can never reach a frame that the
@@ -669,6 +722,44 @@ pub fn pages_have_flags(root: usize, start: usize, end: usize, required: u64) ->
         }
     }
     true
+}
+
+/// Run `body` while every page in `[start, end)` is mapped with `required`.
+///
+/// The paging lock is the pin. `unmap_page_in_domain`, `prune_revoked_mappings`,
+/// reclaim, and `Domain::destroy` all take it before clearing a PTE, so no
+/// other CPU can tear the validated range down while `body` touches it. This is
+/// what makes a user-buffer copy safe against a remote revocation; disabling
+/// local interrupts alone cannot.
+///
+/// `body` must not take the paging lock itself. `start` is page aligned and
+/// `end` exclusive; an empty range runs `body` without the pin.
+pub fn with_mapped_pages<R>(
+    root: usize,
+    start: usize,
+    end: usize,
+    required: u64,
+    body: impl FnOnce() -> R,
+) -> Option<R> {
+    if start >= end {
+        return Some(body());
+    }
+    assert_eq!(start & 0xFFF, 0, "with_mapped_pages: unaligned start");
+
+    let _guard = PAGING.lock();
+    // SAFETY: the lock is held and `root` is a valid PML4.
+    unsafe {
+        let root = phys_to_virt(root) as *const PageTable;
+        let mut page = start;
+        while page < end {
+            match translate_flags_locked(root, page) {
+                Some((_, flags)) if flags & required == required => {}
+                _ => return None,
+            }
+            page += 4096;
+        }
+    }
+    Some(body())
 }
 
 /// Translate a virtual address using `root`.

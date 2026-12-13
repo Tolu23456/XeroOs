@@ -453,7 +453,18 @@ fn parse_madt(phys: usize) -> bool {
                         bytes[offset + 10],
                         bytes[offset + 11],
                     ]);
-                    if flags & 1 != 0 && count < crate::cpu::MAX_CPUS {
+                    // This kernel drives the LAPIC through its xAPIC MMIO page
+                    // and writes an 8-bit destination into the ICR. An ID that
+                    // does not fit that field cannot be addressed without
+                    // truncating onto another CPU, so refuse to publish the
+                    // processor. `apic::bind_xapic` keeps every CPU in xAPIC
+                    // mode; a platform that only offers wide x2APIC IDs is
+                    // reported as a smaller CPU set instead of being
+                    // misprogrammed.
+                    if flags & 1 != 0
+                        && apic_id <= u8::MAX as u32
+                        && count < crate::cpu::MAX_CPUS
+                    {
                         APIC_IDS[count].store(apic_id, Ordering::Release);
                         count += 1;
                     }

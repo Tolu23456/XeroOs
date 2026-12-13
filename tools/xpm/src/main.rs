@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -6,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 
@@ -24,6 +27,13 @@ const MAX_RECORD_OVERHEAD: u64 = 4 + MAX_PATH_BYTES as u64 + 1 + 8 + 32;
 /// arbitrarily large input into memory before the record bounds apply.
 const MAX_BUNDLE_BYTES: u64 =
     MAX_TOTAL_BYTES + MAX_ENTRIES as u64 * MAX_RECORD_OVERHEAD + MAX_MANIFEST_BYTES as u64 + 16;
+
+#[cfg(target_os = "linux")]
+/// Linux `O_DIRECTORY`: fail unless the opened object is a directory.
+const O_DIRECTORY: i32 = 0x1_0000;
+#[cfg(target_os = "linux")]
+/// Linux `O_NOFOLLOW`: fail instead of following a final-component symlink.
+const O_NOFOLLOW: i32 = 0x2_0000;
 
 #[derive(Debug, Clone)]
 struct XpmError(String);
@@ -309,7 +319,7 @@ fn open_regular(path: &Path, label: &str, reject_hardlinks: bool) -> Result<File
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(target_os = "linux")]
-    options.custom_flags(0x20000); // Linux O_NOFOLLOW
+    options.custom_flags(O_NOFOLLOW);
     let file = options.open(path)?;
     let after = file.metadata()?;
     validate_regular_metadata(&after, path, label, reject_hardlinks)?;
@@ -852,21 +862,88 @@ fn store_verify(root: &Path) -> Result<(), XpmError> {
     Ok(())
 }
 
+/// An open directory that a pack traversal is bound to.
+///
+/// On Linux a child is named by `/proc/self/fd/N/name`, which the kernel
+/// resolves to this open file rather than to a fresh pathname lookup. A
+/// concurrent rename or symlink substitution of the package directory therefore
+/// cannot redirect the walk outside the checked inode. Directory children are
+/// opened with `O_NOFOLLOW | O_DIRECTORY`, so the handle that is recursed into
+/// is the same object whose type was validated, and a symlink is refused at
+/// that open. Other Unix hosts fall back to path traversal and keep the
+/// check-then-open window; Linux is the host the packer is tested on.
+struct DirHandle {
+    /// Kept open for the lifetime of the walk. On Linux this is what
+    /// `/proc/self/fd/N` resolves to, so it is the binding.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    file: File,
+    #[cfg(not(target_os = "linux"))]
+    path: PathBuf,
+}
+
+impl DirHandle {
+    fn open(path: &Path, label: &str) -> Result<Self, XpmError> {
+        let before = fs::symlink_metadata(path)?;
+        if before.file_type().is_symlink() || !before.is_dir() {
+            return Err(XpmError::new(format!(
+                "{label} is not a real directory: {}",
+                path.display()
+            )));
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "linux")]
+        options.custom_flags(O_DIRECTORY | O_NOFOLLOW);
+        let file = options.open(path)?;
+        if !file.metadata()?.is_dir() {
+            return Err(XpmError::new(format!(
+                "{label} is not a directory: {}",
+                path.display()
+            )));
+        }
+        Ok(Self {
+            file,
+            #[cfg(not(target_os = "linux"))]
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// The path that names this handle itself.
+    #[cfg(target_os = "linux")]
+    fn handle_path(&self) -> PathBuf {
+        let mut path = PathBuf::from("/proc/self/fd");
+        path.push(self.file.as_raw_fd().to_string());
+        path
+    }
+
+    /// A child path resolved through this handle.
+    fn child(&self, name: &OsStr) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            let mut path = self.handle_path();
+            path.push(name);
+            path
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.path.join(name)
+        }
+    }
+
+    fn read_dir(&self) -> Result<fs::ReadDir, XpmError> {
+        #[cfg(target_os = "linux")]
+        let path = self.handle_path();
+        #[cfg(not(target_os = "linux"))]
+        let path = self.path.clone();
+        Ok(fs::read_dir(path)?)
+    }
+}
+
 fn collect_bundle(source: &Path) -> Result<Bundle, XpmError> {
-    let metadata = fs::symlink_metadata(source)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(XpmError::new(format!(
-            "package source is not a directory: {}",
-            source.display()
-        )));
-    }
-    let manifest_path = source.join("xero.pkg");
-    let manifest_metadata = fs::symlink_metadata(&manifest_path).map_err(|error| {
-        XpmError::new(format!("cannot stat {}: {error}", manifest_path.display()))
-    })?;
-    if manifest_metadata.file_type().is_symlink() || !manifest_metadata.is_file() {
-        return Err(XpmError::new("xero.pkg must be a regular file"));
-    }
+    let source_dir = DirHandle::open(source, "package source")?;
+    // The manifest is read through the bound root handle too, so replacing the
+    // package path with a symlink cannot pull in an outside manifest.
+    let manifest_path = source_dir.child(OsStr::new("xero.pkg"));
     let manifest_bytes = read_limited(
         &manifest_path,
         MAX_MANIFEST_BYTES as u64,
@@ -880,7 +957,7 @@ fn collect_bundle(source: &Path) -> Result<Bundle, XpmError> {
 
     let mut records = Vec::new();
     let mut total_bytes = 0u64;
-    collect_tree(source, source, &mut records, &mut total_bytes)?;
+    collect_tree(&source_dir, "", &mut records, &mut total_bytes)?;
     records.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
     if records.len() > MAX_ENTRIES {
         return Err(XpmError::new(format!(
@@ -904,45 +981,45 @@ fn collect_bundle(source: &Path) -> Result<Bundle, XpmError> {
 }
 
 fn collect_tree(
-    root: &Path,
-    directory: &Path,
+    directory: &DirHandle,
+    prefix: &str,
     records: &mut Vec<Record>,
     total_bytes: &mut u64,
 ) -> Result<(), XpmError> {
-    let mut children = Vec::new();
-    for item in fs::read_dir(directory)? {
-        children.push(item?);
+    let mut names = Vec::new();
+    for item in directory.read_dir()? {
+        let name = item?.file_name();
+        let name = name
+            .into_string()
+            .map_err(|_| XpmError::new("package path is not UTF-8"))?;
+        names.push(name);
     }
-    children.sort_by(|a, b| {
-        a.file_name()
-            .to_string_lossy()
-            .as_bytes()
-            .cmp(b.file_name().to_string_lossy().as_bytes())
-    });
-    for item in children {
-        let path = item.path();
-        let metadata = fs::symlink_metadata(&path)?;
-        let relative = path
-            .strip_prefix(root)
-            .map_err(|_| XpmError::new("path escaped package root"))?;
-        let relative = relative
-            .to_str()
-            .ok_or_else(|| XpmError::new("package path is not UTF-8"))?;
-        validate_rel_path(relative, "package path")?;
+    names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    for name in names {
+        let relative = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        validate_rel_path(&relative, "package path")?;
         if relative == "xero.pkg" {
             continue;
         }
+        let path = directory.child(OsStr::new(&name));
+        let metadata = fs::symlink_metadata(&path)?;
         if metadata.file_type().is_symlink() {
             return Err(XpmError::new(format!("symlink is not allowed: {relative}")));
         }
         if metadata.is_dir() {
+            // Bind the recursion to the opened directory, not to `path`.
+            let child = DirHandle::open(&path, "package subdirectory")?;
             records.push(Record {
-                path: relative.replace(std::path::MAIN_SEPARATOR, "/"),
+                path: relative.clone(),
                 mode: MODE_DIR,
                 data: Vec::new(),
                 hash: sha256(&[]),
             });
-            collect_tree(root, &path, records, total_bytes)?;
+            collect_tree(&child, &relative, records, total_bytes)?;
         } else if metadata.is_file() {
             let remaining = MAX_TOTAL_BYTES
                 .checked_sub(*total_bytes)
@@ -952,7 +1029,7 @@ fn collect_tree(
                 .checked_add(data.len() as u64)
                 .ok_or_else(|| XpmError::new("total data size overflow"))?;
             records.push(Record {
-                path: relative.replace(std::path::MAIN_SEPARATOR, "/"),
+                path: relative,
                 mode: MODE_FILE,
                 hash: sha256(&data),
                 data,

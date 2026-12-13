@@ -475,7 +475,7 @@ the console control/multiport queues.
   rejected range or `EINVAL` for an oversized request.
 - **First init:** `user/init.S` is linked at `0x400000`, flattened by the build
   script, and embedded in the kernel. The loader maps the image read-only and a
-  two-page NX stack, copies the bytes through the direct map, and enters ring 3.
+  four-page NX stack, copies the bytes through the direct map, and enters ring 3.
   Init writes a message, proves a kernel pointer and an unmapped pointer are
   both rejected, pings, and exits. The monitor reports `init: ok`.
 - **Reaper test:** the monitor spawns four threads that exit immediately and
@@ -582,7 +582,7 @@ the console control/multiport queues.
 ## Processes and supervision (M7)
 
 - **Spawn:** `SYS_SPAWN` copies a flat image from a validated user range into
-  fresh code frames in a new domain, maps a two-page NX stack, installs an
+  fresh code frames in a new domain, maps a four-page NX stack, installs an
   `Object::Process` handle in the parent, and starts the child at `CODE_VIRT`.
   A full handle table fails before the child is enqueued.
 - **Exit and wait:** the first `SYS_EXIT` or ring-3 fault records the status on
@@ -617,7 +617,7 @@ the console control/multiport queues.
   read-only or non-executable segment.
 - **Layout:** the loader copies `p_filesz` bytes into fresh frames and zeroes
   the `p_memsz - p_filesz` tail through the direct map. `e_entry` must lie in
-  an executable segment. A two-page NX stack is mapped just below `USER_TOP`,
+  an executable segment. A four-page NX stack is mapped just below `USER_TOP`,
   and the child enters ring 3 at `e_entry` with that stack.
 - **Lifecycle:** the child domain is created with `Domain::with_job`, charged
   to the selected job. A killed job returns `EKILLED`; a full handle table or a
@@ -639,13 +639,18 @@ the console control/multiport queues.
   entire handle table; only the private image regions change. Old regions are
   detached (PTEs cleared, frames retained) before the new image is mapped so a
   refusal can restore them. On success the old frames are freed and the return
-  frame is rewritten to resume at the new `e_entry` with a fresh two-page NX
+  frame is rewritten to resume at the new `e_entry` with a fresh four-page NX
   stack and no inherited general registers.
 - **Rollback:** `EINVAL` (malformed image or a segment/stack collision with a
   surviving shared mapping) and `EACCES` come before any detach. If mapping the
   replacement or writing its bootstrap fails, the partial new regions are
   released, the detached old frames are remapped, and the syscall returns
-  `ENOMEM` with the old image still runnable.
+  `ENOMEM` with the old image still runnable. Detach and the partial-release
+  path clear leaf entries with `unmap_page_in`, which keeps the page tables
+  allocated, so restoring the old image writes into tables that already exist
+  and needs no frame allocation. If a concurrent revocation nevertheless makes
+  the restore fail, exec returns an internal `EROLLBACK` and the process is
+  killed with a fault status rather than resumed on a partial image.
 - **Bootstrap array:** a fresh stack reserves the top 512 bytes. `rsp` points at
   the first entry, so `[rsp + 0]`, `[rsp + 8]`, ... are handle numbers in table
   order (exec) or in the parent's list order (spawn-fds). There is no count

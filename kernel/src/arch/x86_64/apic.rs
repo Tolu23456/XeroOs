@@ -13,6 +13,9 @@ use crate::memory::{map_page, KERNEL_BASE, WRITABLE, NX};
 
 const APIC_BASE_MSR: u32 = 0x1B;
 const APIC_ENABLE: u64 = 1 << 11;
+/// Bit 10 of the APIC base MSR selects the x2APIC MSR interface.
+const APIC_X2APIC_ENABLE: u64 = 1 << 10;
+const APIC_BASE_MASK: u64 = 0x0000_000F_FFFF_F000;
 
 /// The APIC page lives just past the 1 GiB direct map, so it gets a dedicated
 /// mapping that survives dropping the low identity map.
@@ -88,7 +91,34 @@ pub fn send_sipi(dest: u32, vector: u8) {
     send_ipi(dest, 0x0000_4600 | vector as u32);
 }
 
+/// Put this CPU's local APIC in xAPIC mode and return its MMIO base.
+///
+/// This driver reads and writes the xAPIC MMIO page and places 8-bit
+/// destination IDs in the ICR. In x2APIC mode that page is inactive and
+/// destinations are 32 bits wide, so a firmware handoff that leaves the CPU
+/// there must be corrected before the first register access. Clearing the mode
+/// bit is architecturally defined on every CPU that implements x2APIC and the
+/// bit is reserved (and therefore zero) otherwise. CPUs whose MADT ID does not
+/// fit xAPIC's 8-bit destination field are not published by
+/// `acpi::parse_madt`, so no destination used here is truncated.
+fn bind_xapic() -> usize {
+    // SAFETY: MSR 0x1B is the architectural APIC base MSR.
+    let mut base = unsafe { rdmsr(APIC_BASE_MSR) };
+    base &= !APIC_X2APIC_ENABLE;
+    base |= APIC_ENABLE;
+    // SAFETY: the control bits are architectural and the address field is
+    // preserved from the value that was read.
+    unsafe { wrmsr(APIC_BASE_MSR, base) };
+    (base & APIC_BASE_MASK) as usize
+}
+
 fn send_ipi(dest: u32, low: u32) {
+    // The xAPIC destination field is 8 bits wide. Refuse a wider ID instead of
+    // truncating it onto a different CPU; discovery already excludes those
+    // processors, so this is a failsafe rather than a normal path.
+    if dest > u8::MAX as u32 {
+        return;
+    }
     write(REG_ICR_HIGH, dest << 24);
     write(REG_ICR_LOW, low);
 
@@ -157,13 +187,9 @@ pub fn init() {
         outb(0xA1, 0xFF);
     }
 
-    // SAFETY: MSR 0x1B is the APIC base MSR.
-    let base = unsafe { rdmsr(APIC_BASE_MSR) };
-    let phys = (base & 0x0000_000F_FFFF_F000) as usize;
-    if base & APIC_ENABLE == 0 {
-        // SAFETY: setting the global APIC enable bit is architecturally defined.
-        unsafe { wrmsr(APIC_BASE_MSR, base | APIC_ENABLE) };
-    }
+    // Force the LAPIC into xAPIC mode before touching the MMIO page: firmware
+    // or a previous boot stage may have left x2APIC enabled.
+    let phys = bind_xapic();
 
     map_page(APIC_VIRT, phys, WRITABLE | PAGE_CACHE_DISABLE | NX);
 
@@ -177,7 +203,7 @@ pub fn init() {
     calibrate();
     start_one_shot_ms(TICK_MS);
 
-    println!("  lapic id        : {}", read(REG_ID) >> 24);
+    println!("  lapic id        : {}", id());
     println!(
         "  timer           : {} ticks/ms, one-shot {} ms",
         TICKS_PER_MS.load(Ordering::Relaxed),
@@ -188,12 +214,9 @@ pub fn init() {
 /// Bring up the local APIC on a non-boot CPU. The BSP has already mapped the
 /// APIC page and calibrated `TICKS_PER_MS`.
 pub fn init_ap() {
-    // SAFETY: MSR 0x1B is the APIC base MSR.
-    let base = unsafe { rdmsr(APIC_BASE_MSR) };
-    if base & APIC_ENABLE == 0 {
-        // SAFETY: setting the global APIC enable bit is architecturally defined.
-        unsafe { wrmsr(APIC_BASE_MSR, base | APIC_ENABLE) };
-    }
+    // Each logical processor has its own APIC base MSR. Match the BSP's xAPIC
+    // mode before the first register access on this CPU.
+    bind_xapic();
 
     // The APIC page is already mapped by the BSP in the shared page tables.
     write(REG_SVR, 0x100 | SPURIOUS_VECTOR);

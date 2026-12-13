@@ -351,8 +351,6 @@ static SHELL_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// User frames the successful exec returned to the allocator.
 static EXEC_RELEASED: AtomicUsize = AtomicUsize::new(0);
-static EXEC_CHARGED_BEFORE: AtomicUsize = AtomicUsize::new(0);
-static EXEC_CHARGED_AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Whether every charge still maps to a live region or page table after exec.
 static EXEC_ACCOUNTED: AtomicBool = AtomicBool::new(false);
 
@@ -863,14 +861,6 @@ pub fn shell_ok() -> bool {
 /// User frames released by the successful exec.
 pub fn exec_released() -> usize {
     EXEC_RELEASED.load(Ordering::Acquire)
-}
-
-/// Domain charge before and after the successful exec.
-pub fn exec_charged() -> (usize, usize) {
-    (
-        EXEC_CHARGED_BEFORE.load(Ordering::Acquire),
-        EXEC_CHARGED_AFTER.load(Ordering::Acquire),
-    )
 }
 
 /// Failure code the block driver recorded in the layout page, or zero.
@@ -1677,10 +1667,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     domain.clear_signal_actions();
                     crate::thread::reset_signals();
                     let after = domain.charged();
-                    EXEC_RELEASED.store(released, Ordering::Release);
-                    EXEC_CHARGED_BEFORE.store(before, Ordering::Release);
-                    EXEC_CHARGED_AFTER.store(after, Ordering::Release);
-                    EXEC_ACCOUNTED.store(domain.accounting_balanced(), Ordering::Release);
+                    domain.record_exec_evidence(
+                        before,
+                        after,
+                        released,
+                        domain.accounting_balanced(),
+                    );
 
                     // Resume ring 3 at the new entry with the handle bootstrap
                     // array as the initial stack. Exec does not return to the
@@ -1709,6 +1701,14 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         raw.add(20).write(crate::elf::STACK_BOOTSTRAP_BASE as u64);
                         raw.add(21).write(0x1B);
                     }
+                }
+                Err(crate::elf::EROLLBACK) => {
+                    // The replacement and the rollback both failed, so the
+                    // saved instruction and stack pointers no longer name a
+                    // complete image. Resuming would fault ring 3 on unmapped
+                    // code or stack; report the fault and stop the process.
+                    crate::process::exit_current(crate::process::FAULT_STATUS_BASE + 14);
+                    crate::thread::exit();
                 }
                 Err(code) => frame.rax = code,
             }
@@ -2692,6 +2692,13 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     }
                 }
                 "execprobe" => {
+                    // The probe's own domain holds its exec evidence, so a
+                    // sibling process exec'ing at the same time cannot replace
+                    // the numbers this report is checked against.
+                    let (_before, _after, released, balanced) =
+                        current_domain().exec_evidence();
+                    EXEC_RELEASED.store(released, Ordering::Release);
+                    EXEC_ACCOUNTED.store(balanced, Ordering::Release);
                     EXEC_DONE.store(true, Ordering::Release);
                     if !success {
                         EXEC_FAILED.store(true, Ordering::Release);
@@ -2939,7 +2946,7 @@ pub extern "C" fn ring3_nx(_arg: usize) -> ! {
     enter_user(CODE_VIRT, STACK_VIRT + 4096 - 16, 0)
 }
 
-/// Map `image` at `CODE_VIRT`, give the thread a two-page NX stack, and enter
+/// Map `image` at `CODE_VIRT`, give the thread a four-page NX stack, and enter
 /// ring 3 with `arg` in `rdi`.
 fn run_image(image: &[u8], arg: usize) -> ! {
     run_image2(image, arg, 0)

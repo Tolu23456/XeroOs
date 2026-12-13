@@ -54,9 +54,14 @@ const MAX_SEGMENTS: usize = 8;
 /// `sys::MAX_IMAGE_BYTES` (64 KiB), so this adds a bounded BSS allowance.
 const MAX_IMAGE_PAGES: usize = 64;
 
-/// The child's two-page, non-executable stack. It sits just below `USER_TOP`,
+/// The child's four-page, non-executable stack. It sits just below `USER_TOP`,
 /// out of the way of the usual `0x400000`-based static link address.
-pub const STACK_PAGES: usize = 2;
+///
+/// Eight KiB was not enough once the filesystem server grew a path splitter
+/// and a per-attachment table: the server overflowed by a few hundred bytes
+/// while formatting a request. Sixteen KiB keeps a static Rust program with a
+/// 4 KiB I/O buffer and a 512-byte path frame inside its mapping.
+pub const STACK_PAGES: usize = 4;
 pub const STACK_TOP: usize = USER_TOP - 0x1000;
 pub const STACK_BASE: usize = STACK_TOP - STACK_PAGES * 0x1000;
 
@@ -280,6 +285,19 @@ pub fn parse(image: &[u8]) -> Result<Image, u64> {
 /// Returns false only when a frame or page table cannot be allocated. The image
 /// was validated by `parse`, so no malformed field can reach this function.
 pub fn map(domain: &Domain, image: &[u8], parsed: &Image) -> bool {
+    map_inner(domain, image, parsed, false)
+}
+
+/// As [`map`], but keep the page tables of a partial mapping attempt allocated.
+///
+/// The exec path uses this so a failed replacement install cannot reclaim a
+/// page table that the old image also needs, which is what keeps the rollback
+/// allocation-free.
+fn map_replacement(domain: &Domain, image: &[u8], parsed: &Image) -> bool {
+    map_inner(domain, image, parsed, true)
+}
+
+fn map_inner(domain: &Domain, image: &[u8], parsed: &Image, keep_tables: bool) -> bool {
     for segment in &parsed.segments {
         let in_page = segment.vaddr & 0xFFF;
         let mut flags = 0;
@@ -289,7 +307,12 @@ pub fn map(domain: &Domain, image: &[u8], parsed: &Image) -> bool {
         if segment.flags & PF_X == 0 {
             flags |= NX;
         }
-        let Some(frames) = domain.map_region(segment.start, segment.pages(), flags, true) else {
+        let mapped = if keep_tables {
+            domain.map_region_keeping_tables(segment.start, segment.pages(), flags, true)
+        } else {
+            domain.map_region(segment.start, segment.pages(), flags, true)
+        };
+        let Some(frames) = mapped else {
             return false;
         };
 
@@ -332,9 +355,15 @@ pub fn map(domain: &Domain, image: &[u8], parsed: &Image) -> bool {
         }
     }
 
-    domain
-        .map_region(STACK_BASE, STACK_PAGES, WRITABLE | NX, true)
-        .is_some()
+    if keep_tables {
+        domain
+            .map_region_keeping_tables(STACK_BASE, STACK_PAGES, WRITABLE | NX, true)
+            .is_some()
+    } else {
+        domain
+            .map_region(STACK_BASE, STACK_PAGES, WRITABLE | NX, true)
+            .is_some()
+    }
 }
 
 /// Bytes one bootstrap needs, or `None` when a bound is exceeded.
@@ -407,13 +436,23 @@ pub fn write_bootstrap<A: AsRef<[u8]>>(
     true
 }
 
+/// Internal exec result: neither the replacement nor its rollback completed.
+///
+/// This is not a userspace errno. `exec` never resumes the old image after
+/// returning it, so the syscall path must terminate the process instead of
+/// putting this value in `rax`.
+pub const EROLLBACK: u64 = u64::MAX - 11;
+
 /// Replace `domain`'s private image with a parsed ELF and a fresh stack.
 ///
 /// The old regions are detached before the new image is mapped, so a failed
-/// installation can put the old frames back. On success the old frames are
-/// returned to the allocator; the caller gets the entry point and the number of
-/// user frames that were released, which is the frame-accounting evidence for
-/// exec.
+/// installation can put the old frames back. The old page tables stay allocated
+/// through the attempt, so that restore never fails for lack of memory. If it
+/// nevertheless does (a concurrent revocation reclaimed a table), `exec`
+/// returns [`EROLLBACK`] and the caller must terminate the process rather than
+/// resume it. On success the old frames are returned to the allocator; the
+/// caller gets the entry point and the number of user frames that were
+/// released, which is the frame-accounting evidence for exec.
 pub fn exec<A: AsRef<[u8]>>(
     domain: &Domain,
     image: &[u8],
@@ -437,7 +476,8 @@ pub fn exec<A: AsRef<[u8]>>(
 
     let old = domain.detach_regions();
     let old_frames: usize = old.iter().map(|region| region.frames.len()).sum();
-    let installed = map(domain, image, &parsed) && write_bootstrap(domain, handles, args);
+    let installed =
+        map_replacement(domain, image, &parsed) && write_bootstrap(domain, handles, args);
     if !installed {
         // Remove whatever part of the new image made it in, then rebuild the
         // old one from the frames that were never freed.
@@ -446,7 +486,9 @@ pub fn exec<A: AsRef<[u8]>>(
         }
         domain.release_region(STACK_BASE, STACK_PAGES);
         if !domain.restore_regions(old) {
-            return Err(ENOMEM);
+            // The old image is incomplete. Its frames and saves are gone, so
+            // the caller must not resume it.
+            return Err(EROLLBACK);
         }
         return Err(ENOMEM);
     }
