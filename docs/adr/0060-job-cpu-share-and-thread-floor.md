@@ -93,6 +93,24 @@ treatment replaced its init-timeout `panic!`.
 calls: they run before the scheduler exposes the machine to ring 3, and an AP
 idle thread cannot be refused by a user job.
 
+### Launchers must place applications in their own job
+
+The quota is per job. It cannot separate a ring-3 program from the boot probes
+when the launcher starts that program in the root job, which is what the boot
+shell originally did: `xsh run` passed job handle `0`, so the image and its
+children shared the boot job.
+
+`xsh` now creates a child job per `run` (`SYS_JOB_CREATE`), spawns the image
+with that handle (`SYS_SPAWN_FDS`'s existing job argument), and kills the job
+after `SYS_WAIT` returns. The child's own `SYS_SPAWN` calls land in the same
+job, so every descendant is charged together and dies with the command. The
+kernel does not need a new syscall or a changed ABI; `fs_supervisor` already
+used the same pattern for its client.
+
+This is policy, not ambient authority: a launcher can still choose to share its
+own job, and the kernel cannot infer intent. The shell's choice is what makes
+the Order II claim true for programs it starts.
+
 ## Verification
 
 `make test` (KVM) and `make test ACCEL=tcg` require, in addition to the T6 and
@@ -102,6 +120,7 @@ F1 markers:
     job    : ok (budgets, cpu share, floor, <N> throttles)
 cpu-share: ok (<N> throttles)
 thread-floor: ok (neighbour spawned at <N> live)
+xsh: run: isolated job
 ```
 
 `job::self_test` proves the quota and the window refill, and proves a job at the
@@ -122,6 +141,10 @@ The boot sequence then repeats it end-to-end:
 4. A normal, non-reserved `spawn_elf_fds` into the neighbour succeeds at 39
    live threads: the floor was enforced where the refusal happened.
 5. The kernel still starts a service from the reserved band.
+6. The exact Appendix A `jmp $` PoC is run through `xsh run child`: it reports
+   `hack: spawned=17`, `xsh: child exit 0`, and `xero: shell ok`, and the
+   benchmark tail finishes. Its children were confined to the command job and
+   killed with it instead of competing with the root job's boot probes.
 
 ## Limits
 
@@ -137,5 +160,9 @@ The boot sequence then repeats it end-to-end:
   guarantee must create its child jobs with explicit budgets.
 - There is no CPU-time syscall. A workload cannot read its own spend yet, and a
   supervisor cannot use spend as a policy input.
+- Job placement is launcher policy. `xsh` isolates each `run`, but a launcher
+  that deliberately spawns into its own job shares that job's quota. The kernel
+  enforces the budget it is given; it cannot infer that a new image should get
+  a new budget.
 - This is not an I/O or frame budget. The pressure ladder and device-grant
   accounting remain separate work.

@@ -18,8 +18,8 @@
 //! bound.
 
 use libxero::{
-    close, map, memory_create, open, print, println, read, spawn_fds_args, unmap, wait, write,
-    BootInfo, MAX_ARGS,
+    close, job_create, job_kill, map, memory_create, open, print, println, read,
+    spawn_fds_args_in, unmap, wait, write, BootInfo, MAX_ARGS,
 };
 
 const O_READ: u64 = 1;
@@ -204,17 +204,37 @@ fn run(dir: u64, args: &[&[u8]]) -> i32 {
         return 1;
     }
 
-    let process = match spawn_fds_args(&image[..len], &[dir], args) {
+    // Run the command in its own job. The child and every process it starts
+    // are then charged together, so a runaway application cannot spend the
+    // shell's share or the boot job's CPU. The limits are requests; the kernel
+    // clamps them to what this job has left and to the per-job ring-3 ceiling.
+    let job = match job_create(b"xsh-run", u64::MAX, u64::MAX, u64::MAX) {
+        Ok(job) => job,
+        Err(code) => {
+            let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
+            let _ = close(memory);
+            print!("xsh: run: job failed ({})\n", code);
+            return 1;
+        }
+    };
+
+    let process = match spawn_fds_args_in(&image[..len], job, &[dir], args) {
         Ok(process) => process,
         Err(code) => {
+            let _ = close(job);
             let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
             let _ = close(memory);
             print!("xsh: run: spawn failed ({})\n", code);
             return 1;
         }
     };
+    let _ = write(b"xsh: run: isolated job\n");
     let status = wait(process, 0);
+    // A command's descendants do not outlive the command. Killing the whole
+    // job also reclaims anything the image spawned and never waited for.
+    let _ = job_kill(job);
     let _ = close(process);
+    let _ = close(job);
     let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
     let _ = close(memory);
     match status {

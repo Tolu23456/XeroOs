@@ -90,10 +90,12 @@ The boot suite also asserts every pre-existing marker, including `jobs : ok
 (fork bomb killed` and `xero: alive`.
 
 The exact `jmp $` PoC from the review was re-run against this tree: it no longer
-panics, and the reserved probe still starts a server. Its 19 spinning children
-do keep both vCPUs busy, so the benchmark tail can miss the harness's 30 s
-window. That is CPU contention, not thread admission; it is listed under limits
-rather than claimed fixed.
+panics, and the reserved probe still starts a server. On this commit its
+spinning children still shared the root job with the boot probes, so they could
+keep both vCPUs busy and the benchmark tail could miss the harness's 30 s
+window. That same-job contention is closed by launcher confinement, recorded in
+[`0060-job-cpu-share-and-thread-floor.md`](0060-job-cpu-share-and-thread-floor.md):
+`xsh run` now gives each command its own job and kills it afterwards.
 
 ## Limits
 

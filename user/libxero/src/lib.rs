@@ -454,12 +454,23 @@ pub fn job_kill(job: u64) -> Result<()> {
 
 /// As [`spawn_fds`], but the child is charged to `job` instead of this job.
 pub fn spawn_fds_in(image: &[u8], job: u64, handles: &[u64]) -> Result<u64> {
+    spawn_fds_args_in(image, job, handles, &[])
+}
+
+/// As [`spawn_fds_args`], but the child is charged to `job` instead of this job.
+pub fn spawn_fds_args_in(
+    image: &[u8],
+    job: u64,
+    handles: &[u64],
+    args: &[&[u8]],
+) -> Result<u64> {
     const MAX_INHERIT: usize = 8;
     if handles.len() > MAX_INHERIT {
         return Err(EINVAL);
     }
+    let block = ArgBlock::new(args)?;
     let (ptr, len) = ptr_len(image);
-    // SAFETY: `image` and `handles` are live slices for their lengths.
+    // SAFETY: `image`, `handles`, and `block` are live for the call.
     result(unsafe {
         syscall6(
             sys::SPAWN_FDS,
@@ -468,7 +479,7 @@ pub fn spawn_fds_in(image: &[u8], job: u64, handles: &[u64]) -> Result<u64> {
             job,
             handles.as_ptr() as u64,
             handles.len() as u64,
-            0,
+            block.address(),
         )
     })
 }
