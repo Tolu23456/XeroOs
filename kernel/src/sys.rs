@@ -91,8 +91,15 @@ pub const SYS_JOB_CREATE: u64 = 22;
 /// 3 post signal). Action 3 takes the signal in `rdx` and delivers it to every
 /// thread in the job; it requires the same `KILL` authority as a kill.
 pub const SYS_JOB_CONTROL: u64 = 23;
-/// Spawn into a job: `rdi` image pointer, `rsi` length, `rdx` job handle.
-/// Requires SPAWN on the job.
+/// Spawn a flat image into a job: `rdi` image pointer, `rsi` length, `rdx` job
+/// handle. Requires SPAWN on the job.
+///
+/// Bit 63 of `rdx` is the extended flag. The low 63 bits remain the job handle,
+/// and `0` selects the caller's job. When the flag is set, `r9` points at a
+/// `spawn_in_extra` block (see [`read_spawn_in_block`]); the child then starts
+/// with the same bootstrap header as an ELF child, carrying inherited handles
+/// and arguments. Existing callers leave bit 63 clear, so their register use is
+/// unchanged.
 pub const SYS_SPAWN_IN: u64 = 24;
 /// Open a file: `rdi` directory handle, `rsi` path pointer, `rdx` path length,
 /// `r10` flags (bit 0 read, bit 1 write). Returns a file handle, or a
@@ -152,6 +159,18 @@ pub const SYS_SIGNAL: u64 = 37;
 /// saved when it entered the handler.
 pub const SYS_SIGRETURN: u64 = 38;
 
+/// Map a file's bytes privately into the caller's address space: `rdi` file
+/// handle, `rsi` address hint (`0` lets the kernel choose; otherwise the base
+/// must be page-aligned and free), `rdx` length in bytes, `r10` file offset
+/// (page-aligned), `r8` flags (bit 0 writable, all other bits reserved), `r9`
+/// must be `0`. The source handle needs `READ`. Returns the mapped base.
+///
+/// The kernel copies the file bytes into fresh frames at map time. Writes stay
+/// in the mapping and never reach the file, and the mapping is never executable
+/// (W^X). Bytes past EOF are zero-filled. Release it with `SYS_UNMAP` and the
+/// page count.
+pub const SYS_MMAP: u64 = 39;
+
 /// Load a static ELF64 executable: `rdi` image pointer, `rsi` byte length,
 /// `rdx` job handle (0 selects the caller's job; otherwise requires SPAWN).
 /// Returns a process handle carrying WAIT|GRANT|CONTROL.
@@ -169,6 +188,24 @@ pub const SYS_SPAWN_FDS: u64 = 42;
 
 /// Largest handle list `SYS_SPAWN_FDS` accepts.
 const MAX_INHERIT: usize = 8;
+
+/// Largest private file mapping `SYS_MMAP` accepts, in pages (256 KiB).
+const MAX_MMAP_PAGES: usize = 64;
+/// First address the kernel considers when `SYS_MMAP` is given no hint.
+///
+/// It is well above the flat image base (`0x40_0000`) and well below the ELF
+/// stack near `USER_TOP`, so the search never walks into either.
+const MMAP_BASE: usize = 0x0000_1000_0000_0000;
+/// Candidate bases a hint-less `SYS_MMAP` tries before giving up.
+const MMAP_CANDIDATES: usize = 4096;
+/// Extended flag in `SYS_SPAWN_IN`'s `rdx`.
+const SPAWN_IN_EXTENDED: u64 = 1 << 63;
+/// Magic in the first word of a `spawn_in_extra` block: `b"SIN1"`.
+const SPAWN_IN_MAGIC: u32 = u32::from_le_bytes(*b"SIN1");
+/// Only version 1 of `spawn_in_extra` is defined.
+const SPAWN_IN_VERSION: u16 = 1;
+/// Bytes in one `spawn_in_extra` block.
+const SPAWN_IN_BLOCK_BYTES: usize = 48;
 
 /// Largest memory object, in pages (4 MiB), so one request cannot exhaust the
 /// allocator.
@@ -1447,12 +1484,35 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 }
             };
         }
+        SYS_MMAP => {
+            let domain = crate::thread::current_domain_arc();
+            let flags = frame.r8;
+            let offset = frame.r10;
+            let len = frame.rdx as usize;
+            let hint = frame.rsi as usize;
+            frame.rax = match domain.cap(frame.rdi, Rights::READ) {
+                Ok(cap) => match cap.object.file() {
+                    Some(file) => match mmap_file(&domain, file, hint, len, offset, flags) {
+                        Ok(base) => base as u64,
+                        Err(code) => code,
+                    },
+                    None => EBADF,
+                },
+                Err(code) => code,
+            };
+        }
         SYS_SPAWN_IN => {
             let len = frame.rsi as usize;
-            frame.rax = if len == 0 || len > MAX_IMAGE_BYTES {
-                EINVAL
-            } else {
-                match current_domain().cap(frame.rdx, Rights::SPAWN) {
+            if len == 0 || len > MAX_IMAGE_BYTES {
+                frame.rax = EINVAL;
+                return;
+            }
+
+            // Bit 63 selects the versioned extended block in `r9`. Valid job
+            // handles never have that bit set, so an older caller keeps the
+            // original three-register form unchanged.
+            if frame.rdx & SPAWN_IN_EXTENDED == 0 {
+                frame.rax = match current_domain().cap(frame.rdx, Rights::SPAWN) {
                     Ok(cap) => match cap.object.job() {
                         Some(job) => match read_image(frame.rdi as usize, len) {
                             Ok(image) => match spawn_image(&image, job.clone()) {
@@ -1464,7 +1524,58 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         None => EBADF,
                     },
                     Err(code) => code,
+                };
+                return;
+            }
+
+            let job_arg = frame.rdx & !SPAWN_IN_EXTENDED;
+            let job = if job_arg == 0 {
+                Ok(crate::thread::current_job())
+            } else {
+                match current_domain().cap(job_arg, Rights::SPAWN) {
+                    Ok(cap) => cap.object.job().cloned().ok_or(EBADF),
+                    Err(code) => Err(code),
                 }
+            };
+            let (args, handles) = match read_spawn_in_block(frame.r9 as usize) {
+                Ok(parsed) => parsed,
+                Err(code) => {
+                    frame.rax = code;
+                    return;
+                }
+            };
+            let job = match job {
+                Ok(job) => job,
+                Err(code) => {
+                    frame.rax = code;
+                    return;
+                }
+            };
+            let domain = current_domain();
+            let mut caps = alloc::vec::Vec::new();
+            if caps.try_reserve_exact(handles.len()).is_err() {
+                frame.rax = ENOMEM;
+                return;
+            }
+            for handle in handles {
+                match domain.cap(handle, Rights::GRANT) {
+                    Ok(cap) => caps.push(cap),
+                    Err(code) => {
+                        frame.rax = code;
+                        return;
+                    }
+                }
+            }
+            let image = match read_image(frame.rdi as usize, len) {
+                Ok(image) => image,
+                Err(code) => {
+                    frame.rax = code;
+                    return;
+                }
+            };
+            frame.rax = match spawn_image_fds(&image, job, &caps, &args) {
+                Ok(handle) => handle,
+                Err(code) => code,
             };
         }
         SYS_SPAWN_ELF => {
@@ -2993,7 +3104,187 @@ fn run_image2(image: &[u8], arg: usize, arg2: usize) -> ! {
 }
 
 /// Copy a flat image into fresh code frames and give the child a stack.
+/// Map `len` bytes of `file` privately at or above `hint`.
+///
+/// The file is copied into fresh frames before the mapping is installed, so a
+/// concurrent write to the file cannot change what the domain sees and a write
+/// through the mapping can never reach the file. A missing hint searches from
+/// [`MMAP_BASE`] for a free run; an explicit hint is accepted only when the run
+/// is free, so a mapping cannot shadow code, a stack, or another object.
+fn mmap_file(
+    domain: &Arc<Domain>,
+    file: &crate::fs::File,
+    hint: usize,
+    len: usize,
+    offset: u64,
+    flags: u64,
+) -> Result<usize, u64> {
+    if len == 0 || flags & !1 != 0 || offset & 0xFFF != 0 {
+        return Err(EINVAL);
+    }
+    let pages = len.checked_add(0xFFF).ok_or(EINVAL)? / 0x1000;
+    if pages == 0 || pages > MAX_MMAP_PAGES {
+        return Err(EINVAL);
+    }
+    let bytes = pages.checked_mul(0x1000).ok_or(EINVAL)?;
+    // Reject an offset that would wrap before any frame is allocated.
+    offset.checked_add(bytes as u64).ok_or(EINVAL)?;
+
+    let base = if hint == 0 {
+        find_mmap_base(domain, pages).ok_or(ENOMEM)?
+    } else {
+        if hint & 0xFFF != 0 || hint < 0x1000 {
+            return Err(EINVAL);
+        }
+        hint
+    };
+    let end = base.checked_add(bytes).ok_or(EINVAL)?;
+    if end > crate::user::USER_TOP {
+        return Err(EINVAL);
+    }
+    if !crate::memory::range_free(domain.root(), base, pages) {
+        return Err(EINVAL);
+    }
+
+    // The object owns the frames and charges them to this domain (and so to its
+    // job). `map_object` records the same object in the mapping list, so the
+    // existing `SYS_UNMAP` path releases both the PTEs and the frames.
+    let object = Arc::new(MemoryObject::new(pages, domain).ok_or(ENOMEM)?);
+    let mut buffer = [0u8; 512];
+    for index in 0..pages {
+        let Some(frame) = object.frame(index) else {
+            return Err(ENOMEM);
+        };
+        let dst = crate::memory::phys_to_virt(frame) as *mut u8;
+        // SAFETY: `frame` belongs to `object`, which this call owns, and the
+        // direct map makes the whole page writable in ring 0. Zero first so a
+        // short file still yields a fully defined page.
+        unsafe {
+            core::ptr::write_bytes(dst, 0, 0x1000);
+        }
+        let mut in_page = 0usize;
+        while in_page < 0x1000 {
+            let chunk = (0x1000 - in_page).min(buffer.len());
+            let at = offset + (index * 0x1000 + in_page) as u64;
+            let count = file.read_at(at, &mut buffer[..chunk])?;
+            if count == 0 {
+                break;
+            }
+            // SAFETY: `in_page + count <= 0x1000`, `buffer` holds `count`
+            // initialized bytes, and `dst` is the page above.
+            unsafe {
+                core::ptr::copy_nonoverlapping(buffer.as_ptr(), dst.add(in_page), count);
+            }
+            in_page += count;
+            if count < chunk {
+                break;
+            }
+        }
+    }
+
+    if !domain.map_object(&object, base, flags & 1 != 0, false, None) {
+        return Err(EINVAL);
+    }
+    Ok(base)
+}
+
+/// Find a free `pages`-long run for a hint-less `SYS_MMAP`.
+fn find_mmap_base(domain: &Domain, pages: usize) -> Option<usize> {
+    let bytes = pages.checked_mul(0x1000)?;
+    let stride = bytes.max(0x1000);
+    let mut base = MMAP_BASE;
+    for _ in 0..MMAP_CANDIDATES {
+        let end = base.checked_add(bytes)?;
+        if end > crate::user::USER_TOP {
+            return None;
+        }
+        if crate::memory::range_free(domain.root(), base, pages) {
+            return Some(base);
+        }
+        base = base.checked_add(stride)?;
+    }
+    None
+}
+
+/// Validate and copy one `spawn_in_extra` block.
+///
+/// The block is 48 bytes:
+///
+/// ```text
+/// +0  u32 magic ("SIN1")     +4  u16 version        +6  u16 handle_count
+/// +8  u32 argv_count        +12 u32 envp_count
+/// +16 u64 handles_ptr       +24 u64 argv_ptr       +32 u64 envp_ptr
+/// +40 u64 reserved
+/// ```
+///
+/// `argv_ptr`, when nonzero, points at the same `count:u64` plus
+/// `(pointer,length)` pair block that `SYS_SPAWN_FDS` accepts. Version 1 has no
+/// environment ABI, so `envp_count` and `envp_ptr` must both be zero.
+fn read_spawn_in_block(ptr: usize) -> Result<(Args, alloc::vec::Vec<u64>), u64> {
+    let mut block = [0u8; SPAWN_IN_BLOCK_BYTES];
+    if ptr == 0 {
+        return Err(EINVAL);
+    }
+    crate::user::copy_from_user(ptr, SPAWN_IN_BLOCK_BYTES, &mut block)?;
+
+    let word32 = |at: usize| u32::from_le_bytes(block[at..at + 4].try_into().unwrap());
+    let word16 = |at: usize| u16::from_le_bytes(block[at..at + 2].try_into().unwrap());
+    let word64 = |at: usize| u64::from_le_bytes(block[at..at + 8].try_into().unwrap());
+
+    if word32(0) != SPAWN_IN_MAGIC || word16(4) != SPAWN_IN_VERSION {
+        return Err(EINVAL);
+    }
+    let handle_count = word16(6) as usize;
+    let argv_count = word32(8) as usize;
+    let envp_count = word32(12) as usize;
+    let handles_ptr = word64(16) as usize;
+    let argv_ptr = word64(24) as usize;
+    let envp_ptr = word64(32) as usize;
+    if word64(40) != 0
+        || handle_count > MAX_INHERIT
+        || argv_count > crate::elf::MAX_ARGS
+        || envp_count != 0
+        || envp_ptr != 0
+        || (handle_count != 0 && handles_ptr == 0)
+    {
+        return Err(EINVAL);
+    }
+
+    let mut handles = alloc::vec::Vec::new();
+    handles
+        .try_reserve_exact(handle_count)
+        .map_err(|_| ENOMEM)?;
+    if handle_count != 0 {
+        let mut raw = [0u8; MAX_INHERIT * 8];
+        crate::user::copy_from_user(handles_ptr, handle_count * 8, &mut raw[..handle_count * 8])?;
+        for index in 0..handle_count {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&raw[index * 8..index * 8 + 8]);
+            handles.push(u64::from_le_bytes(word));
+        }
+    }
+
+    let args = read_args(argv_ptr)?;
+    if args.len() != argv_count {
+        return Err(EINVAL);
+    }
+    Ok((args, handles))
+}
+
 fn prepare_child(domain: &Domain, image: &[u8]) -> bool {
+    prepare_child_with_stack(domain, image, STACK_VIRT, 2)
+}
+
+/// As [`prepare_child`], but place the stack at `stack`/`pages`.
+///
+/// The extended flat-image path uses the ELF stack layout so the same
+/// `xeroboot` bootstrap writer can be reused.
+fn prepare_child_with_stack(
+    domain: &Domain,
+    image: &[u8],
+    stack: usize,
+    stack_pages: usize,
+) -> bool {
     let pages = image.len().div_ceil(4096);
     let Some(frames) = domain.map_region(CODE_VIRT, pages, 0, true) else {
         return false;
@@ -3016,8 +3307,8 @@ fn prepare_child(domain: &Domain, image: &[u8]) -> bool {
     }
     domain
         .map_region(
-            STACK_VIRT,
-            2,
+            stack,
+            stack_pages,
             crate::memory::WRITABLE | crate::memory::NX,
             true,
         )
@@ -3061,6 +3352,83 @@ fn spawn_image(image: &[u8], job: Arc<crate::job::Job>) -> Result<u64, u64> {
     }
 
     if crate::thread::try_spawn_in_process(child, "service", child_entry, 0, process).is_none() {
+        parent.close_cap(handle);
+        return Err(ENOMEM);
+    }
+    Ok(handle)
+}
+
+/// Create a child from a flat image, clone `caps` into its table, and start it
+/// with the `xeroboot` header that `SYS_SPAWN_FDS` gives an ELF child.
+///
+/// The extended `SYS_SPAWN_IN` path uses this so a flat image can inherit
+/// handles and receive arguments without changing the legacy call's entry
+/// layout (which still starts at `rsp` with no bootstrap header).
+fn spawn_image_fds(
+    image: &[u8],
+    job: Arc<crate::job::Job>,
+    caps: &[crate::cap::Cap],
+    args: &Args,
+) -> Result<u64, u64> {
+    if image.is_empty() || image.len() > MAX_IMAGE_BYTES {
+        return Err(EINVAL);
+    }
+    if job.killed() {
+        return Err(crate::job::EKILLED);
+    }
+
+    let parent = current_domain();
+    let id = crate::domain::next_id();
+    let child = Arc::new(
+        Domain::with_job(
+            id,
+            "service",
+            CHILD_SOFT_FRAMES,
+            CHILD_HARD_FRAMES,
+            job,
+        )
+        .ok_or(ENOMEM)?,
+    );
+    let process = crate::process::Process::new(&child);
+
+    let object = Object::try_arc(|| Object::Process(process.clone())).ok_or(ENOMEM)?;
+    let handle = parent
+        .install_cap(object, Rights::PROCESS)
+        .ok_or(ENOMEM)?;
+
+    if !prepare_child_with_stack(&child, image, crate::elf::STACK_BASE, crate::elf::STACK_PAGES) {
+        parent.close_cap(handle);
+        return Err(ENOMEM);
+    }
+
+    let mut child_handles = alloc::vec::Vec::new();
+    if child_handles.try_reserve_exact(caps.len()).is_err() {
+        parent.close_cap(handle);
+        return Err(ENOMEM);
+    }
+    for cap in caps {
+        match child.install(cap.clone()) {
+            Some(number) => child_handles.push(number),
+            None => {
+                parent.close_cap(handle);
+                return Err(EACCES);
+            }
+        }
+    }
+    if !crate::elf::write_bootstrap(&child, &child_handles, args) {
+        parent.close_cap(handle);
+        return Err(ENOMEM);
+    }
+
+    if crate::thread::try_spawn_in_process(
+        child,
+        "service",
+        child_entry_bootstrap,
+        0,
+        process,
+    )
+    .is_none()
+    {
         parent.close_cap(handle);
         return Err(ENOMEM);
     }
@@ -3205,6 +3573,12 @@ extern "C" fn elf_child_entry(entry: usize) -> ! {
 /// the stack mapped before this thread was enqueued.
 extern "C" fn child_entry(_arg: usize) -> ! {
     enter_user(CODE_VIRT, STACK_VIRT + 2 * 4096 - 16, 0)
+}
+
+/// Entry point for an extended flat-image spawn. The stack uses the ELF layout
+/// and already carries the `xeroboot` header, inherited handles, and arguments.
+extern "C" fn child_entry_bootstrap(_arg: usize) -> ! {
+    enter_user(CODE_VIRT, crate::elf::STACK_BOOTSTRAP_BASE, 0)
 }
 
 /// Load the embedded init image and run it in ring 3.

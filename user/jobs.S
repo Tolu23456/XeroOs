@@ -16,12 +16,16 @@
  *     the status is the kill status rather than the child's clean exit;
  *   - `SYS_JOB_CONTROL` kill drops every process in the job, each child's
  *     `SYS_WAIT` reports the kill status, and the killed job refuses new work
- *     with `EKILLED`.
+ *     with `EKILLED`;
+ *   - the extended `SYS_SPAWN_IN` form gives a flat image the `xeroboot` header,
+ *     an argument, and a cloned endpoint handle the child can actually send on.
  *
  * A failure prints `xero: jobs FAIL <stage>` and exits nonzero.
  *
  * Stack: [rsp+0] wait status, [rsp+8..71] eight bomb handles, [rsp+72] the
- * frozen-job child handle, [rsp+80] the pause job handle, [rsp+88..89] stage.
+ * frozen-job child handle, [rsp+80] the pause job handle, [rsp+88..89] stage,
+ * [rsp+96..199] extended-spawn block and message scratch, [rsp+200..247] an
+ * inherited-message slot and its status.
  */
 
 .intel_syntax noprefix
@@ -29,7 +33,7 @@
 .section .text
 .global _start
 _start:
-    sub rsp, 96
+    sub rsp, 256
     mov byte ptr [rsp + 88], '0'
     xor r12, r12                /* bomb job, no job yet */
     mov qword ptr [rsp + 80], 0 /* pause job, no job yet */
@@ -156,6 +160,69 @@ kill_spin:
     mov rax, [rsp]
     cmp rax, 0x4B110000         /* process::KILLED_STATUS */
     jne fail16
+
+    /* 17. extended SYS_SPAWN_IN: a flat image gets the bootstrap header, one
+     * argument, and one cloned endpoint handle that it can send on. */
+    mov eax, 3                  /* SYS_ENDPOINT_CREATE */
+    syscall
+    test rax, rax
+    jle fail17
+    mov [rsp + 96], rax         /* parent endpoint handle */
+    mov [rsp + 112], rax        /* handles[0] */
+
+    /* ArgBlock: count 1 followed by pointer/length. */
+    mov qword ptr [rsp + 128], 1
+    lea rax, [rip + ext_arg]
+    mov [rsp + 136], rax
+    mov qword ptr [rsp + 144], ext_arg_end - ext_arg
+
+    /* spawn_in_extra at [rsp+152], 48 bytes. */
+    mov dword ptr [rsp + 152], 0x314e4953 /* "SIN1" */
+    mov word ptr [rsp + 156], 1           /* version */
+    mov word ptr [rsp + 158], 1           /* handle_count */
+    mov dword ptr [rsp + 160], 1          /* argv_count */
+    mov dword ptr [rsp + 164], 0          /* envp_count */
+    lea rax, [rsp + 112]
+    mov [rsp + 168], rax                  /* handles_ptr */
+    lea rax, [rsp + 128]
+    mov [rsp + 176], rax                  /* argv_ptr */
+    mov qword ptr [rsp + 184], 0          /* envp_ptr */
+    mov qword ptr [rsp + 192], 0          /* reserved */
+
+    lea rdi, [rip + spawnin_image]
+    mov esi, spawnin_image_end - spawnin_image
+    mov rdx, r12                /* the bomb job has six threads, none used yet */
+    mov rax, 0x8000000000000000
+    or rdx, rax                 /* extended flag */
+    lea r9, [rsp + 152]
+    mov eax, 24                 /* SYS_SPAWN_IN */
+    syscall
+    test rax, rax
+    jle fail17
+    mov [rsp + 104], rax
+
+    /* The child must use the inherited handle, not just receive it. */
+    mov rdi, [rsp + 96]
+    lea rsi, [rsp + 200]
+    mov edx, 2000
+    mov eax, 5                  /* SYS_RECV */
+    syscall
+    test rax, rax
+    jne fail18
+    cmp qword ptr [rsp + 200], 0    /* no capability transferred */
+    jne fail18
+    cmp qword ptr [rsp + 208], 0x5A5A
+    jne fail18
+
+    mov rdi, [rsp + 104]
+    lea rsi, [rsp + 240]
+    mov edx, 2000
+    mov eax, 15                 /* SYS_WAIT */
+    syscall
+    test rax, rax
+    jne fail19
+    cmp qword ptr [rsp + 240], 0
+    jne fail19
 
     /* Fill the bomb job until its own ceiling refuses a child. */
     xor r13, r13
@@ -286,6 +353,15 @@ fail15:
     jmp fail
 fail16:
     mov bl, 'i'
+    jmp fail
+fail17:
+    mov bl, 'j'
+    jmp fail
+fail18:
+    mov bl, 'k'
+    jmp fail
+fail19:
+    mov bl, 'l'
 fail:
     /* A failed probe must not leave a bomb running behind it. */
     mov byte ptr [rsp + 88], bl
@@ -323,6 +399,9 @@ bomb_name_end:
 pause_name:
     .ascii "pause"
 pause_name_end:
+ext_arg:
+    .ascii "ok"
+ext_arg_end:
 ok:
     .ascii "xero: jobs ok (fork bomb killed)\n"
 ok_end:
@@ -339,3 +418,8 @@ bomb_image_end:
 exit_image:
 .incbin EXIT_BIN
 exit_image_end:
+
+.balign 16
+spawnin_image:
+.incbin SPAWNIN_BIN
+spawnin_image_end:

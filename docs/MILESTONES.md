@@ -69,16 +69,21 @@ empty directories cannot pin unbounded heap. The server table is bounded but
 recycled (32 nodes, 16 entries per directory, 4032-byte files, 16 open
 descriptions), with a node freed only after its name is gone and its last open
 description closes, and directory tokens carrying a generation so a stale handle
-cannot name a recycled slot. The boot suite asserts
+cannot name a recycled slot. `SYS_MMAP` 39 maps a file as a private,
+non-executable copy in fresh frames, and the extended `SYS_SPAWN_IN` form gives
+a flat image the `xeroboot` header, up to eight inherited handles, and up to
+eight arguments. The boot suite asserts
 `fs-phasec: ok (rename, stat, enumerate, sync)`
 from a ring-3 tmpfs probe and `fs-phasec: proxy ok (...)` from the supervisor
 over live rings, including mkdir/rmdir and 40 create/write/unlink cycles over a
 six-node seed.
-See [ADR-0053](adr/0053-mount-attach-abi.md), ADR-0058, and ADR-0061.
+See [ADR-0053](adr/0053-mount-attach-abi.md), ADR-0058, ADR-0061, and
+[ADR-0062](adr/0062-private-file-mapping-and-flat-spawn.md).
 
 Deferred beyond the milestone: a unified per-domain view of several mounted
-subtrees, `mmap` of files, descriptor inheritance across `SYS_SPAWN_IN`, and a
-block-backed backend that gives `SYS_SYNC` real commit semantics instead of 0.
+subtrees, server-backed `mmap` with a read-at wire operation, shared or
+writable-through mappings, and a block-backed backend that gives `SYS_SYNC`
+real commit semantics instead of 0.
 
 M8 is complete: device vectors `0x50..=0x5F` route through an `IrqLine`
 capability, `SYS_IRQ_WAIT` blocks a driver on the line with deadline semantics,

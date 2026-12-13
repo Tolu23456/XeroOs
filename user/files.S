@@ -23,7 +23,10 @@
  *     and a directory is not removable;
  *   - a per-domain namespace binds the subtree under a name and resolves a
  *     fresh handle that still opens the file, proving the mount view is
- *     names-to-handles rather than a kernel path table.
+ *     names-to-handles rather than a kernel path table;
+ *   - `SYS_MMAP` copies a file into a private writable mapping, zero-fills
+ *     past EOF, refuses an overlap or a reserved flag, and never writes back;
+ *   - `SYS_UNMAP` releases that mapping.
  *
  * A failure prints `xero: files FAIL <stage>` and exits nonzero.
  *
@@ -397,6 +400,91 @@ _start:
     cmp rax, -7                 /* ENOENT */
     jne fail16
 
+    /* 17. SYS_MMAP gives a private, writable, non-executable view of a file */
+    mov rdi, [rsp + 48]
+    xor esi, esi                /* hint 0: kernel chooses the base */
+    mov edx, 8192               /* two pages, longer than the file */
+    xor r10d, r10d              /* offset 0 */
+    mov r8d, 1                  /* writable */
+    mov eax, 39                 /* SYS_MMAP */
+    syscall
+    test rax, rax
+    jle fail17
+    mov [rsp + 24], rax
+
+    /* The bytes are there and the tail past EOF is zero-filled. */
+    cmp byte ptr [rax], 'a'
+    jne fail17
+    cmp byte ptr [rax + 1], 'b'
+    jne fail17
+    cmp byte ptr [rax + 2], 'c'
+    jne fail17
+    cmp byte ptr [rax + 3], 0
+    jne fail17
+    cmp byte ptr [rax + 4096], 0
+    jne fail17
+
+    /* Writing the second page stays inside this mapping. */
+    mov byte ptr [rax + 4096], 'q'
+
+    /* An overlapping explicit hint must be refused, not silently remapped. */
+    mov rdi, [rsp + 48]
+    mov rsi, [rsp + 24]
+    mov edx, 8192
+    xor r10d, r10d
+    mov r8d, 1
+    mov eax, 39
+    syscall
+    cmp rax, -2                 /* EINVAL */
+    jne fail17
+
+    /* Reserved flag bits and unaligned offsets are API errors. */
+    mov rdi, [rsp + 48]
+    xor esi, esi
+    mov edx, 4096
+    xor r10d, r10d
+    mov r8d, 2                  /* no flag above bit 0 is defined */
+    mov eax, 39
+    syscall
+    cmp rax, -2
+    jne fail17
+    mov rdi, [rsp + 48]
+    xor esi, esi
+    mov edx, 4096
+    mov r10d, 1                 /* unaligned file offset */
+    mov r8d, 1
+    mov eax, 39
+    syscall
+    cmp rax, -2
+    jne fail17
+
+    /* Unmap both pages, then prove the private write never reached the file. */
+    mov rdi, [rsp + 24]
+    mov esi, 2
+    mov eax, 10                 /* SYS_UNMAP */
+    syscall
+    test rax, rax
+    jne fail17
+    mov rdi, [rsp + 48]
+    xor esi, esi
+    xor edx, edx
+    mov eax, 28                 /* SYS_SEEK */
+    syscall
+    test rax, rax
+    jne fail17
+    mov rdi, [rsp + 48]
+    lea rsi, [rsp]
+    mov edx, 3
+    mov eax, 26                 /* SYS_READ */
+    syscall
+    cmp rax, 3
+    jne fail17
+    lea rdi, [rsp]
+    lea rsi, [rip + abc_text]
+    mov ecx, 3
+    repe cmpsb
+    jne fail17
+
     lea rdi, [rip + ok_text]
     mov esi, ok_text_end - ok_text
     mov eax, 2                  /* SYS_WRITE */
@@ -452,6 +540,9 @@ fail15:
     jmp fail
 fail16:
     mov bl, 'g'
+    jmp fail
+fail17:
+    mov bl, 'h'
 fail:
     mov byte ptr [rsp + 56], bl
     mov byte ptr [rsp + 57], 10

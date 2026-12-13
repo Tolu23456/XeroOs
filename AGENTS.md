@@ -25,7 +25,7 @@ M10, not a new milestone.
   the Linux-syscall-note may be reused verbatim.
 - **`unsafe` only at hardware or syscall boundaries**, with a `// SAFETY:`
   comment that states the invariant.
-- **The syscall ABI is fixed.** Numbers 0–30 and 40–42 exist. Do not invent a
+- **The syscall ABI is fixed.** Numbers 0–30 and 39–42 exist. Do not invent a
   number or add `SYS_FORK`; report the need instead.
 - **No ambient authority.** New kernel features must be enforced by the kernel
   and provable from ring 3, not merely documented.

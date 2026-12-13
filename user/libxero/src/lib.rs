@@ -1,7 +1,7 @@
 //! Minimal `no_std` userland runtime for xero.
 //!
 //! This crate is the whole boundary between a Rust program and the kernel's
-//! existing syscall ABI (numbers 0–30, 37–38, and 40–42). It contains three
+//! existing syscall ABI (numbers 0–30 and 37–42). It contains three
 //! kinds of code and nothing else:
 //!
 //! * the `syscall` primitive and thin, `unsafe`-free wrappers over it;
@@ -61,6 +61,7 @@ pub mod sys {
     pub const REVOKE: u64 = 18;
     pub const JOB_CREATE: u64 = 22;
     pub const JOB_CONTROL: u64 = 23;
+    pub const SPAWN_IN: u64 = 24;
     pub const SEND_CAP: u64 = 7;
     pub const OPEN: u64 = 25;
     pub const READ: u64 = 26;
@@ -76,6 +77,7 @@ pub mod sys {
     pub const FS_ATTACH: u64 = 36;
     pub const SIGNAL: u64 = 37;
     pub const SIGRETURN: u64 = 38;
+    pub const MMAP: u64 = 39;
     pub const SPAWN_ELF: u64 = 40;
     pub const EXEC: u64 = 41;
     pub const SPAWN_FDS: u64 = 42;
@@ -388,6 +390,28 @@ pub fn seek(file: u64, offset: i64, whence: u8) -> Result<u64> {
     result(unsafe { syscall3(sys::SEEK, file, offset as u64, whence as u64) })
 }
 
+/// `SYS_MMAP` flag: make the private mapping writable.
+pub const MMAP_WRITE: u64 = 1;
+
+/// Map `len` bytes of `file` privately at `offset`, which must be page-aligned.
+///
+/// `hint` is a page-aligned address or `0` to let the kernel choose. Writes stay
+/// in the mapping and never reach the file, and the mapping is never executable.
+/// Bytes past EOF are zero-filled. Returns the mapped base address.
+pub fn mmap(file: u64, offset: u64, len: usize, flags: u64, hint: usize) -> Result<usize> {
+    // SAFETY: no user pointer is passed; the kernel validates the handle, range,
+    // and flags, and writes only to its own mapping table.
+    result(unsafe { syscall6(sys::MMAP, file, hint as u64, len as u64, offset, flags, 0) })
+        .map(|base| base as usize)
+}
+
+/// Remove a private file mapping created by [`mmap`].
+pub fn munmap(addr: usize, pages: usize) -> Result<()> {
+    // SAFETY: both arguments are plain values; the kernel matches them against
+    // its own mapping list before touching any page table.
+    result(unsafe { syscall2(sys::UNMAP, addr as u64, pages as u64) }).map(|_| ())
+}
+
 /// Create a writable file in `dir` and return its open description.
 pub fn create(dir: u64, name: &[u8]) -> Result<u64> {
     let (ptr, len) = ptr_len(name);
@@ -602,6 +626,71 @@ pub fn spawn_fds_args_in(
             handles.as_ptr() as u64,
             handles.len() as u64,
             block.address(),
+        )
+    })
+}
+
+/// Versioned block `SYS_SPAWN_IN` reads when bit 63 of `rdx` is set.
+#[repr(C)]
+struct SpawnInExtra {
+    magic: u32,
+    version: u16,
+    handle_count: u16,
+    argv_count: u32,
+    envp_count: u32,
+    handles_ptr: u64,
+    argv_ptr: u64,
+    envp_ptr: u64,
+    reserved: u64,
+}
+
+/// Extended flag in `SYS_SPAWN_IN`'s job argument.
+const SPAWN_IN_EXTENDED: u64 = 1 << 63;
+
+/// Spawn a flat image into `job` with inherited handles and arguments.
+///
+/// `job` of `0` selects the caller's job. The child starts with the same
+/// `xeroboot` bootstrap header as an ELF child, so [`BootInfo`] sees the
+/// inherited handles and `argv`. This is the extended form of `SYS_SPAWN_IN`;
+/// [`spawn_fds`] remains the ELF path.
+pub fn spawn_in_fds(image: &[u8], job: u64, handles: &[u64]) -> Result<u64> {
+    spawn_in_fds_args(image, job, handles, &[])
+}
+
+/// As [`spawn_in_fds`], with arguments.
+pub fn spawn_in_fds_args(
+    image: &[u8],
+    job: u64,
+    handles: &[u64],
+    args: &[&[u8]],
+) -> Result<u64> {
+    const MAX_INHERIT: usize = 8;
+    if handles.len() > MAX_INHERIT {
+        return Err(EINVAL);
+    }
+    let block = ArgBlock::new(args)?;
+    let extra = SpawnInExtra {
+        magic: u32::from_le_bytes(*b"SIN1"),
+        version: 1,
+        handle_count: handles.len() as u16,
+        argv_count: args.len() as u32,
+        envp_count: 0,
+        handles_ptr: handles.as_ptr() as u64,
+        argv_ptr: block.address(),
+        envp_ptr: 0,
+        reserved: 0,
+    };
+    let (ptr, len) = ptr_len(image);
+    // SAFETY: `image`, `handles`, `block`, and `extra` are live for the call.
+    result(unsafe {
+        syscall6(
+            sys::SPAWN_IN,
+            ptr,
+            len,
+            job | SPAWN_IN_EXTENDED,
+            0,
+            0,
+            &extra as *const SpawnInExtra as u64,
         )
     })
 }

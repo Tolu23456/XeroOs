@@ -26,6 +26,7 @@ fn main() {
     // handed to the assembler as an absolute path.
     build_user_image(&cc, &manifest, &out, "bomb", &[]);
     build_user_image(&cc, &manifest, &out, "exit", &[]);
+    build_user_image(&cc, &manifest, &out, "spawnin_child", &[]);
     // The ELF loader needs a real ELF64 executable, not a flat image. The probe
     // embeds this one, plus a copy whose executable LOAD segment is also
     // marked writable, to prove the kernel's W^X refusal.
@@ -89,6 +90,10 @@ fn main() {
             "jobs" => vec![
                 format!("-DBOMB_BIN=\"{}\"", out.join("bomb.bin").display()),
                 format!("-DEXIT_BIN=\"{}\"", out.join("exit.bin").display()),
+                format!(
+                    "-DSPAWNIN_BIN=\"{}\"",
+                    out.join("spawnin_child.bin").display()
+                ),
             ],
             "elfprobe" => vec![
                 format!("-DELF_BIN=\"{}\"", hello.display()),
@@ -195,6 +200,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/virtio_block.S");
     println!("cargo:rerun-if-changed=../user/bomb.S");
     println!("cargo:rerun-if-changed=../user/exit.S");
+    println!("cargo:rerun-if-changed=../user/spawnin_child.S");
     println!("cargo:rerun-if-changed=../user/jobs.S");
     println!("cargo:rerun-if-changed=../user/files.S");
     println!("cargo:rerun-if-changed=../user/signals.S");

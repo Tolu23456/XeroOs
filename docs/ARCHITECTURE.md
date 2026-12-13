@@ -651,16 +651,25 @@ the console control/multiport queues.
   and needs no frame allocation. If a concurrent revocation nevertheless makes
   the restore fail, exec returns an internal `EROLLBACK` and the process is
   killed with a fault status rather than resumed on a partial image.
-- **Bootstrap array:** a fresh stack reserves the top 512 bytes. `rsp` points at
-  the first entry, so `[rsp + 0]`, `[rsp + 8]`, ... are handle numbers in table
-  order (exec) or in the parent's list order (spawn-fds). There is no count
-  word; the spawner and image agree on the list.
+- **Bootstrap header:** a fresh stack reserves the top 2048 bytes. `rsp` points
+  at a five-word header — magic, `argc`, `argv`, `envp`, handle count. The
+  inherited handle numbers follow at offset 40, then the `argv` pointer array and
+  NUL-terminated strings. ELF, exec, and the extended flat-spawn path all use
+  this layout.
 - **`SYS_SPAWN_FDS` (42):** `rdi`/`rsi` image, `rdx` job handle (0 selects the
   caller's job), `r10` handle-array pointer, `r8` count in `0..=8`. Every handle
   is resolved with `Rights::GRANT` before the child is created and cloned with
   `Cap::clone` in list order, preserving rights and the shared revocation cell
   (no fresh lineage). A bad or ungrantable handle returns `EBADF`/`EACCES` and
   creates no child, no process handle, and no partial child table.
+- **Extended `SYS_SPAWN_IN` (24):** bit 63 of `rdx` selects a 48-byte
+  `spawn_in_extra` block in `r9`; the low 63 bits stay the job handle, and `0`
+  selects the caller's job. The block carries a magic/version, up to eight
+  handles, and up to eight arguments. Version 1 has no environment ABI, so both
+  envp fields must be zero. Every field and handle is validated before a child
+  exists. The extended child gets the ELF stack layout and `xeroboot` header;
+  legacy callers keep the old flat entry layout because their `r8`/`r9`/`r10`
+  are still ignored. See ADR-0062.
 - **Frame accounting:** `Domain::detach_regions`/`restore_regions`/
   `release_detached` move frames without dropping them until a successful exec.
   `Domain::owned_frames` (region frames plus page tables) and
@@ -697,8 +706,8 @@ the console control/multiport queues.
   one syscall primitive plus wrappers for `exit`, `write`, `open`, `read`,
   `file_write`, `seek`, `create`, `unlink`, `close`, `spawn_elf`,
   `spawn_elf_args`, `exec`, `exec_args`, `spawn_fds`, `spawn_fds_args`,
-  `wait`, `namespace_create`, `bind`, `lookup`, `memory_create`, `map`, and
-  `unmap`.
+  `spawn_in_fds`, `spawn_in_fds_args`, `mmap`, `munmap`, `wait`,
+  `namespace_create`, `bind`, `lookup`, `memory_create`, `map`, and `unmap`.
   Wrappers return `Result<T, i64>` with the kernel's negative errno and never
   panic on a bad handle or path. `_start`, the panic handler, and the `mem*`
   glue live in the library; the demo contains no assembly.
@@ -1013,10 +1022,23 @@ description closes, and directory tokens carrying a generation so a stale handle
 cannot name a recycled slot. The boot suite proves the tmpfs path from a flat
 ring-3 probe and the proxy path through the T6 supervisor, including mount,
 restart, stale epoch, revocation, in-flight close, mkdir/rmdir, and 40
-create/write/unlink cycles over a six-node seed. Still open past M9: `mmap` of
-files, descriptor inheritance across `SYS_SPAWN_IN`, and a block-backed backend
-with real sync semantics. See `kernel/src/fsproxy.rs`, ADR-0053, ADR-0058, and
-ADR-0061.
+create/write/unlink cycles over a six-node seed.
+
+`SYS_MMAP` (39) maps a file's bytes as a private, non-executable copy: `rdi` is
+the file handle and must carry `READ`, `rsi` is a page-aligned hint or 0,
+`rdx` the length, `r10` the page-aligned file offset, and `r8` bit 0 selects a
+writable mapping. The kernel copies into fresh frames before installing the
+mapping, charges them to the caller's domain and job, zero-fills past EOF, and
+refuses overlap, reserved flags, bad alignment, and more than 64 pages. Writes
+never reach the file, and `SYS_UNMAP` releases the mapping through the existing
+mapping list. The in-kernel tmpfs supports random access; a server proxy returns
+`EINVAL` in v1 because its offset lives in the server descriptor. The `files`
+probe proves the contents, zero-fill, overlap/flag/alignment refusals, unmap,
+and that a private write does not reach the file. See ADR-0062.
+
+Still open past M9: server-backed `mmap` with a read-at wire operation,
+`MAP_SHARED`/writeback, and a block-backed backend with real sync semantics.
+See `kernel/src/fsproxy.rs`, ADR-0053, ADR-0058, ADR-0061, and ADR-0062.
 
 ## Efficiency targets
 
