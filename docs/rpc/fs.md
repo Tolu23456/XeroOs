@@ -275,6 +275,9 @@ header. The following arguments are normative:
   zero; the server does not return a new cursor.
 - `SYNC`: mount token or control token and a requested durability level in
   `arg0`; reply reports the committed sequence.
+- `READ_AT`: file token, `arg0` file offset, `arg1` requested byte count; reply
+  `arg0` is bytes read and payload carries returned bytes without advancing the
+  server descriptor offset.
 - `CLOSE`: token in `client_token`; no payload; success releases the server
   reference.
 

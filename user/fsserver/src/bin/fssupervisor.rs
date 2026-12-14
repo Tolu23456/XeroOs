@@ -15,8 +15,9 @@
 
 use libxero::{
     attenuate, close, create, enumerate, exit, file_write, fs_attach, fs_mount, job_kill, map,
-    mkdir, open, ping, println, read, recv, rename, revoke, rights, rmdir, seek, send_cap,
-    spawn_fds, stat, sync, unlink, wait, BootInfo, DirEntry, EACCES, ENOENT, ESTALE,
+    mkdir, mmap, munmap, open, ping, println, read, recv, rename, revoke, rights, rmdir, seek,
+    send_cap, spawn_fds, stat, sync, unlink, wait, BootInfo, DirEntry, EACCES, ENOENT, ESTALE,
+    MMAP_WRITE,
 };
 
 const MODE_CREATE: u64 = 0;
@@ -74,8 +75,14 @@ fn read_exact(dir: u64, path: &[u8], expected: &[u8]) -> bool {
             return false;
         }
     };
+    let ok = read_exact_handle(handle, expected);
+    let _ = close(handle);
+    ok
+}
+
+fn read_exact_handle(handle: u64, expected: &[u8]) -> bool {
     let mut buffer = [0u8; 64];
-    let ok = match read(handle, &mut buffer) {
+    match read(handle, &mut buffer) {
         Ok(count) if count == expected.len() && &buffer[..count] == expected => true,
         Ok(count) => {
             println!("fs-mount: read_exact short count={}", count);
@@ -85,9 +92,7 @@ fn read_exact(dir: u64, path: &[u8], expected: &[u8]) -> bool {
             println!("fs-mount: read_exact read code={}", code);
             false
         }
-    };
-    let _ = close(handle);
-    ok
+    }
 }
 
 fn fail(step: &str) -> i32 {
@@ -193,6 +198,56 @@ fn run(boot: &BootInfo) -> i32 {
         return fail("first attachment after sibling detach");
     }
     println!("fs-mount: multi-attach ok");
+
+    // Server-backed `SYS_MMAP`: the wire READ_AT operation must copy the bytes
+    // without moving the open description's cursor, and a private mapping must
+    // not write back through the server.
+    let Ok(map_file) = open(client_a, b"hello", READ) else {
+        return fail("mmap open hello");
+    };
+    let mapped = match mmap(map_file, 0, 64, 0, 0) {
+        Ok(base) => base,
+        Err(code) => return fail_code("mmap hello", code),
+    };
+    // SAFETY: the kernel installed a readable one-page private mapping at
+    // `mapped` and `HELLO.len() < 64`.
+    let mapped_bytes = unsafe { core::slice::from_raw_parts(mapped as *const u8, HELLO.len()) };
+    if mapped_bytes != HELLO {
+        return fail("mmap contents");
+    }
+    // SAFETY: the same mapping covers the rest of the 64-byte request; the
+    // kernel zero-filled past EOF.
+    let tail = unsafe {
+        core::slice::from_raw_parts((mapped + HELLO.len()) as *const u8, 64 - HELLO.len())
+    };
+    if tail.iter().any(|&byte| byte != 0) {
+        return fail("mmap zero fill");
+    }
+    let mut cursor = [0u8; 32];
+    match read(map_file, &mut cursor) {
+        Ok(count) if count == HELLO.len() && &cursor[..count] == HELLO => {}
+        _ => return fail("mmap moved the server cursor"),
+    }
+    if munmap(mapped, 1).is_err() {
+        return fail("munmap hello");
+    }
+
+    let writable = match mmap(map_file, 0, HELLO.len(), MMAP_WRITE, 0) {
+        Ok(base) => base,
+        Err(code) => return fail_code("mmap hello writable", code),
+    };
+    // SAFETY: the mapping is writable for HELLO.len() bytes.
+    unsafe {
+        *(writable as *mut u8) = b'X';
+    }
+    if munmap(writable, 1).is_err() {
+        return fail("munmap writable hello");
+    }
+    if seek(map_file, 0, 0).is_err() || !read_exact_handle(map_file, HELLO) {
+        return fail("mmap wrote through to the server");
+    }
+    let _ = close(map_file);
+    println!("fs-mmap: ok (server-backed private copy)");
 
     if !read_exact(client_a, b"hello", HELLO) {
         return fail("read hello");

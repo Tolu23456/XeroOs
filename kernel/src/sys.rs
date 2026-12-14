@@ -271,6 +271,9 @@ static EXEC_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/execp
 /// Ring-3 Rust userland probe. It embeds the ELF from `user/rust_hello`.
 static RUST_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustprobe.bin"));
 
+/// Ring-3 POSIX-layer probe. It embeds the ELF from `user/posixprobe`.
+static POSIX_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/posixprobe.bin"));
+
 /// Ring-3 shell probe. It embeds `user/xsh`, which reads the seeded script.
 static SHELL_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shellprobe.bin"));
 
@@ -382,6 +385,9 @@ static EXEC_FAILED: AtomicBool = AtomicBool::new(false);
 
 static RUST_DONE: AtomicBool = AtomicBool::new(false);
 static RUST_FAILED: AtomicBool = AtomicBool::new(false);
+
+static POSIX_DONE: AtomicBool = AtomicBool::new(false);
+static POSIX_FAILED: AtomicBool = AtomicBool::new(false);
 
 static SHELL_DONE: AtomicBool = AtomicBool::new(false);
 static SHELL_FAILED: AtomicBool = AtomicBool::new(false);
@@ -883,6 +889,16 @@ pub fn rust_finished() -> bool {
 /// Whether the Rust userland probe exited successfully.
 pub fn rust_ok() -> bool {
     RUST_DONE.load(Ordering::Acquire) && !RUST_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the POSIX-layer probe has finished, successfully or not.
+pub fn posix_finished() -> bool {
+    POSIX_DONE.load(Ordering::Acquire) || POSIX_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the POSIX-layer probe exited successfully.
+pub fn posix_ok() -> bool {
+    POSIX_DONE.load(Ordering::Acquire) && !POSIX_FAILED.load(Ordering::Acquire)
 }
 
 /// Whether the shell probe has finished, successfully or not.
@@ -2821,6 +2837,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         RUST_FAILED.store(true, Ordering::Release);
                     }
                 }
+                "posixprobe" => {
+                    POSIX_DONE.store(true, Ordering::Release);
+                    if !success {
+                        POSIX_FAILED.store(true, Ordering::Release);
+                    }
+                }
                 "shell" => {
                     SHELL_DONE.store(true, Ordering::Release);
                     if !success {
@@ -4091,6 +4113,7 @@ fn spawn_probes_settled() -> bool {
         && elf_finished()
         && exec_finished()
         && rust_finished()
+        && posix_finished()
         && shell_finished()
 }
 
@@ -4130,6 +4153,22 @@ pub extern "C" fn rustprobe(_arg: usize) -> ! {
         .install_cap(base, Rights::LOOKUP | Rights::GRANT | Rights::CONTROL)
         .expect("rustprobe: base handle");
     run_image(RUST_PROBE_IMAGE, base_handle as usize)
+}
+
+/// Run the POSIX-layer probe with a writable directory handle.
+///
+/// The layer keeps its own descriptor table inside the Rust program; the
+/// kernel only sees the same `SYS_OPEN`/`SYS_READ`/... calls the rest of the
+/// userland uses.
+pub extern "C" fn posixprobe(_arg: usize) -> ! {
+    let (_, tmp) = crate::fs::seed();
+    let domain = current_domain();
+    let tmp = crate::fs::Dir::new(tmp).expect("posixprobe: tmp directory");
+    let tmp = Object::try_arc(|| Object::Dir(Arc::new(tmp))).expect("posixprobe: directory object");
+    let handle = domain
+        .install_cap(tmp, Rights::DIR)
+        .expect("posixprobe: directory handle");
+    run_image(POSIX_PROBE_IMAGE, handle as usize)
 }
 
 /// Run the Rust shell probe with a seeded base directory.

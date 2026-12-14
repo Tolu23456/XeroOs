@@ -19,11 +19,25 @@ promise; it is an artifact.
 | M11 | Linux | Linux syscall personality, run busybox |
 | M12 | Network | virtio-net driver, TCP/IP server, sockets |
 
-**Status:** M0–M9 are complete, and M10 stages B1–B6c are complete. Memory objects map zero-copy
+**Status:** M0–M10 are complete. Memory objects map zero-copy
 into several domains, capability handles transfer over endpoints, blocked IPC has
 deadlines, and a user-space ring over a shared page carries bulk records with
 only a small notification through the kernel. A kernel `Channel` object and
 page-fault demand mapping are deferred until a service needs them.
+
+M10 implemented the POSIX file surface in `libxero::posix`, the ELF loader,
+and the first real static binaries. `libxero::posix::Fs` provides an
+allocation-free descriptor table and path resolution inside a root capability,
+supporting `open`, `read`, `write`, `lseek`, `fstat`, `fsync`, `readdir`,
+`mkdir`, `rmdir`, `unlink`, `rename`, and `stat`. Stdio descriptors 1 and 2
+map to the ambient kernel console. The ring-3 `posix` probe proves the
+descriptor table, path resolution, metadata, and directory iteration over a
+writable tmpfs subtree. M10 also added `SYS_MMAP` 39 for private file
+mappings across both backends, and an extended `SYS_SPAWN_IN` form that gives
+flat children arguments and inherited handles.
+See [ADR-0040](adr/0040-elf-loader.md), [ADR-0041](adr/0041-exec-and-fd-inheritance.md),
+[ADR-0062](adr/0062-private-file-mapping-and-flat-spawn.md), and
+[ADR-0063](adr/0063-server-read-at-and-posix-layer.md).
 
 M9 built the kernel half first: the kernel has open file descriptions and a
 bounded tmpfs addressed through directory capabilities. `SYS_OPEN`, `SYS_READ`,

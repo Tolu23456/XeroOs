@@ -129,6 +129,8 @@ pub const OP_RENAME: u8 = 8;
 pub const OP_STAT: u8 = 9;
 pub const OP_ENUMERATE: u8 = 10;
 pub const OP_SYNC: u8 = 11;
+/// Random access read that does not move the server-side description offset.
+pub const OP_READ_AT: u8 = 12;
 
 /// Trusted directory backend tag. User buffers never supply this value.
 #[derive(Clone)]
@@ -1297,6 +1299,43 @@ pub fn read(
     }
     let count = reply.arg0 as usize;
     if count > reply.payload || count > len {
+        return Err(EIO);
+    }
+    Ok(count)
+}
+
+/// Read at an absolute offset without moving the server-side description
+/// cursor. Used by `SYS_MMAP` so one private mapping cannot disturb another
+/// thread sharing the same open description.
+pub fn read_at(
+    file: &File,
+    proxy: &ServerProxy,
+    offset: u64,
+    out: &mut [u8],
+) -> Result<usize, u64> {
+    if out.is_empty() || out.len() > MAX_IO {
+        return Err(EINVAL);
+    }
+    let attachment = check_proxy(proxy, file.authority())?;
+    let reply = rpc(
+        &attachment,
+        proxy.epoch,
+        OP_READ_AT,
+        proxy.token,
+        offset,
+        out.len() as u64,
+        &[],
+        &[],
+        None,
+        out,
+        None,
+        deadline(),
+    )?;
+    if reply.status != 0 {
+        return Err(map_wire_error(reply.status));
+    }
+    let count = reply.arg0 as usize;
+    if count > reply.payload || count > out.len() {
         return Err(EIO);
     }
     Ok(count)

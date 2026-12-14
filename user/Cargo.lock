@@ -14,6 +14,13 @@ name = "libxero"
 version = "0.0.1"
 
 [[package]]
+name = "posixprobe"
+version = "0.0.1"
+dependencies = [
+ "libxero",
+]
+
+[[package]]
 name = "rust_hello"
 version = "0.0.1"
 dependencies = [

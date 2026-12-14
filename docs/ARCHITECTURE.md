@@ -1031,14 +1031,15 @@ writable mapping. The kernel copies into fresh frames before installing the
 mapping, charges them to the caller's domain and job, zero-fills past EOF, and
 refuses overlap, reserved flags, bad alignment, and more than 64 pages. Writes
 never reach the file, and `SYS_UNMAP` releases the mapping through the existing
-mapping list. The in-kernel tmpfs supports random access; a server proxy returns
-`EINVAL` in v1 because its offset lives in the server descriptor. The `files`
-probe proves the contents, zero-fill, overlap/flag/alignment refusals, unmap,
-and that a private write does not reach the file. See ADR-0062.
+mapping list. The in-kernel tmpfs and the server proxy both support it; the proxy uses a
+wire `READ_AT` operation that does not disturb the shared description's cursor.
+The `files` and `fs-mmap` probes prove the contents, zero-fill,
+overlap/flag/alignment refusals, unmap, and that a private write does not reach
+the file. See ADR-0062 and ADR-0063.
 
-Still open past M9: server-backed `mmap` with a read-at wire operation,
-`MAP_SHARED`/writeback, and a block-backed backend with real sync semantics.
-See `kernel/src/fsproxy.rs`, ADR-0053, ADR-0058, ADR-0061, and ADR-0062.
+Still open past M10: `MAP_SHARED`/writeback and a block-backed backend with real
+sync semantics. See `kernel/src/fsproxy.rs`, ADR-0053, ADR-0058, ADR-0061,
+ADR-0062, and ADR-0063.
 
 ## Efficiency targets
 
@@ -1061,7 +1062,9 @@ rounds of 256 calls, so timer ticks are filtered out).
 ## Compatibility roadmap
 
 1. Native xero ABI (fastest).
-2. POSIX library layer (`libxero`, started in M10 B4 for the native subset).
+2. POSIX library layer (`libxero::posix`, implemented in M10). It provides a
+   per-process descriptor table, path resolution inside a root capability,
+   and standard `open/read/write/close` semantics.
 3. Linux syscall personality for real Linux ELF binaries.
 
 ## Non-goals (for now)

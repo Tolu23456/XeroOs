@@ -53,6 +53,7 @@ fn main() {
     // before cargo takes the kernel workspace lock. Build.rs only copies the
     // finished ELFs so `include_bytes!` can embed them; it never invokes cargo.
     let rust_hello = copy_user_elf(&manifest, &out, "XERO_RUST_HELLO_ELF", "rust_hello.elf");
+    let posixprobe = copy_user_elf(&manifest, &out, "XERO_POSIXPROBE_ELF", "posixprobe.elf");
     let xsh = copy_user_elf(&manifest, &out, "XERO_XSH_ELF", "xsh.elf");
     // The shell embeds the child ELF into the tmpfs; sys.rs includes this copy.
     copy_user_elf(&manifest, &out, "XERO_XSH_CHILD_ELF", "xsh_child.elf");
@@ -79,6 +80,7 @@ fn main() {
         "elfprobe",
         "execprobe",
         "rustprobe",
+        "posixprobe",
         "shellprobe",
         "signals",
         "signals_async",
@@ -105,6 +107,7 @@ fn main() {
                 format!("-DWX_EXEC_ELF=\"{}\"", exec_wx.display()),
             ],
             "rustprobe" => vec![format!("-DRUST_ELF=\"{}\"", rust_hello.display())],
+            "posixprobe" => vec![format!("-DPOSIX_ELF=\"{}\"", posixprobe.display())],
             "shellprobe" => vec![format!("-DXSH_ELF=\"{}\"", xsh.display())],
             "signals_async" => vec![format!(
                 "-DASYNC_CHILD_ELF=\"{}\"",
@@ -201,6 +204,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/bomb.S");
     println!("cargo:rerun-if-changed=../user/exit.S");
     println!("cargo:rerun-if-changed=../user/spawnin_child.S");
+    println!("cargo:rerun-if-changed=../user/posixprobe.S");
+    println!("cargo:rerun-if-changed=../user/posixprobe/src/main.rs");
     println!("cargo:rerun-if-changed=../user/jobs.S");
     println!("cargo:rerun-if-changed=../user/files.S");
     println!("cargo:rerun-if-changed=../user/signals.S");
@@ -219,6 +224,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/xsh/src/main.rs");
     println!("cargo:rerun-if-changed=../user/xsh_child/src/main.rs");
     println!("cargo:rerun-if-changed=../user/libxero/src/lib.rs");
+    println!("cargo:rerun-if-changed=../user/libxero/src/posix.rs");
     println!("cargo:rerun-if-changed=kernel.ld");
 }
 

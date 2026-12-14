@@ -50,6 +50,7 @@ const OP_RENAME: u8 = 8;
 const OP_STAT: u8 = 9;
 const OP_ENUMERATE: u8 = 10;
 const OP_SYNC: u8 = 11;
+const OP_READ_AT: u8 = 12;
 
 const PROTOCOL_VERSION: u64 = 2;
 const HEADER: usize = 64;
@@ -514,6 +515,31 @@ fn dispatch(
             }
             // SAFETY: single server thread.
             (unsafe { descs() })[index].offset += want;
+            (0, want as u64, 0, want)
+        }
+        OP_READ_AT => {
+            let Some(index) = desc_index(token) else {
+                return (EBADF, 0, 0, 0);
+            };
+            // SAFETY: single server thread.
+            let desc = (unsafe { descs() })[index];
+            if !desc.used || desc.node as usize >= MAX_NODES {
+                return (EBADF, 0, 0, 0);
+            }
+            let node = &tree[desc.node as usize];
+            if node.is_dir {
+                return (EBADF, 0, 0, 0);
+            }
+            let offset = if arg0 > usize::MAX as u64 {
+                return (EINVAL, 0, 0, 0);
+            } else {
+                arg0 as usize
+            };
+            let want = (arg1 as usize).min(node.len.saturating_sub(offset));
+            if want != 0 {
+                copy_to_slot(reply, HEADER, &node.data[offset..offset + want]);
+            }
+            // Random access must not disturb the open description's cursor.
             (0, want as u64, 0, want)
         }
         OP_WRITE => {

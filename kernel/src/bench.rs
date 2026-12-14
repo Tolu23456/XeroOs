@@ -431,6 +431,21 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         );
     }
 
+    // The POSIX-shaped layer must keep a descriptor table, resolve nested
+    // paths, and prove metadata and directory iteration from ring 3.
+    let posix_start = time::ticks();
+    while !crate::sys::posix_finished() && time::ticks().wrapping_sub(posix_start) < 400 {
+        core::hint::spin_loop();
+    }
+    if crate::sys::posix_ok() {
+        println!("    posix  : ok (fd table, paths, metadata)");
+    } else {
+        println!(
+            "    posix  : FAIL (done={})",
+            crate::sys::posix_finished()
+        );
+    }
+
     // A scripted shell must spawn a child with `argv`, wait for it, and show
     // the child's argument marker on the serial line.
     let shell_start = time::ticks();

@@ -37,6 +37,8 @@
 
 #![no_std]
 
+pub mod posix;
+
 use core::ffi::c_void;
 use core::fmt;
 

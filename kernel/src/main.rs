@@ -442,6 +442,14 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     );
     thread::spawn_in(rust_domain, "rustprobe", sys::rustprobe, 0);
 
+    // M10 POSIX layer: a Rust program drives a descriptor table and path
+    // operations over a writable tmpfs subtree from ring 3.
+    let posix_domain = Arc::new(
+        domain::Domain::with_address_space(25, "posixprobe", 64, 128)
+            .expect("posixprobe: address space"),
+    );
+    thread::spawn_in(posix_domain, "posixprobe", sys::posixprobe, 0);
+
     // Scripted shell: a Rust `xsh` runs a seeded script, spawns a child with
     // arguments, waits, and reports its exit. There is no console input yet,
     // so the script stands in for typed commands.

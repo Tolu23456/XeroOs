@@ -823,13 +823,14 @@ impl File {
 
     /// Read at an absolute offset without moving this description's cursor.
     ///
-    /// Only the in-kernel tmpfs backend supports random access. A server proxy
-    /// keeps its offset in the server's descriptor table, so `SYS_MMAP` refuses
-    /// that backend rather than disturb a description another thread may share.
-    /// Returns zero once `offset` is at or past EOF.
+    /// Both backends support it. The in-kernel tmpfs reads its node directly;
+    /// a server proxy uses the wire `READ_AT` operation, which leaves the
+    /// server-side offset untouched, so `SYS_MMAP` can share an open
+    /// description with a concurrent reader. Returns zero once `offset` is at
+    /// or past EOF.
     pub fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, u64> {
-        if !matches!(&self.backend, FileBackend::KernelTmpfs) {
-            return Err(EINVAL);
+        if let FileBackend::ServerProxy(proxy) = &self.backend {
+            return crate::fsproxy::read_at(self, proxy, offset, out);
         }
         let Some(data) = self.node.data() else {
             return Err(EINVAL);
