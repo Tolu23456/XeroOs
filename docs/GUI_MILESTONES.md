@@ -1,6 +1,17 @@
 # GUI and application launcher milestones
 
-**Status:** Proposed companion roadmap. This document does not change the canonical [`MILESTONES.md`](MILESTONES.md) or claim that GUI components already exist.
+**Status:** PR candidate — ready for owner review. This document does not change the canonical [`MILESTONES.md`](MILESTONES.md) and claims no GUI components exist yet. It proposes a user-space GUI track (GUI-0 through GUI-8) built entirely on existing kernel primitives.
+
+## PR proposal summary
+
+| Field | Value |
+|---|---|
+| Task | GUI-0: platform and protocol decisions (design only) |
+| Owned paths touched | `docs/GUI_MILESTONES.md` only |
+| Summary | Proposes a user-space GUI track for xeroOS: `displayd`, `inputd`, `compositor`, `launcherd`, a graphics library, UI toolkit, and demo applications. GUI-0 is design-only — no syscall number, no ABI change, no kernel code. Subsequent slices need `user/Cargo.toml`, `kernel/build.rs`, and `Makefile` integration (owner-only reserved files). |
+| Verification | docs only; no code to build or test in this slice |
+| Integration needed | none for GUI-0; later slices name exact `file:line` changes for owner approval |
+| Limitations | GUI-0 produces no visible desktop; it only selects devices, pixel format, service boundaries, and capability flow. No display driver, input stack, compositor, or launcher is implemented here. |
 
 xeroOS can add a Rust desktop without moving graphics policy into the kernel. The kernel already provides domains, jobs, capability handles, shared memory, device grants, MMIO, interrupts, DMA, and ELF process startup. It does not yet provide a display driver, input stack, compositor, window protocol, or interactive launcher. The user shell is scripted and has no ring-3 console input.
 
@@ -37,7 +48,7 @@ For the first working desktop, `displayd`, `inputd`, and `compositor` may run as
 
 ## Proposed milestone sequence
 
-The IDs below form a separate GUI track. They are not new M-series milestones until the owner chooses to add them to the canonical table.
+The IDs below form a separate GUI track. They are not new M-series milestones until the owner chooses to add them to the canonical table. GUI-0 is the active proposal; GUI-1 through GUI-8 are future slices, each requiring its own task row in `docs/TASKS.md` before implementation begins.
 
 | ID | Milestone | Exit evidence |
 |---|---|---|
