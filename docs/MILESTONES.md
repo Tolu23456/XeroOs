@@ -84,8 +84,9 @@ empty directories cannot pin unbounded heap. The server table is bounded but
 recycled (32 nodes, 16 entries per directory, 4032-byte files, 16 open
 descriptions), with a node freed only after its name is gone and its last open
 description closes, and directory tokens carrying a generation so a stale handle
-cannot name a recycled slot. `SYS_MMAP` 39 maps a file as a private,
-non-executable copy in fresh frames, and the extended `SYS_SPAWN_IN` form gives
+cannot name a recycled slot. `SYS_MMAP` 39 maps a file as a copy in fresh
+frames, non-executable unless a flag asks for more (ADR-0068, ADR-0069), and
+the extended `SYS_SPAWN_IN` form gives
 a flat image the `xeroboot` header, up to eight inherited handles, and up to
 eight arguments. The boot suite asserts
 `fs-phasec: ok (rename, stat, enumerate, sync)`
@@ -130,8 +131,16 @@ the file is untouched while the mapping is live, holds the mapped bytes after
 `munmap`, and the reboot boot re-reads them from the durable snapshot. See
 [ADR-0068](adr/0068-map-shared-writeback.md).
 
+`MMAP_EXEC` maps the same copy without `NX`, so ring 3 can execute the bytes.
+It excludes write (and therefore shared writeback), and the fresh mapping object
+is claimed executable, so W^X stays an object property. The probe writes a
+`mov eax, 42; ret` stub to a server file, maps it executable, calls it, and
+requires `42`; exec combined with write is refused with `EINVAL`. See
+[ADR-0069](adr/0069-executable-file-mappings.md).
+
 Deferred beyond the milestone: a unified per-domain view of several mounted
-subtrees, coherent shared mappings, and a log-structured commit.
+subtrees, coherent shared mappings, demand paging, and a log-structured
+commit.
 
 M8 is complete: device vectors `0x50..=0x5F` route through an `IrqLine`
 capability, `SYS_IRQ_WAIT` blocks a driver on the line with deadline semantics,

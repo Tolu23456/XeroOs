@@ -1061,10 +1061,9 @@ the recovery boot asserts `fs-reboot: unsynced write survived`. A restart
 retires the old server before the replacement recovers, so two servers cannot
 publish the same generation. See ADR-0067.
 
-`SYS_MMAP` (39) maps a file's bytes as a non-executable copy: `rdi` is the
-file handle and must carry `READ`, `rsi` is a page-aligned hint or 0, `rdx` the
-length, `r10` the page-aligned file offset, and `r8` bit 0 selects a writable
-mapping. The kernel copies into fresh frames before installing the mapping,
+`SYS_MMAP` (39) maps a file's bytes as a copy: `rdi` is the file handle and
+must carry `READ`, `rsi` is a page-aligned hint or 0, `rdx` the length, `r10`
+the page-aligned file offset, and `r8` bit 0 selects a writable mapping. The kernel copies into fresh frames before installing the mapping,
 charges them to the caller's domain and job, zero-fills past EOF, and refuses
 overlap, reserved flags, bad alignment, and more than 64 pages. A private
 write never reaches the file, and `SYS_UNMAP` releases the mapping through the
@@ -1084,12 +1083,24 @@ refusals, unmap, that a private write does not reach the file, and that a shared
 unmap does; the reboot boot re-reads the shared file. See ADR-0062, ADR-0063,
 and ADR-0068.
 
+`r8` bit 2 is `MMAP_EXEC`: the same copy is installed without `NX`, so ring 3
+may execute it. It excludes bit 0 (and therefore bit 1, which requires write),
+so a request that would make one page writable and executable is `EINVAL`; the
+fresh mapping object is claimed executable, which keeps W^X an object property
+rather than a call-site check. The handle still needs only `READ`, because
+readable bytes can already be spawned through `SYS_SPAWN_ELF` or `SYS_EXEC`; a
+separate file `EXEC` right would add ceremony, not enforcement. The `fs-mmap`
+probe maps a `mov eax, 42; ret` stub, calls it, and requires `42`, then checks
+that exec combined with write is refused. See ADR-0043 and ADR-0069.
+
 Still open past M10: a log-structured commit (the durable backend now writes a
-dirty tree back in the background but still rewrites a full snapshot) and
-executable mappings. See `kernel/src/fsproxy.rs`, ADR-0053, ADR-0058, ADR-0061,
-ADR-0062, ADR-0063, [ADR-0064](adr/0064-durable-block-filesystem.md),
-[ADR-0067](adr/0067-background-writeback.md), and
-[ADR-0068](adr/0068-map-shared-writeback.md).
+dirty tree back in the background but still rewrites a full snapshot) and demand
+paging for executable mappings (they copy the whole range at map time). See
+`kernel/src/fsproxy.rs`, ADR-0053, ADR-0058, ADR-0061, ADR-0062, ADR-0063,
+[ADR-0064](adr/0064-durable-block-filesystem.md),
+[ADR-0067](adr/0067-background-writeback.md),
+[ADR-0068](adr/0068-map-shared-writeback.md), and
+[ADR-0069](adr/0069-executable-file-mappings.md).
 
 ## Efficiency targets
 

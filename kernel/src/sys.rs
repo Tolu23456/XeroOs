@@ -164,13 +164,15 @@ pub const SYS_SIGRETURN: u64 = 38;
 /// Map a file's bytes privately into the caller's address space: `rdi` file
 /// handle, `rsi` address hint (`0` lets the kernel choose; otherwise the base
 /// must be page-aligned and free), `rdx` length in bytes, `r10` file offset
-/// (page-aligned), `r8` flags (bit 0 writable, all other bits reserved), `r9`
-/// must be `0`. The source handle needs `READ`. Returns the mapped base.
+/// (page-aligned), `r8` flags (bit 0 writable, bit 1 shared writeback, bit 2
+/// executable; all other bits reserved), `r9` must be `0`. The source handle
+/// needs `READ`. Returns the mapped base.
 ///
 /// The kernel copies the file bytes into fresh frames at map time. Writes stay
-/// in the mapping and never reach the file, and the mapping is never executable
-/// (W^X). Bytes past EOF are zero-filled. Release it with `SYS_UNMAP` and the
-/// page count.
+/// in the mapping and never reach the file unless `MMAP_SHARED` asks for
+/// writeback at unmap. An executable mapping must not be writable, and a
+/// writable mapping is never executable (W^X). Bytes past EOF are zero-filled.
+/// Release it with `SYS_UNMAP` and the page count.
 pub const SYS_MMAP: u64 = 39;
 
 /// Load a static ELF64 executable: `rdi` image pointer, `rsi` byte length,
@@ -202,6 +204,14 @@ const MMAP_WRITE: u64 = 1;
 /// mappings are not coherent and writeback is last-unmap-wins over the mapped
 /// range. See ADR-0068.
 const MMAP_SHARED: u64 = 1 << 1;
+/// `SYS_MMAP` flag: install the copy without `NX`, so ring 3 may execute it.
+///
+/// Only `READ` is required. Execution authority is not a separate file right:
+/// any readable byte range can already be spawned through `SYS_SPAWN_ELF`,
+/// which takes a caller buffer. What the kernel must enforce is W^X, so this
+/// flag cannot be combined with `MMAP_WRITE` (or `MMAP_SHARED`, which requires
+/// write), and the fresh mapping object is claimed executable. See ADR-0069.
+const MMAP_EXEC: u64 = 1 << 2;
 /// First address the kernel considers when `SYS_MMAP` is given no hint.
 ///
 /// It is well above the flat image base (`0x40_0000`) and well below the ELF
@@ -1578,15 +1588,18 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             let hint = frame.rsi as usize;
             // Reject unknown flags and a shared mapping without write access
             // before any capability lookup or frame is allocated.
-            if flags & !(MMAP_WRITE | MMAP_SHARED) != 0
+            if flags & !(MMAP_WRITE | MMAP_SHARED | MMAP_EXEC) != 0
                 || (flags & MMAP_SHARED != 0 && flags & MMAP_WRITE == 0)
+                || (flags & MMAP_EXEC != 0 && flags & MMAP_WRITE != 0)
             {
                 frame.rax = EINVAL;
                 return;
             }
             // A private write never reaches the file, so READ alone can make a
             // writable private copy. Shared writeback does write through the
-            // file description, so it also needs WRITE on the handle.
+            // file description, so it also needs WRITE on the handle. An
+            // executable copy only reads, and readable bytes can already be
+            // spawned, so READ is the whole authority it needs.
             let required = if flags & MMAP_SHARED != 0 {
                 Rights::READ.union(Rights::WRITE)
             } else {
@@ -3242,10 +3255,16 @@ fn mmap_file(
     offset: u64,
     flags: u64,
 ) -> Result<usize, u64> {
-    if len == 0 || flags & !(MMAP_WRITE | MMAP_SHARED) != 0 || offset & 0xFFF != 0 {
+    if len == 0
+        || flags & !(MMAP_WRITE | MMAP_SHARED | MMAP_EXEC) != 0
+        || offset & 0xFFF != 0
+    {
         return Err(EINVAL);
     }
     if flags & MMAP_SHARED != 0 && flags & MMAP_WRITE == 0 {
+        return Err(EINVAL);
+    }
+    if flags & MMAP_EXEC != 0 && flags & MMAP_WRITE != 0 {
         return Err(EINVAL);
     }
     let pages = len.checked_add(0xFFF).ok_or(EINVAL)? / 0x1000;
@@ -3326,7 +3345,7 @@ fn mmap_file(
         &object,
         base,
         flags & MMAP_WRITE != 0,
-        false,
+        flags & MMAP_EXEC != 0,
         None,
         writeback,
     ) {

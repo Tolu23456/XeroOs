@@ -17,7 +17,7 @@ use libxero::{
     attenuate, close, create, enumerate, exit, file_write, fs_attach, fs_mount, job_kill, map,
     mkdir, mmap, munmap, open, ping, println, read, recv, rename, revoke, rights, rmdir, seek,
     send_cap, spawn_fds, stat, sync, unlink, wait, BootInfo, DirEntry, EACCES, ENOENT, ESTALE,
-    EINVAL, MMAP_SHARED, MMAP_WRITE,
+    EINVAL, MMAP_EXEC, MMAP_SHARED, MMAP_WRITE,
 };
 
 const MODE_CREATE: u64 = 0;
@@ -377,6 +377,63 @@ fn run(boot: &BootInfo) -> i32 {
     let _ = close(shared);
     let _ = close(shared_dir);
     println!("fs-mmap: ok (shared writeback at unmap)");
+
+    // An executable mapping is the same copy installed without `NX`. The stub
+    // below is `mov eax, 42; ret`, so calling it proves the page is executable
+    // and not merely readable. W^X is enforced at the flag word: exec cannot be
+    // combined with write or with shared writeback.
+    const CODE: &[u8] = &[0xB8, 42, 0, 0, 0, 0xC3];
+    let Ok(code_dir) = open(client_a, b"tmp", READ_WRITE) else {
+        return fail("exec open tmp");
+    };
+    let Ok(code) = create(code_dir, b"code") else {
+        return fail("exec create");
+    };
+    if file_write(code, CODE).is_err() {
+        return fail("exec write");
+    }
+    let code_map = match mmap(code, 0, CODE.len(), MMAP_EXEC, 0) {
+        Ok(base) => base,
+        Err(code) => return fail_code("exec mmap", code),
+    };
+    // SAFETY: the kernel installed a one-page readable copy of `CODE` at a
+    // page-aligned address.
+    let stub_bytes = unsafe { core::slice::from_raw_parts(code_map as *const u8, CODE.len()) };
+    if stub_bytes != CODE {
+        return fail("exec mapping contents");
+    }
+    // SAFETY: the kernel cleared NX for this mapping and the bytes are exactly
+    // the `mov eax, 42; ret` stub just checked. CPUID serializes the
+    // instruction fetch after the kernel wrote the code through the direct map,
+    // and the stub obeys the C calling convention this image already uses.
+    let answer = unsafe {
+        core::arch::x86_64::__cpuid(0);
+        let stub: extern "C" fn() -> u64 = core::mem::transmute(code_map);
+        stub()
+    };
+    if answer != 42 {
+        return fail_code("exec mapping call", answer as i64);
+    }
+    if munmap(code_map, 1).is_err() {
+        return fail("exec munmap");
+    }
+    match mmap(code, 0, CODE.len(), MMAP_EXEC | MMAP_WRITE, 0) {
+        Err(code) if code == EINVAL => {}
+        _ => return fail("exec plus write"),
+    }
+    match mmap(
+        code,
+        0,
+        CODE.len(),
+        MMAP_EXEC | MMAP_SHARED | MMAP_WRITE,
+        0,
+    ) {
+        Err(code) if code == EINVAL => {}
+        _ => return fail("exec plus shared"),
+    }
+    let _ = close(code);
+    let _ = close(code_dir);
+    println!("fs-mmap: ok (executable copy, W^X)");
 
     if !read_exact(client_a, b"hello", HELLO) {
         return fail("read hello");

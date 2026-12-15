@@ -33,9 +33,14 @@ before it could change the syscall.
 | 0 | `MMAP_WRITE` | the private copy is writable |
 | 1 | `MMAP_SHARED` | the mapped prefix is written back to the file at `SYS_UNMAP` |
 
-`MMAP_SHARED` without `MMAP_WRITE` is contradictory and returns `EINVAL`; every
-other flag bit still returns `EINVAL`. The register map, the syscall number,
-and `SYS_UNMAP`'s arguments are unchanged.
+Bit 2 `MMAP_EXEC` was defined later by ADR-0069 and cannot be combined with
+this flag, because shared writeback requires write and an executable mapping
+must not be writable.
+
+`MMAP_SHARED` without `MMAP_WRITE` is contradictory and returns `EINVAL`; at
+this increment every other flag bit still returned `EINVAL` (ADR-0069 later
+defined bit 2). The register map, the syscall number, and `SYS_UNMAP`'s
+arguments are unchanged.
 
 A shared mapping also requires `WRITE` on the file handle. A private writable
 mapping still needs only `READ`, because its writes never reach the file; the

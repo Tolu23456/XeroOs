@@ -459,10 +459,13 @@ Phase C operations `SYS_RENAME` 31, `SYS_STAT` 32, `SYS_ENUMERATE` 33, and
   frames (ADR-0062), using `READ_AT` on a proxy file (ADR-0063). Bit 0
   `MMAP_WRITE` makes the copy writable; bit 1 `MMAP_SHARED` (ADR-0068) writes
   the mapped prefix back through `WRITE_AT` at `SYS_UNMAP` and requires `WRITE`
-  on the handle. Any other bit, and `MMAP_SHARED` without `MMAP_WRITE`, returns
-  `EINVAL`; a handle without `WRITE` returns `EACCES` for a shared request. A
-  shared mapping is writeback, not coherent shared pages. The shared-memory
-  rings described here remain explicit I/O bulk transport.
+  on the handle; bit 2 `MMAP_EXEC` (ADR-0069) installs the copy without `NX` and
+  needs only `READ`. Any other bit, `MMAP_SHARED` without `MMAP_WRITE`, and
+  `MMAP_EXEC` with `MMAP_WRITE` return `EINVAL`; a handle without `WRITE`
+  returns `EACCES` for a shared request. A shared mapping is writeback, not
+  coherent shared pages, and an executable mapping is still a copy rather than
+  a spawn. The shared-memory rings described here remain explicit I/O bulk
+  transport.
 - **Ring ownership for a kernel proxy:** ADR-0053 selects two 9-page one-way
   `MemoryObject`s: a kernel-proxy-produced request ring and a server-produced
   reply ring. Each producer has write access and the consumer has read-only
