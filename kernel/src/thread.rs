@@ -26,12 +26,12 @@ pub const STACK_SIZE: usize = 16 * 1024;
 
 /// Hard cap on live thread records.
 ///
-/// Every thread reserves a 16 KiB kernel stack from the 1 MiB heap. Without a
+/// Every thread reserves a 16 KiB kernel stack from the 2 MiB heap. Without a
 /// bound, a ring-3 fork bomb could exhaust the arena and turn a failed
-/// allocation into a kernel panic. 48 threads (about 768 KiB of stacks) leaves
-/// headroom for the allocator's own metadata while still allowing a service to
-/// spawn a reasonable number of children.
-pub const MAX_THREADS: u64 = 48;
+/// allocation into a kernel panic. 64 threads (about 1 MiB of stacks) leaves
+/// the other half of the heap for the kernel's own vectors, and covers the
+/// permanent boot services plus a service's reasonable number of children.
+pub const MAX_THREADS: u64 = 64;
 
 /// Slots the kernel keeps for its own services.
 ///

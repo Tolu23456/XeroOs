@@ -118,7 +118,7 @@ run: build
 		$(QEMU) $(QEMUFLAGS) -accel $(ACCEL) $(CPUFLAG) $(LOADFLAGS) -serial stdio -kernel $(BOOT_ELF)
 
 test: build
-	@rm -f serial.log $(BUILD)/vc0.log $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
+	@rm -f serial.log $(BUILD)/serial.reboot.log $(BUILD)/vc0.log $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
 	@mkfifo $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
 	@printf 'XERO-BLK-SECTOR0' > $(DISK)
 	@truncate -s 1048576 $(DISK)
@@ -133,6 +133,17 @@ test: build
 	@dd if=$(DISK) bs=512 skip=1 count=1 2>/dev/null | grep -q "XERO-BLK-WRITE1" || { echo "FAIL: block write did not reach the disk image"; exit 1; }
 	@dd if=$(DISK) bs=512 skip=8 count=1 2>/dev/null | grep -aq "XEROSB01" || { echo "FAIL: durable superblock missing from disk image"; exit 1; }
 	@dd if=$(DISK) bs=512 skip=16 count=288 2>/dev/null | grep -aq "durable across restart" || { echo "FAIL: durable snapshot missing from disk image"; exit 1; }
+	@echo "reboot: second boot against the same disk image"
+	@rm -f $(BUILD)/serial.reboot.log $(BUILD)/vc0.log $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
+	@mkfifo $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
+	@set -eu; peer_pid=; cleanup() { if [ -n "$$peer_pid" ]; then kill "$$peer_pid" 2>/dev/null || true; wait "$$peer_pid" 2>/dev/null || true; fi; rm -f $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out; }; trap cleanup EXIT INT TERM; \
+		sh $(CONSOLE_PEER) $(CONSOLE_PIPE).out $(CONSOLE_PIPE).in - $(BUILD)/vc0.log & peer_pid=$$!; \
+		timeout 30 $(QEMU) $(QEMUFLAGS) -accel $(ACCEL) $(CPUFLAG) $(LOADFLAGS) -serial file:$(BUILD)/serial.reboot.log -kernel $(BOOT_ELF) || true
+	@cat $(BUILD)/serial.reboot.log
+	@for probe in "xero: alive" "virtio : ok (console tx+rx)" "virtio : ok (block transfer)" "init   : ok" "xero: shell ok" "fs-durable: recovered seq=" "fs-reboot: recommitted seq=" "fs-reboot: ok (durable tree survived a reboot)"; do \
+		grep -q "$$probe" $(BUILD)/serial.reboot.log || { echo "FAIL: reboot missing '$$probe'"; exit 1; }; \
+	done
+	@grep -q "hello from virtio console" $(BUILD)/vc0.log || { echo "FAIL: reboot console chardev did not receive output"; exit 1; }
 	@echo "PASS: xero booted (memory, interrupts, threads, SMP, and benchmark ok)"
 
 clean:

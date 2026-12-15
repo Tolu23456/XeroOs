@@ -3,6 +3,8 @@
 - **Status:** accepted and implemented (owner decision, 2026-12-13)
 - **Context:** M9/M10 scheduling, T6 filesystem server, F1 in
   [`../PENTEST-2026-12-13.md`](../PENTEST-2026-12-13.md)
+- **Constants amended by:** [`0066-arena-headroom-for-boot-services.md`](0066-arena-headroom-for-boot-services.md)
+  (arena 64, user 56, root 52; the admission model below is unchanged)
 - **Leaves open:** the per-job CPU share and ring-3 floor, now recorded in
   [`0060-job-cpu-share-and-thread-floor.md`](0060-job-cpu-share-and-thread-floor.md)
 

@@ -156,7 +156,7 @@ than the namespace entry that a service chooses to publish.
   entry starts at its physical alias, then jumps to the linked address before
   touching absolute data. The target uses LLVM's `kernel` code model, so static
   addresses are sign-extended 32-bit relocations covering the top 2 GiB.
-- **Heap:** a 1 MiB first-fit free list over a static arena, behind a spinlock
+- **Heap:** a 2 MiB first-fit free list over a static arena, behind a spinlock
   and exposed as `#[global_allocator]`, so `alloc`, `Vec`, and `Box` work in the
   kernel.
 - **Boot self-tests:** distinct zeroed frames and reuse after free; map/unmap a
@@ -1037,7 +1037,10 @@ description closes, and directory tokens carrying a generation so a stale handle
 cannot name a recycled slot. The boot suite proves the tmpfs path from a flat
 ring-3 probe and the proxy path through the T6 supervisor, including mount,
 restart, stale epoch, revocation, in-flight close, mkdir/rmdir, and 40
-create/write/unlink cycles over a six-node seed.
+create/write/unlink cycles over a six-node seed. `make test` then boots the
+same disk image again; the recovery boot reads the committed file back, proves
+an unlinked name stays gone, recommits a higher generation, and asserts
+`fs-reboot: ok (durable tree survived a reboot)`.
 
 `SYS_MMAP` (39) maps a file's bytes as a private, non-executable copy: `rdi` is
 the file handle and must carry `READ`, `rsi` is a page-aligned hint or 0,

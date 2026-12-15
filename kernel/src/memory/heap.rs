@@ -1,4 +1,4 @@
-//! Kernel heap: a first-fit free list over a static 1 MiB arena.
+//! Kernel heap: a first-fit free list over a static 2 MiB arena.
 //!
 //! This is deliberately simple. It is enough to make `alloc`, `Vec`, `Box`, and
 //! friends work in the kernel; a slab allocator can replace it later without
@@ -9,7 +9,7 @@ use core::ptr;
 
 use crate::sync::SpinLock;
 
-const HEAP_SIZE: usize = 1024 * 1024;
+const HEAP_SIZE: usize = 2 * 1024 * 1024;
 const HEADER: usize = 16;
 const MIN_BLOCK: usize = HEADER + 16;
 

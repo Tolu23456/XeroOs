@@ -107,7 +107,10 @@ returns 0. Recovery picks the newest superblock whose slot still checks out, so
 a crash before the commit point leaves the previous generation current and a
 torn image is rejected. The supervisor writes `tmp/durable`, syncs it, restarts
 mount A, reattaches, reads the file back from the recovered snapshot, syncs
-again, and asserts `fs-durable: ok (snapshot, restart)`.
+again, and asserts `fs-durable: ok (snapshot, restart)`. The host then boots the
+same disk image a second time; that boot recovers the committed generation,
+re-reads the file, proves an unlinked name stays gone, recommits a higher
+generation, and asserts `fs-reboot: ok (durable tree survived a reboot)`.
 See [ADR-0064](adr/0064-durable-block-filesystem.md).
 
 Deferred beyond the milestone: a unified per-domain view of several mounted

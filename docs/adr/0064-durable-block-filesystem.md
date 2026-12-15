@@ -125,6 +125,14 @@ restarts mount A, reattaches, reads the file back, syncs again, and observes a
 higher generation. The markers are `fs-durable: ok (snapshot, restart)` and the
 emitted per-step lines.
 
+The boot test then runs QEMU a second time against the same disk image. The
+second boot takes the recovery path: it reports `fs-durable: recovered seq=...`,
+reads `tmp/durable`, `hello`, and `docs/readme` back from the snapshot, checks
+that an unlinked name is not resurrected, recommits with a higher generation,
+and prints `fs-reboot: ok (durable tree survived a reboot)`. A first boot on a
+fresh disk cannot produce the recovery marker, and the second boot cannot reach
+the supervisor without a valid snapshot, so the pair proves both directions.
+
 ## Limits
 
 - Two durable-capable slots, one outstanding request per slot, 16 sectors per

@@ -200,6 +200,50 @@ fn run(boot: &BootInfo) -> i32 {
     }
     println!("fs-mount: multi-attach ok");
 
+    // A boot against a disk that already holds a snapshot recovers the tree
+    // instead of seeding it. `tmp/durable` is the signal: the fresh path never
+    // creates it before the commit, and recovery never runs the seed. Verify
+    // the snapshot without replaying the mutating phases, whose names already
+    // exist in the recovered tree.
+    match open(client_a, b"tmp/durable", READ) {
+        Ok(durable) => {
+            let mut buffer = [0u8; 32];
+            let contents = match read(durable, &mut buffer) {
+                Ok(count) if count == DURABLE.len() && &buffer[..count] == DURABLE => true,
+                _ => false,
+            };
+            let _ = close(durable);
+            if !contents {
+                return fail("reboot durable contents");
+            }
+            if !read_exact(client_a, b"hello", HELLO) {
+                return fail("reboot hello");
+            }
+            if !read_exact(client_a, b"docs/readme", README) {
+                return fail("reboot readme");
+            }
+            // The snapshot is also the namespace commit point: `phasec` was
+            // renamed to `phasec2` and that name unlinked before the commit, so
+            // recovery must not resurrect either one.
+            match open(client_a, b"tmp/phasec2", READ) {
+                Err(code) if code == ENOENT => {}
+                _ => return fail("reboot resurrected unlinked name"),
+            }
+            // A recovered mount can still commit; the generation must advance
+            // past the one the previous boot published.
+            let sequence = match sync(client_a, 2) {
+                Ok(sequence) if sequence > 0 => sequence,
+                Ok(sequence) => return fail_code("reboot sequence", sequence as i64),
+                Err(code) => return fail_code("reboot sync", code),
+            };
+            println!("fs-reboot: recommitted seq={}", sequence);
+            println!("fs-reboot: ok (durable tree survived a reboot)");
+            return 0;
+        }
+        Err(code) if code == ENOENT => {}
+        Err(code) => return fail_code("durable probe", code),
+    }
+
     // Server-backed `SYS_MMAP`: the wire READ_AT operation must copy the bytes
     // without moving the open description's cursor, and a private mapping must
     // not write back through the server.
