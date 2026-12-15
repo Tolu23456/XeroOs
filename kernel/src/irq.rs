@@ -207,14 +207,7 @@ pub fn dispatch(vector: u64) {
 /// `deadline` is an absolute timer tick, as produced by
 /// `thread::deadline_after_ms`.
 pub fn wait(line: &IrqLine, deadline: u64) -> Result<u64, u64> {
-    if line.hardware {
-        // A device line is left masked by `dispatch` after each wake. Unmask it
-        // for this wait; a level line that is still asserted immediately
-        // re-enters the dispatcher, and one that has been drained waits for the
-        // next assertion.
-        line.armed.store(true, Ordering::Release);
-        ioapic::unmask(line.gsi);
-    }
+    let mut first = true;
     loop {
         let current = thread::current();
         let mut waiters = line.waiters.lock();
@@ -227,6 +220,20 @@ pub fn wait(line: &IrqLine, deadline: u64) -> Result<u64, u64> {
             return Err(crate::job::EKILLED);
         }
         waiters.push(current);
+        if first {
+            first = false;
+            if line.hardware {
+                // Arm only after the waiter is registered. A level line that is
+                // still asserted delivers the moment it is unmasked; doing that
+                // before registration would let dispatch drain the interrupt
+                // with nobody on the list, and the waiter would then sleep with
+                // `fired` already advanced. Syscall entry clears IF and the
+                // dispatcher takes this same lock, so a same-CPU delivery waits
+                // until after the state is `Blocked` and the lock is dropped.
+                line.armed.store(true, Ordering::Release);
+                ioapic::unmask(line.gsi);
+            }
+        }
         drop(waiters);
         thread::yield_now();
 

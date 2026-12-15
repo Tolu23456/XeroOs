@@ -380,7 +380,11 @@ impl Budget {
     }
 
     pub fn killed(&self) -> bool {
-        self.state.load(Ordering::Acquire) == State::Killed as u8
+        // `SeqCst` pairs with the waiter's post-`Blocked` kill check in
+        // `thread::block_until` and with `wake`'s state load: a kill that
+        // missed a thread between its liveness check and its `Blocked` store
+        // is observed by that thread, so neither side sleeps forever.
+        self.state.load(Ordering::SeqCst) == State::Killed as u8
     }
 
     pub fn frozen(&self) -> bool {
@@ -421,7 +425,7 @@ impl Budget {
 
     /// Kill a job. Terminal: no later thaw can revive it.
     pub fn kill(&self) {
-        if self.state.swap(State::Killed as u8, Ordering::AcqRel)
+        if self.state.swap(State::Killed as u8, Ordering::SeqCst)
             == State::Frozen as u8
         {
             // A frozen job is no longer paused, it is over; keep the scheduler's

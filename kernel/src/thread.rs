@@ -652,7 +652,17 @@ pub unsafe fn block_until(thread: *mut Thread, deadline: u64) -> bool {
         // read, which then wakes us. One side always wins.
         (*thread).state.store(State::Blocked as u8, Ordering::SeqCst);
 
-        if (*thread).signals.ready_seqcst() != 0 && !(*thread).job.killed() {
+        // A kill that raced the state flip may have read `Running` and skipped
+        // its wake. `killed` and the state transitions are `SeqCst`, so exactly
+        // one side observes the other: either the killer sees `Blocked` and
+        // wakes us, or this check sees the kill and we abort the block.
+        if (*thread).job.killed() {
+            (*thread).state.store(State::Running as u8, Ordering::SeqCst);
+            BLOCKED.lock().retain(|&entry| entry != thread as usize);
+            return false;
+        }
+
+        if (*thread).signals.ready_seqcst() != 0 {
             (*thread).state.store(State::Running as u8, Ordering::SeqCst);
             BLOCKED.lock().retain(|&entry| entry != thread as usize);
             return false;
@@ -827,7 +837,10 @@ pub unsafe fn wake(thread: *mut Thread) {
         };
 
         loop {
-            let state = (*thread).state.load(Ordering::Acquire);
+            // `SeqCst` pairs with the waiter's `SeqCst` `Blocked` store and
+            // post-store kill check in `block_until`, so a kill and a block
+            // cannot both miss each other.
+            let state = (*thread).state.load(Ordering::SeqCst);
             let wakable = state == State::Blocked as u8
                 || (killed && state == State::Parked as u8);
             if !wakable {

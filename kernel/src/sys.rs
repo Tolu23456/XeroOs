@@ -2092,7 +2092,13 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                                 Some(memory) => {
                                     let offset = frame.rdx as usize;
                                     let pages = frame.r10 as usize;
-                                    match grant.dma_map(memory, offset, pages, writable) {
+                                    match grant.dma_map(
+                                        memory,
+                                        offset,
+                                        pages,
+                                        writable,
+                                        Some(memory_cap.lineage()),
+                                    ) {
                                         Ok(iova) => iova as u64,
                                         Err(code) => code,
                                     }
@@ -2116,7 +2122,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         if pages == 0 {
                             EINVAL
                         } else {
-                            match grant.dma_unmap(frame.rsi as usize, pages) {
+                            let writable_authority = cap.allows(Rights::WRITE);
+                            match grant.dma_unmap(
+                                frame.rsi as usize,
+                                pages,
+                                writable_authority,
+                            ) {
                                 Ok(()) => 0,
                                 Err(code) => code,
                             }

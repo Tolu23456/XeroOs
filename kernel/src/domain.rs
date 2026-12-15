@@ -176,6 +176,11 @@ pub struct Domain {
     exec_released: AtomicUsize,
     exec_balanced: AtomicBool,
     kernel: bool,
+    /// Set while [`Domain::destroy`] owns teardown. Mappers check it before
+    /// installing PTEs and again under the mappings lock, so a destroy that
+    /// wins the race rolls the in-progress install back instead of leaving
+    /// entries in tables that teardown is about to free.
+    destroying: AtomicBool,
 }
 
 /// Domains whose stale translations were not acknowledged. Their mapping owners
@@ -212,6 +217,7 @@ impl Domain {
             exec_released: AtomicUsize::new(0),
             exec_balanced: AtomicBool::new(false),
             kernel: false,
+            destroying: AtomicBool::new(false),
         }
     }
 
@@ -241,6 +247,7 @@ impl Domain {
             exec_released: AtomicUsize::new(0),
             exec_balanced: AtomicBool::new(false),
             kernel: true,
+            destroying: AtomicBool::new(false),
         }
     }
 
@@ -598,6 +605,10 @@ impl Domain {
         if virt & 0xFFF != 0 || virt == 0 || object.pages() == 0 {
             return false;
         }
+        // Teardown owns the tables once it sets this; do not install into them.
+        if self.destroying.load(Ordering::Acquire) {
+            return false;
+        }
         if lineage.as_ref().is_some_and(|lineage| lineage.is_revoked()) {
             return false;
         }
@@ -644,7 +655,10 @@ impl Domain {
 
         let check = lineage.clone();
         let mut mappings = self.mappings.lock();
-        if mappings.len() >= MAX_MAPPINGS || mappings.try_reserve(1).is_err() {
+        if mappings.len() >= MAX_MAPPINGS
+            || mappings.try_reserve(1).is_err()
+            || self.destroying.load(Ordering::Acquire)
+        {
             drop(mappings);
             for i in 0..object.pages() {
                 self.unmap_user_page(virt + i * 4096);
@@ -696,6 +710,9 @@ impl Domain {
         if !bar.is_mmio() {
             return false;
         }
+        if self.destroying.load(Ordering::Acquire) {
+            return false;
+        }
         if lineage.as_ref().is_some_and(|lineage| lineage.is_revoked()) {
             return false;
         }
@@ -736,16 +753,31 @@ impl Domain {
         }
 
         let check = lineage.clone();
-        self.mappings.lock().push(Mapping {
-            virt,
-            pages,
-            _owner: MappingOwner::Device {
-                _grant: grant.clone(),
-                lineage,
-            },
-            quarantined: false,
-            quarantine_generation: 0,
-        });
+        {
+            let mut mappings = self.mappings.lock();
+            // MMIO is ring-3-reachable too: cap the record vector and reserve
+            // before pushing, or allocator exhaustion panics with the lock held.
+            if mappings.len() >= MAX_MAPPINGS
+                || mappings.try_reserve(1).is_err()
+                || self.destroying.load(Ordering::Acquire)
+            {
+                drop(mappings);
+                for i in 0..pages {
+                    self.unmap_user_page(virt + i * 4096);
+                }
+                return false;
+            }
+            mappings.push(Mapping {
+                virt,
+                pages,
+                _owner: MappingOwner::Device {
+                    _grant: grant.clone(),
+                    lineage,
+                },
+                quarantined: false,
+                quarantine_generation: 0,
+            });
+        }
         // See `map_object`: a revoke that raced the install must not leave a
         // device BAR mapped after `SYS_MMIO_MAP` returns success.
         if check.is_some_and(|lineage| lineage.is_revoked()) {
@@ -1287,12 +1319,31 @@ impl Domain {
         if self.kernel {
             return;
         }
-        // A missing remote acknowledgement means stale translations may still
-        // reference this domain's mappings and tables. Keep the whole domain
-        // intact until a later successful shootdown clears its quarantine.
-        if self.has_quarantined_mappings() {
+        // Claim teardown. `Domain::drop` and an explicit destroy can race; only
+        // one may take and free the vectors. The flag also tells a mapper that
+        // the tables are going away.
+        if self.destroying.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Snapshot the mappings under their own lock and re-check quarantine
+        // there. A concurrent revoke that quarantines a mapping between a
+        // standalone check and the snapshot would otherwise lose its remote
+        // acknowledgement protection, and a revoked-but-unpruned owner would be
+        // just as unsafe: dropping its pin could free frames a live remote
+        // translation still reaches.
+        let mappings = {
+            let mut mappings = self.mappings.lock();
+            if mappings
+                .iter()
+                .any(|mapping| mapping.quarantined || mapping._owner.is_revoked())
+            {
+                drop(mappings);
+                // Not our teardown to finish; a later revoke/reaper retries.
+                self.destroying.store(false, Ordering::Release);
+                return;
+            }
+            core::mem::take(&mut *mappings)
+        };
 
         let regions = {
             let mut regions = self.regions.lock();
@@ -1301,10 +1352,6 @@ impl Domain {
         let tables = {
             let mut tables = self.tables.lock();
             core::mem::take(&mut *tables)
-        };
-        let mappings = {
-            let mut mappings = self.mappings.lock();
-            core::mem::take(&mut *mappings)
         };
         // Dropping the capabilities may release the last reference to an
         // endpoint or another object this domain held.

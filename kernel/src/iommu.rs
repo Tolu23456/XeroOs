@@ -30,7 +30,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::arch::x86_64::{clflush, clflush_range};
-use crate::cap::{MemoryObject, ENOMEM};
+use crate::cap::{MemoryObject, Revocation, EACCES, ENOMEM};
 use crate::memory::{alloc_frame, free_frame, map_page, phys_to_virt, virt_to_phys, NX, PCD, PWT, WRITABLE};
 use crate::sync::SpinLock;
 use crate::user::EINVAL;
@@ -518,6 +518,13 @@ struct DmaMapping {
     /// Keeps the object's frames alive for as long as the leaves can reach
     /// them. Raw-frame mappings (the self-test) have no object.
     _object: Option<Arc<MemoryObject>>,
+    /// The memory capability lineage that authorized this mapping. Revoking
+    /// that lineage prunes the mapping, exactly like a CPU PTE.
+    lineage: Option<Arc<Revocation>>,
+    writable: bool,
+    /// A mapping whose invalidation could not be confirmed is retained (and
+    /// never reused) instead of being reported as gone.
+    quarantined: bool,
 }
 
 impl DmaDomain {
@@ -608,6 +615,7 @@ impl DmaDomain {
         offset: usize,
         pages: usize,
         writable: bool,
+        lineage: Option<Arc<Revocation>>,
     ) -> Result<usize, u64> {
         if pages == 0 {
             return Err(EINVAL);
@@ -618,6 +626,9 @@ impl DmaDomain {
         if end > object.pages() {
             return Err(EINVAL);
         }
+        if lineage.as_ref().is_some_and(|lineage| lineage.is_revoked()) {
+            return Err(EACCES);
+        }
         let mut frames = Vec::new();
         frames.try_reserve_exact(pages).map_err(|_| ENOMEM)?;
         for page in 0..pages {
@@ -626,7 +637,14 @@ impl DmaDomain {
             };
             frames.push(phys);
         }
-        let iova = self.map_frames(&frames, writable, Some(object))?;
+        let iova = self.map_frames(&frames, writable, Some(object), lineage.clone())?;
+        // A revoke that landed between the rights check and the leaf install
+        // must not leave the device able to reach the buffer after the syscall
+        // reports success.
+        if lineage.as_ref().is_some_and(|lineage| lineage.is_revoked()) {
+            self.unmap(iova, pages);
+            return Err(EACCES);
+        }
         Ok(iova)
     }
 
@@ -637,6 +655,7 @@ impl DmaDomain {
         frames: &[usize],
         writable: bool,
         object: Option<&Arc<MemoryObject>>,
+        lineage: Option<Arc<Revocation>>,
     ) -> Result<usize, u64> {
         let pages = frames.len();
         if pages == 0 {
@@ -674,6 +693,9 @@ impl DmaDomain {
                         iova,
                         pages,
                         _object: object.cloned(),
+                        lineage: lineage.clone(),
+                        writable,
+                        quarantined: true,
                     });
                     self.mapped_pages += pages;
                 }
@@ -685,6 +707,9 @@ impl DmaDomain {
             iova,
             pages,
             _object: object.cloned(),
+            lineage,
+            writable,
+            quarantined: false,
         });
         self.mapped_pages += pages;
         self.flush();
@@ -748,11 +773,9 @@ impl DmaDomain {
     /// Remove one mapping installed by `map`. The exact range must match, so a
     /// caller cannot use unmap to probe or clear another mapping.
     pub fn unmap(&mut self, iova: usize, pages: usize) -> bool {
-        let Some(index) = self
-            .mappings
-            .iter()
-            .position(|mapping| mapping.iova == iova && mapping.pages == pages)
-        else {
+        let Some(index) = self.mappings.iter().position(|mapping| {
+            !mapping.quarantined && mapping.iova == iova && mapping.pages == pages
+        }) else {
             return false;
         };
         for page in 0..pages {
@@ -767,12 +790,64 @@ impl DmaDomain {
             // mapping, its frames, and its IOVA reserved. The caller sees the
             // failure; the range is deliberately leaked rather than reused
             // behind a translation the kernel cannot revoke.
+            self.mappings[index].quarantined = true;
             return false;
         }
         self.mappings.swap_remove(index);
         self.mapped_pages = self.mapped_pages.saturating_sub(pages);
         self.release_iova(iova, pages);
         true
+    }
+
+    /// Whether the live mapping covering exactly `iova..iova+pages` is
+    /// writable, or `None` when no such mapping exists.
+    pub fn mapping_writable(&self, iova: usize, pages: usize) -> Option<bool> {
+        self.mappings
+            .iter()
+            .find(|mapping| !mapping.quarantined && mapping.iova == iova && mapping.pages == pages)
+            .map(|mapping| mapping.writable)
+    }
+
+    /// Remove every mapping whose authorizing memory lineage was revoked.
+    ///
+    /// A device must lose access when the memory capability that authorized the
+    /// window is revoked, exactly as a CPU mapping loses its PTE. The mapping's
+    /// frame reference and IOVA are retained when invalidation cannot be
+    /// confirmed. Returns the number of pages actually removed.
+    pub fn prune_revoked(&mut self) -> usize {
+        let mut removed = 0;
+        let mut index = 0;
+        while index < self.mappings.len() {
+            let revoked = !self.mappings[index].quarantined
+                && self.mappings[index]
+                    .lineage
+                    .as_ref()
+                    .is_some_and(|lineage| lineage.is_revoked());
+            if !revoked {
+                index += 1;
+                continue;
+            }
+            let mapping = self.mappings.remove(index);
+            for page in 0..mapping.pages {
+                self.clear_page(mapping.iova + page * 4096);
+            }
+            if !self.flush() {
+                // Keep the leaves' owner and the IOVA reserved; the range is
+                // never handed out again while a cached translation can reach
+                // it. `mapped_pages` stays charged for the same reason.
+                self.mappings.push(DmaMapping {
+                    quarantined: true,
+                    ..mapping
+                });
+                continue;
+            }
+            self.mapped_pages = self.mapped_pages.saturating_sub(mapping.pages);
+            self.release_iova(mapping.iova, mapping.pages);
+            removed += mapping.pages;
+            // Dropping `mapping` releases the object pin only after the
+            // invalidation completed.
+        }
+        removed
     }
 
     /// Drain this domain's IOTLB. Returns whether the unit confirmed the
@@ -934,7 +1009,7 @@ pub fn self_test() -> Result<(), &'static str> {
     let third = alloc_frame().ok_or("frame")?;
 
     let result = (|| {
-        let iova = domain.map_frames(&[first, second], true, None).map_err(|_| "map")?;
+        let iova = domain.map_frames(&[first, second], true, None, None).map_err(|_| "map")?;
         if !domain.translates(iova, true) {
             return Err("first page");
         }
@@ -946,7 +1021,7 @@ pub fn self_test() -> Result<(), &'static str> {
         }
         // A read-only leaf must still translate for reads but reject a
         // writable query, matching what the unit does to a bus write.
-        let ro = domain.map_frames(&[third], false, None).map_err(|_| "map ro")?;
+        let ro = domain.map_frames(&[third], false, None, None).map_err(|_| "map ro")?;
         if !domain.translates(ro, false) {
             return Err("read-only read");
         }
@@ -966,13 +1041,30 @@ pub fn self_test() -> Result<(), &'static str> {
         // reuse the low end of the coalesced run instead of extending the
         // monotonic frontier.
         let reused = domain
-            .map_frames(&[third], false, None)
+            .map_frames(&[third], false, None, None)
             .map_err(|_| "reuse map")?;
         if reused != iova {
             return Err("reuse address");
         }
         if !domain.unmap(reused, 1) {
             return Err("unmap reuse");
+        }
+        // A revoked memory lineage must remove the DMA window it authorized,
+        // exactly as it removes a CPU PTE. The frames are the same real frames,
+        // so this exercises the leaf clear, invalidation, and record removal.
+        let lineage = Arc::new(Revocation::new());
+        let live = domain
+            .map_frames(&[third], true, None, Some(lineage.clone()))
+            .map_err(|_| "revoke map")?;
+        if !domain.translates(live, true) {
+            return Err("revoke pre");
+        }
+        lineage.revoke();
+        if domain.prune_revoked() != 1 {
+            return Err("revoke prune");
+        }
+        if domain.translates(live, false) {
+            return Err("revoke stale");
         }
         Ok(())
     })();

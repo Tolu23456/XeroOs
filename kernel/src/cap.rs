@@ -785,13 +785,13 @@ pub struct Revocation {
 }
 
 impl Revocation {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             revoked: AtomicBool::new(false),
         }
     }
 
-    fn revoke(&self) {
+    pub(crate) fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
     }
 
@@ -873,7 +873,13 @@ impl Cap {
             // unit already accepted.
             grant.revoke_dma();
         }
-        crate::domain::revoke_mappings()
+        let removed = crate::domain::revoke_mappings();
+        // A memory lineage also authorizes DMA windows. Reach every attached
+        // device domain and remove the ones this revocation covered; otherwise
+        // the device keeps reading (and writing) frames whose CPU authority the
+        // caller just withdrew.
+        crate::device::prune_revoked_dma();
+        removed
     }
 
     /// The shared revocation state of this grant lineage.

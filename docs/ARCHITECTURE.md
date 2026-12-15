@@ -316,28 +316,36 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   device may write) and `MAP|READ` on the object (plus `WRITE`). Only the object's frames
   are installed; device addresses start at `0x1_0000_0000` and are deliberately
   not physical addresses. `SYS_DMA_UNMAP` requires the exact range a previous
-  map returned. A grant without a domain returns `EBADF`.
+  map returned, and a writable range additionally requires `WRITE` on the
+  device handle. A grant without a domain returns `EBADF`.
 - **DMA revocation:** revoking the device lineage clears the function's context
   entry, submits a device-selective context invalidation and a domain IOTLB
   invalidation (with read/write drain when the unit advertises it), frees the
-  second-level tables, and returns the DID. A revoked driver cannot keep
+  second-level tables, and returns the DID. Revoking the *memory* lineage also
+  removes every DMA window that lineage authorized: each mapping records the
+  memory capability's revocation state, and grants register weakly so
+  revocation can reach their domains. A revoked driver cannot keep
   bus-mastering into buffers it mapped before the revoke. If the unit does not
   confirm an invalidation, `unmap` keeps the mapping and its IOVA reserved and
   `detach` leaks the DID, tables, and frames instead of returning them for
   reuse behind a possibly stale translation. A wedged IOMMU costs memory, not
-  isolation (ADR-0034).
+  isolation (ADR-0034, ADR-0065).
 - **Coherence:** page tables and context tables are normal cached RAM. The
   driver writes them and `clflush`es each touched line before publishing the
   invalidation. QEMU does not advertise `ECAP.Coherent`, so this is required;
   the code takes the same path on every unit.
 - **Proof:** a kernel self-test maps frames, checks a read-only leaf rejects a
-  writable query, unmaps, and confirms the stale mapping is gone. A ring-3
-  `dma` probe maps two live ranges through `SYS_DMA_MAP` and waits while the
-  monitor walks the second-level table and proves each leaf points at the
-  memory object's frame. The probe then proves an unmapped device address, an
-  out-of-range run, an empty run, writable DMA through a read-only memory
-  handle, and writable DMA through a device handle without `WRITE` are refused;
-  revoking the device makes new maps and the old unmap fail with `EACCES`.
+  writable query, unmaps, and confirms the stale mapping is gone; it also maps a
+  window under a fresh lineage, revokes the lineage, and proves the translation
+  was pruned. A ring-3 `dma` probe maps two live ranges through `SYS_DMA_MAP`
+  and waits while the monitor walks the second-level table and proves each leaf
+  points at the memory object's frame. The probe then proves an unmapped device
+  address, an out-of-range run, an empty run, writable DMA through a read-only
+  memory handle, writable DMA through a device handle without `WRITE`, and
+  unmapping a writable window with a read-only device handle are refused;
+  revoking the memory grant leaves the device window already pruned (`EINVAL`
+  on unmap), and revoking the device makes new maps and the old unmap fail with
+  `EACCES`.
 - **Real bus-master proof:** the synthetic probes validate the kernel's own
   tables, so the test rig also grants QEMU's `edu` function, a real PCI device
   with a 64-bit DMA mask. A ring-3 probe maps the grant's BAR and a four-page

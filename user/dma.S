@@ -12,10 +12,13 @@
  *     leaves point at the object's frames; it writes the verdict into the
  *     shared page;
  *   - refuses an unmapped device address, an out-of-range page run, an empty
- *     run, writable DMA through a read-only memory handle, and writable DMA
- *     through a device handle without WRITE;
- *   - revokes the device grant, then proves new DMA and unmapping the old
- *     range both fail because the context left with the capability.
+ *     run, writable DMA through a read-only memory handle, writable DMA
+ *     through a device handle without WRITE, and unmapping a writable window
+ *     with a device handle that lacks WRITE;
+ *   - revokes the memory grant and proves the device window it authorized is
+ *     already gone, then revokes the device grant and proves new DMA and
+ *     unmapping the old range fail because the context left with the
+ *     capability.
  *
  * Every `fail` path exits nonzero.
  */
@@ -178,7 +181,35 @@ wait_done:
     test rax, rax
     jne fail
 
-    /* Revoke: the context entry and A's live mapping must leave with it. */
+    /* A read-only device handle cannot withdraw a writable window. */
+    mov rdi, rbx
+    mov rsi, r14
+    mov edx, 2
+    mov eax, 21
+    syscall
+    cmp rax, -4                 /* EACCES: no WRITE on the device handle */
+    jne fail
+
+    /* Revoking the memory lineage must also withdraw A from the device, not
+       merely make the handle unusable. Publish the final stage first: the CPU
+       mapping at 0x3000000 shares that lineage and is pruned by the same
+       call. */
+    mov qword ptr [0x3000000], 3
+    mov rdi, r13
+    mov eax, 18                 /* SYS_REVOKE */
+    syscall
+    test rax, rax
+    jne fail
+
+    mov rdi, r12
+    mov rsi, r14
+    mov edx, 2
+    mov eax, 21                 /* SYS_DMA_UNMAP */
+    syscall
+    cmp rax, -2                 /* EINVAL: A was pruned with the memory cap */
+    jne fail
+
+    /* Revoke the device: the context entry leaves with it. */
     mov rdi, r12
     mov eax, 18                 /* SYS_REVOKE */
     syscall
@@ -213,7 +244,6 @@ wait_done:
     cmp rax, -4                 /* EACCES: A is unreachable after revoke */
     jne fail
 
-    mov qword ptr [0x3000000], 3
     lea rdi, [rip + ok]
     mov esi, ok_end - ok
     mov eax, 2                  /* SYS_WRITE */

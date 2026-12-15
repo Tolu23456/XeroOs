@@ -127,3 +127,8 @@ Top fixes by priority: H1 (cap `Domain::mappings`), M2/M1 (lost wakeups), M4 (de
 
 - H1: `MAX_MAPPINGS` cap with rollback in `map_object` (`kernel/src/domain.rs`).
 - L12: legacy `SYS_SPAWN_IN` job handle 0 → `current_job()` (`kernel/src/sys.rs`).
+- M1: `irq::wait` registers the waiter and snapshots `fired` before unmasking the line, under the waiter-list lock (`kernel/src/irq.rs`).
+- M2: `thread::block_until` rechecks `job.killed()` after publishing `Blocked`, and the kill/state operations are `SeqCst`, so a kill that read `Running` cannot be missed (`kernel/src/thread.rs`, `kernel/src/job.rs`).
+- M3: `DmaMapping` records the authorizing memory lineage and writability; revoking a memory cap prunes matching DMA leaves (with a weak grant registry), the map path revalidates after installing leaves, and removing a writable window requires `WRITE` (`kernel/src/iommu.rs`, `kernel/src/device.rs`, `kernel/src/cap.rs`, `kernel/src/sys.rs`). The IOMMU self-test maps a lineage, revokes it, and proves the translation is gone; the ring-3 `dma` probe revokes the memory grant and proves the device window was already pruned.
+- M4: `Domain::destroy` claims a `destroying` gate, rechecks quarantine and revoked owners under the mappings lock, and aborts rather than freeing protected tables; `map_object`/`map_mmio` refuse after the gate is set. `map_mmio` also gained the H1 cap (`kernel/src/domain.rs`).
+- M6: the I/O APIC index/data window is serialized by a dedicated spinlock, held across whole select/data pairs and redirection-entry read-modify-writes (`kernel/src/arch/x86_64/ioapic.rs`).

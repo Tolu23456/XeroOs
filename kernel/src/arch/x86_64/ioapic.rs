@@ -16,6 +16,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::memory::{map_page, KERNEL_BASE, WRITABLE, NX};
+use crate::sync::SpinLock;
 
 /// Legacy address of the first I/O APIC when the firmware describes none.
 const IOAPIC_PHYS_FALLBACK: usize = 0xFEC0_0000;
@@ -33,7 +34,17 @@ static MAX_GSI: AtomicU32 = AtomicU32::new(u32::MAX);
 /// First GSI handled by the controller (normally zero).
 static GSI_BASE: AtomicU32 = AtomicU32::new(0);
 
+/// Serializes the index/data register pair.
+///
+/// The controller has one shared select register. Two CPUs programming
+/// different redirection entries can otherwise interleave `SEL`/`WIN`, which
+/// masks a revoked line or leaves a required line masked. The lock is held
+/// across a whole select/data pair and across each redirection-entry
+/// read-modify-write, so `mask` racing `unmask` on the same line cannot lose
+/// one side's update.
+static WINDOW: SpinLock<()> = SpinLock::new(());
 
+/// One index/data register pair. The caller must hold [`WINDOW`].
 fn read(reg: u32) -> u32 {
     // SAFETY: the page is mapped uncached and the two registers are the
     // architectural I/O APIC interface.
@@ -43,6 +54,7 @@ fn read(reg: u32) -> u32 {
     }
 }
 
+/// As [`read`]. The caller must hold [`WINDOW`].
 fn write(reg: u32, value: u32) {
     // SAFETY: as above.
     unsafe {
@@ -56,6 +68,7 @@ pub fn init() -> bool {
     let phys = crate::acpi::ioapic_address().unwrap_or(IOAPIC_PHYS_FALLBACK);
     map_page(IOAPIC_VIRT, phys, WRITABLE | PAGE_CACHE_DISABLE | NX);
 
+    let _guard = WINDOW.lock();
     let version = read(REG_VERSION);
     if version == 0 || version == u32::MAX {
         return false;
@@ -98,6 +111,7 @@ pub fn route(gsi: u32, vector: u8, apic_id: u32) -> bool {
     };
 
     // Fixed delivery, physical destination, active-high, edge-triggered.
+    let _guard = WINDOW.lock();
     write(entry, vector as u32 | (1 << 16));
     write(entry + 1, apic_id << 24);
     write(entry, vector as u32);
@@ -121,6 +135,7 @@ pub fn route_masked(gsi: u32, vector: u8, apic_id: u32) -> bool {
     // line that stays asserted until the driver reads the device's ISR, so an
     // entry unmasked after the assertion must re-evaluate the current level
     // rather than wait for a new edge.
+    let _guard = WINDOW.lock();
     write(entry, vector as u32 | (1 << 16) | (1 << 15));
     write(entry + 1, apic_id << 24);
 
@@ -133,6 +148,7 @@ pub fn unmask(gsi: u32) {
     let Some(entry) = entry_for(gsi) else {
         return;
     };
+    let _guard = WINDOW.lock();
     let low = read(entry);
     write(entry, low & !(1 << 16));
 }
@@ -142,6 +158,7 @@ pub fn mask(gsi: u32) {
     let Some(entry) = entry_for(gsi) else {
         return;
     };
+    let _guard = WINDOW.lock();
     let low = read(entry);
     write(entry, low | (1 << 16));
 }

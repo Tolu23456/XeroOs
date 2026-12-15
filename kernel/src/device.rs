@@ -10,13 +10,54 @@
 //! device can be mapped at different addresses in different domains, and a
 //! driver chooses where inside its own address space the BAR appears.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 
-use crate::cap::{MemoryObject, EBADF};
+use crate::cap::{MemoryObject, Revocation, EACCES, EBADF};
 use crate::user::EINVAL;
 use crate::irq::IrqLine;
 use crate::pci::{Bar, Device};
 use crate::sync::SpinLock;
+
+/// Live grants, held weakly.
+///
+/// Revoking a memory capability must be able to find the DMA windows that
+/// lineage authorized. The grant owns its `DmaDomain`, so the registry gives
+/// revocation a way to reach every attached domain without keeping a grant (or
+/// its device) alive.
+static GRANTS: SpinLock<Vec<Weak<DeviceGrant>>> = SpinLock::new(Vec::new());
+
+fn register(grant: &Arc<DeviceGrant>) {
+    let mut grants = GRANTS.lock();
+    // Best-effort: a grant that cannot be recorded still works, but memory
+    // revocation would not be able to reach its windows. The device count is
+    // small, and a `Vec` of weak references is capped by the PCI scan.
+    if grants.try_reserve(1).is_err() {
+        return;
+    }
+    grants.push(Arc::downgrade(grant));
+}
+
+/// Remove every DMA window whose authorizing memory capability was revoked.
+///
+/// Called from `Cap::revoke` after the lineage is marked, so a device cannot
+/// keep reaching frames whose CPU authority the caller just withdrew. Returns
+/// the number of pages removed.
+pub fn prune_revoked_dma() -> usize {
+    let mut removed = 0;
+    let mut grants = GRANTS.lock();
+    grants.retain(|grant| grant.strong_count() != 0);
+    for grant in grants.iter() {
+        let Some(grant) = grant.upgrade() else {
+            continue;
+        };
+        let mut dma = grant.dma.lock();
+        if let Some(domain) = dma.as_mut() {
+            removed += domain.prune_revoked();
+        }
+    }
+    removed
+}
 
 /// One PCI function a driver may own.
 pub struct DeviceGrant {
@@ -66,7 +107,7 @@ impl DeviceGrant {
         if device.vendor != 0 && device.address != 0 {
             crate::pci::set_enabled(device.address, dma.is_some());
         }
-        Arc::new(Self {
+        let grant = Arc::new(Self {
             address: device.address,
             vendor: device.vendor,
             id: device.id,
@@ -77,7 +118,9 @@ impl DeviceGrant {
             irq,
             dma: SpinLock::new(dma),
             synthetic: false,
-        })
+        });
+        register(&grant);
+        grant
     }
 
     /// The grantable memory BAR at `index`, if there is one.
@@ -132,7 +175,7 @@ impl DeviceGrant {
         let dma = dma_scope
             .and_then(crate::iommu::test_scope)
             .and_then(|(bus, devfn)| crate::iommu::DmaDomain::attach(bus, devfn));
-        Arc::new(Self {
+        let grant = Arc::new(Self {
             address: 0,
             vendor: 0,
             id: 0,
@@ -143,7 +186,9 @@ impl DeviceGrant {
             irq,
             dma: SpinLock::new(dma),
             synthetic: true,
-        })
+        });
+        register(&grant);
+        grant
     }
 
     /// The interrupt line this grant owns, if discovery routed one.
@@ -161,17 +206,30 @@ impl DeviceGrant {
         offset: usize,
         pages: usize,
         writable: bool,
+        lineage: Option<Arc<Revocation>>,
     ) -> Result<usize, u64> {
         match self.dma.lock().as_mut() {
-            Some(domain) => domain.map(object, offset, pages, writable),
+            Some(domain) => domain.map(object, offset, pages, writable, lineage),
             None => Err(EBADF),
         }
     }
 
     /// Remove a mapping previously returned by `dma_map`.
-    pub fn dma_unmap(&self, iova: usize, pages: usize) -> Result<(), u64> {
+    ///
+    /// `writable_authority` says whether the caller's device handle carries
+    /// `WRITE`; without it an unmapper cannot withdraw a writable window that
+    /// another holder installed.
+    pub fn dma_unmap(
+        &self,
+        iova: usize,
+        pages: usize,
+        writable_authority: bool,
+    ) -> Result<(), u64> {
         match self.dma.lock().as_mut() {
             Some(domain) => {
+                if !writable_authority && domain.mapping_writable(iova, pages) == Some(true) {
+                    return Err(EACCES);
+                }
                 if domain.unmap(iova, pages) {
                     Ok(())
                 } else {
