@@ -111,6 +111,11 @@ again, and asserts `fs-durable: ok (snapshot, restart)`. The host then boots the
 same disk image a second time; that boot recovers the committed generation,
 re-reads the file, proves an unlinked name stays gone, recommits a higher
 generation, and asserts `fs-reboot: ok (durable tree survived a reboot)`.
+The host then corrupts a byte in the newest generation's spare record and boots
+a third time; the data checksum rejects that image, recovery falls back to the
+previous generation, and the supervisor re-reads the file and recommits into the
+stale slot. A recovery that ignored the checksum would have accepted the newer
+sequence, so the test fails on the sequence rather than on a decode error.
 See [ADR-0064](adr/0064-durable-block-filesystem.md).
 
 Deferred beyond the milestone: a unified per-domain view of several mounted

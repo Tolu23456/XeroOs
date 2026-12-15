@@ -144,6 +144,26 @@ test: build
 		grep -q "$$probe" $(BUILD)/serial.reboot.log || { echo "FAIL: reboot missing '$$probe'"; exit 1; }; \
 	done
 	@grep -q "hello from virtio console" $(BUILD)/vc0.log || { echo "FAIL: reboot console chardev did not receive output"; exit 1; }
+	@echo "torn: corrupt the newest snapshot's spare record and boot again"
+	@recovered=$$(grep -o "fs-durable: recovered seq=[0-9]*" $(BUILD)/serial.reboot.log | head -n 1 | cut -d= -f2); \
+	 if [ -z "$$recovered" ]; then echo "FAIL: reboot log has no recovered generation"; exit 1; fi; \
+	 newest=$$((recovered + 1)); \
+	 slot=$$((newest % 2)); \
+	 if [ "$$slot" -eq 0 ]; then base=16; else base=304; fi; \
+	 echo "$$recovered $$newest" > $(BUILD)/torn.expect; \
+	 echo "torn: generation $$newest in slot $$slot"; \
+	 printf 'TORN-SLOT-DATA' | dd of=$(DISK) bs=512 seek=$$((base + 280)) conv=notrunc 2>/dev/null
+	@rm -f $(BUILD)/serial.torn.log $(BUILD)/vc0.log $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
+	@mkfifo $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
+	@set -eu; peer_pid=; cleanup() { if [ -n "$$peer_pid" ]; then kill "$$peer_pid" 2>/dev/null || true; wait "$$peer_pid" 2>/dev/null || true; fi; rm -f $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out; }; trap cleanup EXIT INT TERM; \
+		sh $(CONSOLE_PEER) $(CONSOLE_PIPE).out $(CONSOLE_PIPE).in - $(BUILD)/vc0.log & peer_pid=$$!; \
+		timeout 30 $(QEMU) $(QEMUFLAGS) -accel $(ACCEL) $(CPUFLAG) $(LOADFLAGS) -serial file:$(BUILD)/serial.torn.log -kernel $(BOOT_ELF) || true
+	@cat $(BUILD)/serial.torn.log
+	@read recovered newest < $(BUILD)/torn.expect; \
+	 for probe in "xero: alive" "fs-durable: recovered seq=$$recovered" "fs-reboot: recommitted seq=$$newest" "fs-reboot: ok (durable tree survived a reboot)"; do \
+		grep -q "$$probe" $(BUILD)/serial.torn.log || { echo "FAIL: torn boot missing '$$probe'"; exit 1; }; \
+	done
+	@grep -q "hello from virtio console" $(BUILD)/vc0.log || { echo "FAIL: torn boot console chardev did not receive output"; exit 1; }
 	@echo "PASS: xero booted (memory, interrupts, threads, SMP, and benchmark ok)"
 
 clean:

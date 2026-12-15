@@ -133,6 +133,14 @@ and prints `fs-reboot: ok (durable tree survived a reboot)`. A first boot on a
 fresh disk cannot produce the recovery marker, and the second boot cannot reach
 the supervisor without a valid snapshot, so the pair proves both directions.
 
+Finally the host corrupts a byte in the newest generation's spare record and
+boots a third time. The data checksum rejects that image, recovery falls back to
+the previous generation, and the server reports the older sequence; the
+supervisor re-reads the file, recommits into the now-stale slot, and prints
+`fs-reboot: ok` again. The corrupted record is empty in a valid image, so a
+recovery that ignored the checksum would accept the newer generation: the test
+fails on the sequence, not on a decode error.
+
 ## Limits
 
 - Two durable-capable slots, one outstanding request per slot, 16 sectors per

@@ -1040,7 +1040,10 @@ restart, stale epoch, revocation, in-flight close, mkdir/rmdir, and 40
 create/write/unlink cycles over a six-node seed. `make test` then boots the
 same disk image again; the recovery boot reads the committed file back, proves
 an unlinked name stays gone, recommits a higher generation, and asserts
-`fs-reboot: ok (durable tree survived a reboot)`.
+`fs-reboot: ok (durable tree survived a reboot)`. A third boot runs after the
+host corrupts the newest generation's spare record: the data checksum rejects
+it, recovery falls back to the previous generation, and the supervisor re-reads
+and recommits.
 
 `SYS_MMAP` (39) maps a file's bytes as a private, non-executable copy: `rdi` is
 the file handle and must carry `READ`, `rsi` is a page-aligned hint or 0,
