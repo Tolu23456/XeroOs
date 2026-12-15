@@ -335,8 +335,11 @@ count. If a client loses the reply, it retries the same request ID, not a new
 write. A volatile tmpfs server cannot promise recovery of committed bytes over
 a process crash; after restart the epoch changes and the client receives
 `ESTALE`/`EIO` and must reopen or recover from its source. A block-backed server
-must journal the commit before acknowledging `SYNC`; recovery replays or rolls
-back the whole operation.
+must commit before acknowledging `SYNC`; the durable server writes the whole
+snapshot to an inactive slot, flushes, publishes a new superblock with the
+generation and checksums, and flushes again. Recovery takes the newest valid
+superblock, so a crash leaves the previous generation current and a torn image
+is rejected rather than replayed.
 
 The supervisor restarts the server with a new epoch and rebinds a fresh mount
 capability only after storage recovery. Existing namespace entries are not
@@ -351,8 +354,11 @@ policy: 16 children per directory, 16 KiB per file, 128 KiB aggregate data,
 512 nodes across the mount, 128 nodes per job, and 4032-byte current kernel
 proxy I/O chunks. Those are implementation limits, not wire-format
 permissions; a server may negotiate larger ring transfers while
-retaining a job budget. A block-backed backend is later work and must provide a
-journaled commit point, recovery, and `SYNC` durability semantics.
+retaining a job budget. The durable backend is implemented by
+[ADR-0064](../adr/0064-durable-block-filesystem.md): a ring-3 block driver owns
+the device, each durable mount registers a two-page window, and a
+double-buffered snapshot with generation and checksums provides the commit
+point and recovery.
 
 The native xero package store is an important mount. An `xpm` bundle is verified
 before import; its manifest and content-addressed files are installed as
@@ -428,10 +434,12 @@ Phase C operations `SYS_RENAME` 31, `SYS_STAT` 32, `SYS_ENUMERATE` 33, and
   `LOOKUP`. The tmpfs has no generation counter, so a concurrent mutation is
   observed by re-reading rather than invalidating a cursor.
 - **`SYNC`:** implemented as `SYS_SYNC` 34. Takes a `Dir` or `File` handle and
-  a durability level (`0..=2`). Both the volatile tmpfs and the in-memory
-  server return committed sequence `0`; a durable backend must return its
-  commit sequence and require `CONTROL` on a mount handle when that handle
-  type exists.
+  a durability level (`0..=2`). A volatile mount returns committed sequence
+  `0`. A durable mount writes a snapshot to the block device for levels 1 and
+  2, flushes it, publishes a new superblock, flushes again, and returns the new
+  generation. Level 0 returns the current generation without writing. See
+  ADR-0064 for the layout and recovery rules. Requiring `CONTROL` on a mount
+  handle remains open because that handle type does not exist.
 - **Server bootstrap/mount:** implemented as `SYS_FS_MOUNT` 35 and
   `SYS_FS_ATTACH` 36 (ADR-0053, ADR-0058). A boot-issued `FsManager` held only
   by `init` gates mount creation; the kernel checks mount epochs, publishes a
@@ -440,9 +448,10 @@ Phase C operations `SYS_RENAME` 31, `SYS_STAT` 32, `SYS_ENUMERATE` 33, and
   server is a new epoch, and an old proxy returns `ESTALE`. Delivering reduced
   server-side rights uses a kernel-internal attenuated-transfer helper, so the
   server cannot re-grant a mount. File `mmap` remains separate.
-- **File bulk mapping:** no current syscall maps a file range into a client.
-  The shared-memory rings described here are explicit I/O bulk transport, not
-  file `mmap`; file-backed mappings remain an open M9 item.
+- **File bulk mapping:** `SYS_MMAP` 39 now maps a file range as a private copy
+  in fresh frames (ADR-0062), using `READ_AT` on a proxy file (ADR-0063). The
+  shared-memory rings described here remain explicit I/O bulk transport, not
+  `MAP_SHARED` or writeback.
 - **Ring ownership for a kernel proxy:** ADR-0053 selects two 9-page one-way
   `MemoryObject`s: a kernel-proxy-produced request ring and a server-produced
   reply ring. Each producer has write access and the consumer has read-only
@@ -452,8 +461,9 @@ Phase C operations `SYS_RENAME` 31, `SYS_STAT` 32, `SYS_ENUMERATE` 33, and
   buffer; this document does not claim application-to-server zero-copy or file
   `mmap`.
 - **Atomic transaction/recovery:** no current syscall exposes a transaction or
-  journal. Atomic rename and block recovery are server protocol guarantees and
-  need no user-visible transaction syscall for the initial slice.
+  journal. Atomic rename and snapshot recovery are server protocol guarantees
+  and need no user-visible transaction syscall. The durable server's `SYNC`
+  commit point is described in ADR-0064.
 
 Numbers 31–34 are now implemented for the kernel tmpfs and the server-backed
 proxy. ADR-0053 assigns 35–36 for mount/attach, and ADR-0058 implements them.

@@ -54,6 +54,7 @@ fn main() {
     // finished ELFs so `include_bytes!` can embed them; it never invokes cargo.
     let rust_hello = copy_user_elf(&manifest, &out, "XERO_RUST_HELLO_ELF", "rust_hello.elf");
     let posixprobe = copy_user_elf(&manifest, &out, "XERO_POSIXPROBE_ELF", "posixprobe.elf");
+    copy_user_elf(&manifest, &out, "XERO_BLKDRIVER_ELF", "blkdriver.elf");
     let xsh = copy_user_elf(&manifest, &out, "XERO_XSH_ELF", "xsh.elf");
     // The shell embeds the child ELF into the tmpfs; sys.rs includes this copy.
     copy_user_elf(&manifest, &out, "XERO_XSH_CHILD_ELF", "xsh_child.elf");
@@ -74,7 +75,6 @@ fn main() {
         "dma",
         "edu",
         "virtio_console",
-        "virtio_block",
         "jobs",
         "files",
         "elfprobe",
@@ -200,7 +200,6 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/dma.S");
     println!("cargo:rerun-if-changed=../user/edu.S");
     println!("cargo:rerun-if-changed=../user/virtio_console.S");
-    println!("cargo:rerun-if-changed=../user/virtio_block.S");
     println!("cargo:rerun-if-changed=../user/bomb.S");
     println!("cargo:rerun-if-changed=../user/exit.S");
     println!("cargo:rerun-if-changed=../user/spawnin_child.S");

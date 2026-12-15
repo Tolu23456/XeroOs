@@ -74,7 +74,8 @@ Phase C fills in the metadata operations: `SYS_RENAME` 31, `SYS_STAT` 32,
 parents share a mount, replaces a destination file under both directory locks,
 and refuses directories and cross-mount moves with `EXDEV`; stat returns a fixed
 32-byte record; enumerate returns 48-byte records from a caller-held cursor; and
-sync reports committed sequence 0 for the volatile tmpfs and server.
+sync reports committed sequence 0 for the volatile tmpfs and server, or the new
+snapshot generation for a durable mount.
 `SYS_CREATE` 29 and `SYS_UNLINK` 30 also read a mode word from `r10`: bit 0
 creates an empty directory or removes one, any other bit is `EINVAL`, and a
 non-empty directory is refused. Because a writable subtree can now nest, the
@@ -94,10 +95,24 @@ six-node seed.
 See [ADR-0053](adr/0053-mount-attach-abi.md), ADR-0058, ADR-0061, and
 [ADR-0062](adr/0062-private-file-mapping-and-flat-spawn.md).
 
+Durable storage is now served over the virtio block function. A ring-3 driver
+owns the device and keeps the boot DMA proof, while each durable-capable mount
+registers a two-page window through a private request/reply endpoint pair. The
+driver installs the window in the device's VT-d domain, so sectors move between
+the server and the device without a copy in the driver. `SYS_SYNC` on a durable
+mount writes the tree to the inactive half of a double-buffered snapshot,
+flushes, publishes a new superblock with a generation and both header and data
+checksums, flushes again, and returns that generation; a volatile mount still
+returns 0. Recovery picks the newest superblock whose slot still checks out, so
+a crash before the commit point leaves the previous generation current and a
+torn image is rejected. The supervisor writes `tmp/durable`, syncs it, restarts
+mount A, reattaches, reads the file back from the recovered snapshot, syncs
+again, and asserts `fs-durable: ok (snapshot, restart)`.
+See [ADR-0064](adr/0064-durable-block-filesystem.md).
+
 Deferred beyond the milestone: a unified per-domain view of several mounted
-subtrees, server-backed `mmap` with a read-at wire operation, shared or
-writable-through mappings, and a block-backed backend that gives `SYS_SYNC`
-real commit semantics instead of 0.
+subtrees, shared or writable-through mappings, and background writeback or a
+log-structured commit.
 
 M8 is complete: device vectors `0x50..=0x5F` route through an `IrqLine`
 capability, `SYS_IRQ_WAIT` blocks a driver on the line with deadline semantics,

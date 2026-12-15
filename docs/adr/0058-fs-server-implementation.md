@@ -7,7 +7,9 @@
   [ADR-0061](0061-phase-c-filesystem-syscalls.md)
 - **Context:** M9 filesystem, ADR-0050, ADR-0053, version 2 of
   [`../rpc/fs.md`](../rpc/fs.md)
-- **Leaves open:** file `mmap` and block-backed storage
+- **Leaves open here:** file `mmap` (added by ADR-0062/ADR-0063) and
+  block-backed storage (added by
+  [ADR-0064](0064-durable-block-filesystem.md))
 
 ## Problem
 

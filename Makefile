@@ -13,12 +13,14 @@ DISK       := $(BUILD)/disk.img
 USER_TARGET := user/target/x86_64-xero-user/debug
 USER_ELFS   := $(BUILD)/rust_hello.elf $(BUILD)/xsh.elf $(BUILD)/xsh_child.elf \
 	$(BUILD)/fsserver.elf $(BUILD)/fssupervisor.elf $(BUILD)/fsclient.elf \
-	$(BUILD)/fsthreadbomb.elf $(BUILD)/fsreader.elf $(BUILD)/posixprobe.elf
+	$(BUILD)/fsthreadbomb.elf $(BUILD)/fsreader.elf $(BUILD)/posixprobe.elf \
+	$(BUILD)/blkdriver.elf
 USER_STAMP  := $(BUILD)/user.stamp
 USER_SOURCES := user/Cargo.toml user/Cargo.lock user/.cargo/config.toml \
 	x86_64-xero-user.json user/libxero/Cargo.toml user/libxero/src/lib.rs \
 	user/libxero/src/posix.rs \
 	user/rust_hello/Cargo.toml user/rust_hello/src/main.rs \
+	user/blkdriver/Cargo.toml user/blkdriver/src/main.rs \
 	user/xsh/Cargo.toml user/xsh/src/main.rs \
 	user/xsh_child/Cargo.toml user/xsh_child/src/main.rs \
 	user/posixprobe/Cargo.toml user/posixprobe/src/main.rs \
@@ -48,10 +50,10 @@ CONSOLE_PEER := scripts/virtio-console-peer.sh
 QEMUFLAGS += -chardev pipe,id=vc0,path=$(CONSOLE_PIPE)
 QEMUFLAGS += -device virtio-serial-pci,disable-legacy=on,iommu_platform=on
 QEMUFLAGS += -device virtconsole,chardev=vc0
-# A modern virtio block function with a small raw disk. Sector 0 holds a
-# signature the kernel monitor requires from a device read, and sector 1 is
-# written, flushed, and read back; the boot test greps the image afterwards.
-# The disk is four sectors so the write is in range.
+# A modern virtio block function with a raw disk. Sector 0 holds a signature
+# the kernel monitor requires from a device read, and sector 1 is written,
+# flushed, and read back; the boot test greps the image afterwards. Sectors
+# 8..592 hold the durable filesystem's two superblocks and two image slots.
 QEMUFLAGS += -drive file=$(DISK),if=none,id=blk0,format=raw
 QEMUFLAGS += -device virtio-blk-pci,disable-legacy=on,iommu_platform=on,drive=blk0
 # The 32-bit stub is the multiboot kernel; the flat 64-bit image is placed at
@@ -70,7 +72,7 @@ user: $(USER_STAMP)
 $(USER_STAMP): $(USER_SOURCES)
 	cd user && cargo build --offline
 	@mkdir -p $(BUILD)
-	@for elf in rust_hello xsh xsh_child fsserver fssupervisor fsclient fsthreadbomb fsreader posixprobe; do \
+	@for elf in rust_hello xsh xsh_child fsserver fssupervisor fsclient fsthreadbomb fsreader posixprobe blkdriver; do \
 		objcopy --strip-debug $(USER_TARGET)/$$elf $(BUILD)/$$elf.elf || exit 1; \
 	done
 	@touch $@
@@ -84,6 +86,7 @@ kernel: $(USER_ELFS)
 	XERO_RUST_HELLO_ELF=$(abspath $(BUILD)/rust_hello.elf) \
 	XERO_XSH_ELF=$(abspath $(BUILD)/xsh.elf) \
 	XERO_XSH_CHILD_ELF=$(abspath $(BUILD)/xsh_child.elf) \
+	XERO_BLKDRIVER_ELF=$(abspath $(BUILD)/blkdriver.elf) \
 	cargo build
 
 payload: $(PAYLOAD)
@@ -98,7 +101,7 @@ $(PAYLOAD): kernel
 $(DISK):
 	@mkdir -p $(BUILD)
 	@printf 'XERO-BLK-SECTOR0' > $@
-	@truncate -s 4096 $@
+	@truncate -s 1048576 $@
 
 $(BOOT_OBJ): boot/boot32.S boot/boot32.ld
 	@mkdir -p $(BUILD)
@@ -118,16 +121,18 @@ test: build
 	@rm -f serial.log $(BUILD)/vc0.log $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
 	@mkfifo $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
 	@printf 'XERO-BLK-SECTOR0' > $(DISK)
-	@truncate -s 4096 $(DISK)
+	@truncate -s 1048576 $(DISK)
 	@set -eu; peer_pid=; cleanup() { if [ -n "$$peer_pid" ]; then kill "$$peer_pid" 2>/dev/null || true; wait "$$peer_pid" 2>/dev/null || true; fi; rm -f $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out; }; trap cleanup EXIT INT TERM; \
 		sh $(CONSOLE_PEER) $(CONSOLE_PIPE).out $(CONSOLE_PIPE).in - $(BUILD)/vc0.log & peer_pid=$$!; \
 		timeout 30 $(QEMU) $(QEMUFLAGS) -accel $(ACCEL) $(CPUFLAG) $(LOADFLAGS) -serial file:serial.log -kernel $(BOOT_ELF) || true
 	@cat serial.log
-	@for probe in "xero: alive" "kernel base     :" "running at      :" "identity map    : dropped" "hardening       :" "frames : ok" "paging : ok" "split  : ok" "range  : ok" "heap   : ok" "quota  : ok" "domain : ok" "handles: ok" "process: ok" "memobj : ok (zero-copy)" "names  : ok" "userptr: ok" "idt    : ok" "syscall: ok (fast path benchmark)" "caps   : ok (attenuation and revocation)" "fsproxy: ok (lineage, revoke" "mmio   : ok" "ring3  : ok" "teardown: ok" "userfault: ok" "nx     : ok" "init   : ok" "hello from ring 3" "user-pointer checks passed" "endpoint handle ok" "xero: namespace ok" "xero: supervisor ok" "ipc    : ok (queue, attenuated transfer)" "ipc    : ok (client -> server)" "ipc    : ok (blocking)" "acpi            :" "ioapic          :" "pci             : ok" "pci virtio      : ok" "iommu           : ok" "iommu dma       : ok" "dev             : ok" "dma    : ok (slpt, refusal, revoke)" "edu    : ok (bus-master isolation)" "virtio : ok (console tx+rx)" "virtio : ok (block transfer)" "irq    : ok (vector routed)" "jobs   : ok (fork bomb killed" "cpu-share: ok (" "thread-floor: ok (" "files  : ok (tmpfs, containment, read-only)" "fs-read-txn     : ok (shared cursor rollback serialized)" "fs              : ok" "signals: ok (handler, page repair, sigreturn)" "signals-eintr: ok (blocked wait interrupted)" "signals-async: ok (post, delivery, mask)" "signals-altstack: ok (onstack, nesting, clear)" "fs-mount: refusals ok" "fs-phasec: ok (rename, stat, enumerate, sync)" "fs-phasec: proxy ok (rename, stat, enumerate, sync)" "fs-mount: created mount=A epoch=1" "fs-mount: attached client=A" "fs-mount: multi-attach ok" "fs-mmap: ok (server-backed private copy)" "fs-mount: read-write ok" "fs-mount: close-reclaimed" "fs-rpc: big-io ok" "fs-rpc: ok (protocol v2, rings, credit)" "fs-mount: restart epoch=2" "fs-mount: stale=ESTALE" "fs-mount: revoke=EACCES" "fs-mount: mount-b-isolated" "fs-mount: concurrent-attach ok" "fs-mount: forged-widened=EACCES" "fs-mount: in-flight-killed" "fsproxy: stale reply drained" "thread-reserve: ok (service started at user ceiling)" "elf    : ok (entry, w^x, bad header)" "hello from ELF" "fds    : ok (child reads, parent sees write)" "exec   : ok (image replaced, handles kept)" "xero: exec ok" "rust   : ok (libxero, static ELF)" "posix  : ok (fd table, paths, metadata)" "xero: rust userland ok" "xero: shell argv ok" "xero: shell ok" "xsh: run: isolated job" "xsh-child: argc=3 argv: child alpha beta" "shell  : ok (argv, exec child)" "xero: ipc server received" "xero: ipc capability transferred" "xero: ipc capability moved" "xero: shared memory ok" "xero: channel ok (4 records)" "xero: ipc timeout ok" "reap   : ok" "timer  : ok" "smp    : ok" "threads: ok" "apwork : ok" "preempt: ok" "bench  :"; do \
+	@for probe in "xero: alive" "kernel base     :" "running at      :" "identity map    : dropped" "hardening       :" "frames : ok" "paging : ok" "split  : ok" "range  : ok" "heap   : ok" "quota  : ok" "domain : ok" "handles: ok" "process: ok" "memobj : ok (zero-copy)" "names  : ok" "userptr: ok" "idt    : ok" "syscall: ok (fast path benchmark)" "caps   : ok (attenuation and revocation)" "fsproxy: ok (lineage, revoke" "mmio   : ok" "ring3  : ok" "teardown: ok" "userfault: ok" "nx     : ok" "init   : ok" "hello from ring 3" "user-pointer checks passed" "endpoint handle ok" "xero: namespace ok" "xero: supervisor ok" "ipc    : ok (queue, attenuated transfer)" "ipc    : ok (client -> server)" "ipc    : ok (blocking)" "acpi            :" "ioapic          :" "pci             : ok" "pci virtio      : ok" "iommu           : ok" "iommu dma       : ok" "dev             : ok" "dma    : ok (slpt, refusal, revoke)" "edu    : ok (bus-master isolation)" "virtio : ok (console tx+rx)" "virtio : ok (block transfer)" "irq    : ok (vector routed)" "jobs   : ok (fork bomb killed" "cpu-share: ok (" "thread-floor: ok (" "files  : ok (tmpfs, containment, read-only)" "fs-read-txn     : ok (shared cursor rollback serialized)" "fs              : ok" "signals: ok (handler, page repair, sigreturn)" "signals-eintr: ok (blocked wait interrupted)" "signals-async: ok (post, delivery, mask)" "signals-altstack: ok (onstack, nesting, clear)" "fs-mount: refusals ok" "fs-phasec: ok (rename, stat, enumerate, sync)" "fs-phasec: proxy ok (rename, stat, enumerate, sync)" "fs-mount: created mount=A epoch=1" "fs-mount: attached client=A" "fs-mount: multi-attach ok" "fs-mmap: ok (server-backed private copy)" "fs-mount: read-write ok" "fs-mount: close-reclaimed" "fs-rpc: big-io ok" "fs-rpc: ok (protocol v2, rings, credit)" "fs-durable: ok (snapshot, restart)" "fs-mount: restart epoch=2" "fs-mount: stale=ESTALE" "fs-mount: revoke=EACCES" "fs-mount: mount-b-isolated" "fs-mount: concurrent-attach ok" "fs-mount: forged-widened=EACCES" "fs-mount: in-flight-killed" "fsproxy: stale reply drained" "thread-reserve: ok (service started at user ceiling)" "elf    : ok (entry, w^x, bad header)" "hello from ELF" "fds    : ok (child reads, parent sees write)" "exec   : ok (image replaced, handles kept)" "xero: exec ok" "rust   : ok (libxero, static ELF)" "posix  : ok (fd table, paths, metadata)" "xero: rust userland ok" "xero: shell argv ok" "xero: shell ok" "xsh: run: isolated job" "xsh-child: argc=3 argv: child alpha beta" "shell  : ok (argv, exec child)" "xero: ipc server received" "xero: ipc capability transferred" "xero: ipc capability moved" "xero: shared memory ok" "xero: channel ok (4 records)" "xero: ipc timeout ok" "reap   : ok" "timer  : ok" "smp    : ok" "threads: ok" "apwork : ok" "preempt: ok" "bench  :"; do \
 		grep -q "$$probe" serial.log || { echo "FAIL: missing '$$probe'"; exit 1; }; \
 	done
 	@if [ -f $(BUILD)/vc0.log ]; then grep -q "hello from virtio console" $(BUILD)/vc0.log || { echo "FAIL: console chardev did not receive output"; exit 1; }; else echo "FAIL: console chardev log missing"; exit 1; fi
 	@dd if=$(DISK) bs=512 skip=1 count=1 2>/dev/null | grep -q "XERO-BLK-WRITE1" || { echo "FAIL: block write did not reach the disk image"; exit 1; }
+	@dd if=$(DISK) bs=512 skip=8 count=1 2>/dev/null | grep -aq "XEROSB01" || { echo "FAIL: durable superblock missing from disk image"; exit 1; }
+	@dd if=$(DISK) bs=512 skip=16 count=288 2>/dev/null | grep -aq "durable across restart" || { echo "FAIL: durable snapshot missing from disk image"; exit 1; }
 	@echo "PASS: xero booted (memory, interrupts, threads, SMP, and benchmark ok)"
 
 clean:

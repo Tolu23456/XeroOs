@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "blkdriver"
+version = "0.0.1"
+dependencies = [
+ "libxero",
+]
+
+[[package]]
 name = "fsserver"
 version = "0.0.1"
 dependencies = [

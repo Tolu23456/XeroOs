@@ -382,7 +382,13 @@ that read user pages from ring 0 run before hardening for exactly this reason.
   header/data/status descriptor chains. The test disk's sector zero carries
   `XERO-BLK-SECTOR0`, which is not in the user image; the monitor requires it in
   a proof slot, and the host greps sector 1 after QEMU exits, so both DMA
-  directions and a real translated device write are proven.
+  directions and a real translated device write are proven. The driver does not
+  exit after the proof: it publishes a stage word and serves bounded read,
+  write, and flush requests from the filesystem servers. Each durable mount
+  registers a two-page window that the driver installs in the device's VT-d
+  domain, so sector bytes move between the server's mapping and the device
+  without a driver copy. Only this process holds the device grant. See
+  ADR-0064.
 
 - **Interrupt-driven virtio:** device vectors route through the I/O APIC with
   the level bit set. The dispatcher masks after EOI and wakes every waiter; each
@@ -1015,7 +1021,8 @@ moves only files, and replaces a destination file under both directory locks;
 `SYS_STAT` (32) writes a 32-byte `{size, is_dir, writable, children}` record;
 `SYS_ENUMERATE` (33) writes 48-byte records from a caller-held cursor;
 `SYS_SYNC` (34) validates a durability level and returns the backend's commit
-sequence, which is 0 for the volatile tmpfs and server. The server table is
+sequence: 0 for the volatile tmpfs and server, or the new snapshot generation
+for a durable mount. The server table is
 bounded but recycled: 32 nodes, 16 entries per directory, 4032-byte files, and
 16 open descriptions, with a node freed only after its name is gone and its last
 description closes, and directory tokens carrying a generation so a stale handle
@@ -1037,9 +1044,10 @@ The `files` and `fs-mmap` probes prove the contents, zero-fill,
 overlap/flag/alignment refusals, unmap, and that a private write does not reach
 the file. See ADR-0062 and ADR-0063.
 
-Still open past M10: `MAP_SHARED`/writeback and a block-backed backend with real
-sync semantics. See `kernel/src/fsproxy.rs`, ADR-0053, ADR-0058, ADR-0061,
-ADR-0062, and ADR-0063.
+Still open past M10: `MAP_SHARED`/writeback and background or log-structured
+commit for the durable backend. See `kernel/src/fsproxy.rs`, ADR-0053, ADR-0058,
+ADR-0061, ADR-0062, ADR-0063, and
+[ADR-0064](adr/0064-durable-block-filesystem.md).
 
 ## Efficiency targets
 

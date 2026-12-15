@@ -12,7 +12,10 @@
 #![no_std]
 #![no_main]
 
-use libxero::{close, exit, map, println, recv, send, unmap, BootInfo};
+use libxero::{
+    attenuate, close, exit, map, memory_create, println, recv, rights, send, send_cap, unmap,
+    BootInfo,
+};
 
 /// First request-ring mapping. Read-only to this process. Attachment `n` maps
 /// its request ring at `REQ_BASE + n * RING_STRIDE`.
@@ -93,6 +96,50 @@ const ENOMEM: i32 = -5;
 const ENOENT: i32 = -7;
 const EEXIST: i32 = -8;
 const ESTALE: i32 = -9;
+/// Backend failure. The kernel maps an unknown wire status to `EIO`.
+const EIO: i32 = -11;
+
+/// Durable image layout on the block device. Sector 0 keeps the host proof
+/// signature and sector 1 the driver's write proof; the filesystem starts at
+/// sector 8.
+///
+/// ```text
+/// sector 8        superblock A
+/// sector 9        superblock B
+/// sectors 16..304 image slot 0 (32 records x 9 sectors)
+/// sectors 304..592 image slot 1
+/// ```
+const DISK_SB_A: u64 = 8;
+const DISK_SLOT_A: u64 = 16;
+const DISK_SLOT_B: u64 = 304;
+/// One node record is exactly nine 512-byte sectors so a snapshot record is one
+/// device request through the two-page service window.
+const RECORD_BYTES: usize = 4608;
+const RECORD_SECTORS: u64 = 9;
+const WIN_BASE: usize = 0x3200_0000;
+const WIN_PAGES: usize = 2;
+const WIN_BYTES: usize = WIN_PAGES * 4096;
+const R_KIND: usize = 0;
+const R_FLAGS: usize = 1;
+const R_COUNT: usize = 3;
+const R_GENERATION: usize = 4;
+const R_LEN: usize = 8;
+const R_ENTRIES: usize = 16;
+const R_ENTRY_BYTES: usize = 2 + NAME_MAX;
+const R_DATA: usize = R_ENTRIES + MAX_ENTRIES * R_ENTRY_BYTES;
+const SB_BYTES: usize = 512;
+const SB_HEADER: usize = 40;
+const DISK_MAGIC: &[u8; 8] = b"XEROSB01";
+const DISK_VERSION: u32 = 1;
+
+/// Block-service protocol.
+const BLK_READ: u64 = 1;
+const BLK_WRITE: u64 = 2;
+const BLK_REGISTER: u64 = 3;
+const BLK_FLUSH: u64 = 4;
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -153,6 +200,23 @@ const EMPTY_DESC: Desc = Desc {
 static mut TREE: [Node; MAX_NODES] = [EMPTY_NODE; MAX_NODES];
 static mut DESCS: [Desc; MAX_DESCS] = [EMPTY_DESC; MAX_DESCS];
 
+/// One durable mount's sector-service channel.
+struct Disk {
+    request: u64,
+    reply: u64,
+    window: *mut u8,
+    seq: u64,
+    active: bool,
+}
+
+static mut DISK: Disk = Disk {
+    request: 0,
+    reply: 0,
+    window: core::ptr::null_mut(),
+    seq: 0,
+    active: false,
+};
+
 struct Server {
     epoch: u64,
     mount_id: u64,
@@ -167,6 +231,371 @@ unsafe fn tree() -> &'static mut [Node; MAX_NODES] {
 // SAFETY: as `tree`; there is exactly one server thread.
 unsafe fn descs() -> &'static mut [Desc; MAX_DESCS] {
     unsafe { &mut *core::ptr::addr_of_mut!(DESCS) }
+}
+
+// SAFETY: as `tree`; the disk state is only touched by this thread.
+unsafe fn disk() -> &'static mut Disk {
+    unsafe { &mut *core::ptr::addr_of_mut!(DISK) }
+}
+
+// SAFETY: the window is a two-page mapping this server owns for its lifetime.
+unsafe fn window() -> &'static mut [u8] {
+    let base = unsafe { disk() }.window;
+    unsafe { core::slice::from_raw_parts_mut(base, WIN_BYTES) }
+}
+
+fn reset_descs() {
+    // SAFETY: single server thread.
+    unsafe {
+        for desc in descs().iter_mut() {
+            *desc = EMPTY_DESC;
+        }
+    }
+}
+
+/// Send one sector request over the disk-service channel and wait for the
+/// matching reply. The driver echoes the sector, so a late reply to an earlier
+/// timed-out request cannot be mistaken for this one.
+fn disk_io(op: u64, sector: u64, count: u64) -> Option<()> {
+    // SAFETY: single server thread.
+    let disk = unsafe { disk() };
+    let (request, reply_endpoint) = (disk.request, disk.reply);
+    if request == 0 {
+        return None;
+    }
+    if send(request, [op, sector, count, 0], 5_000).is_err() {
+        println!("fs-durable: send failed op={} sector={}", op, sector);
+        return None;
+    }
+    let Ok(reply) = recv(reply_endpoint, 5_000) else {
+        println!("fs-durable: reply lost op={} sector={}", op, sector);
+        return None;
+    };
+    if reply.words[0] == 0 && reply.words[1] == sector {
+        Some(())
+    } else {
+        println!(
+            "fs-durable: io status={} got={} want={}",
+            reply.words[0] as i64, reply.words[1], sector
+        );
+        None
+    }
+}
+
+/// Register a two-page window with the block driver. The capability is
+/// attenuated to mapping and DMA use, then moved to the driver; this server
+/// keeps only the mapping.
+fn disk_open(boot: &BootInfo) -> bool {
+    let (Some(request), Some(reply_endpoint)) = (boot.handle(1), boot.handle(2)) else {
+        return false;
+    };
+    let memory = match memory_create(WIN_PAGES as u64) {
+        Ok(memory) => memory,
+        Err(code) => {
+            println!("fs-durable: memory refused {}", code);
+            return false;
+        }
+    };
+    if let Err(code) = map(memory, WIN_BASE as u64, true, false) {
+        println!("fs-durable: map refused {}", code);
+        return false;
+    }
+    let mask = rights::MAP | rights::READ | rights::WRITE | rights::GRANT;
+    let cap = match attenuate(memory, mask) {
+        Ok(cap) => cap,
+        Err(code) => {
+            println!("fs-durable: attenuate refused {}", code);
+            return false;
+        }
+    };
+    if let Err(code) = send_cap(request, cap, [BLK_REGISTER, WIN_PAGES as u64, 0, 0]) {
+        println!("fs-durable: register send refused {}", code);
+        return false;
+    }
+    match recv(reply_endpoint, 5_000) {
+        Ok(reply) if reply.words[0] == 0 => {
+            // SAFETY: single server thread.
+            let disk = unsafe { disk() };
+            disk.request = request;
+            disk.reply = reply_endpoint;
+            disk.window = WIN_BASE as *mut u8;
+            disk.active = true;
+            true
+        }
+        Ok(reply) => {
+            println!("fs-durable: register status={}", reply.words[0] as i64);
+            false
+        }
+        Err(code) => {
+            println!("fs-durable: register reply refused {}", code);
+            false
+        }
+    }
+}
+
+/// Read one superblock sector. Returns `(generation, image slot, checksum)`.
+fn load_superblock(sector: u64) -> Option<(u64, u32, u64)> {
+    disk_io(BLK_READ, sector, 1)?;
+    // SAFETY: the window is mapped and `disk_io` just filled it.
+    let bytes = unsafe { window() };
+    if &bytes[..8] != DISK_MAGIC {
+        return None;
+    }
+    let word32 = |at: usize| {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    };
+    let word64 = |at: usize| {
+        u64::from_le_bytes([
+            bytes[at],
+            bytes[at + 1],
+            bytes[at + 2],
+            bytes[at + 3],
+            bytes[at + 4],
+            bytes[at + 5],
+            bytes[at + 6],
+            bytes[at + 7],
+        ])
+    };
+    if word32(8) != DISK_VERSION
+        || word32(12) != (MAX_NODES as u32) * RECORD_SECTORS as u32
+        || word32(32) > 1
+        || word32(32) != (word64(16) & 1) as u32
+        || word64(16) == 0
+    {
+        return None;
+    }
+    // The header checksum covers the magic, version, image size, generation,
+    // slot, and data checksum. A torn metadata sector therefore cannot name a
+    // half-written slot with a plausible generation.
+    let mut hash = FNV_OFFSET;
+    for &byte in &bytes[..SB_HEADER] {
+        hash = (hash ^ byte as u64).wrapping_mul(FNV_PRIME);
+    }
+    if word64(40) != hash {
+        return None;
+    }
+    Some((word64(16), word32(32), word64(24)))
+}
+
+fn slot_start(slot: u32) -> u64 {
+    if slot == 0 {
+        DISK_SLOT_A
+    } else {
+        DISK_SLOT_B
+    }
+}
+
+fn checksum_slot(slot: u32) -> Option<u64> {
+    let base = slot_start(slot);
+    let mut hash = FNV_OFFSET;
+    for record in 0..MAX_NODES {
+        disk_io(
+            BLK_READ,
+            base + record as u64 * RECORD_SECTORS,
+            RECORD_SECTORS,
+        )?;
+        // SAFETY: the window is mapped and the request filled it.
+        let bytes = unsafe { window() };
+        for &byte in &bytes[..RECORD_BYTES] {
+            hash = (hash ^ byte as u64).wrapping_mul(FNV_PRIME);
+        }
+    }
+    Some(hash)
+}
+
+/// Decode one validated image slot back into the static tree.
+fn decode_slot(slot: u32) -> bool {
+    let base = slot_start(slot);
+    // SAFETY: single server thread.
+    let tree = unsafe { tree() };
+    for node in tree.iter_mut() {
+        *node = EMPTY_NODE;
+    }
+    for record in 0..MAX_NODES {
+        if disk_io(
+            BLK_READ,
+            base + record as u64 * RECORD_SECTORS,
+            RECORD_SECTORS,
+        )
+        .is_none()
+        {
+            return false;
+        }
+        // SAFETY: the window is mapped and the request filled it.
+        let bytes = unsafe { window() };
+        let kind = bytes[R_KIND];
+        let flags = bytes[R_FLAGS];
+        let count = bytes[R_COUNT] as usize;
+        let generation = u32::from_le_bytes([
+            bytes[R_GENERATION],
+            bytes[R_GENERATION + 1],
+            bytes[R_GENERATION + 2],
+            bytes[R_GENERATION + 3],
+        ]);
+        let len = u32::from_le_bytes([
+            bytes[R_LEN],
+            bytes[R_LEN + 1],
+            bytes[R_LEN + 2],
+            bytes[R_LEN + 3],
+        ]) as usize;
+        if kind > 2 || count > MAX_ENTRIES || len > MAX_DATA {
+            return false;
+        }
+        let mut node = EMPTY_NODE;
+        node.generation = generation;
+        if kind != 0 {
+            // Open descriptions do not survive a restart, so `refs` is reset
+            // instead of replayed; otherwise an unlinked node would leak.
+            node.is_dir = kind == 1;
+            node.writable = flags & 1 != 0;
+            node.named = flags & 2 != 0;
+            node.count = count;
+            node.len = len;
+            for index in 0..count {
+                let entry = &bytes[R_ENTRIES + index * R_ENTRY_BYTES..];
+                let child = entry[0] as usize;
+                let name_len = entry[1] as usize;
+                if child >= MAX_NODES || name_len > NAME_MAX {
+                    return false;
+                }
+                node.entries[index].node = child as u8;
+                node.entries[index].len = name_len as u8;
+                node.entries[index].name[..name_len]
+                    .copy_from_slice(&entry[2..2 + name_len]);
+            }
+            node.data[..len].copy_from_slice(&bytes[R_DATA..R_DATA + len]);
+        }
+        tree[record] = node;
+    }
+    reset_descs();
+    true
+}
+
+/// Load the newest valid snapshot. Returns its commit sequence.
+fn disk_recover() -> Option<u64> {
+    let mut candidates = [None; 2];
+    candidates[0] = load_superblock(DISK_SB_A);
+    candidates[1] = load_superblock(DISK_SB_A + 1);
+    let mut tried = [false; 2];
+    for _ in 0..2 {
+        let mut pick: Option<(usize, (u64, u32, u64))> = None;
+        for (index, candidate) in candidates.iter().enumerate() {
+            if tried[index] {
+                continue;
+            }
+            let Some(candidate) = candidate else {
+                continue;
+            };
+            if pick.as_ref().map_or(true, |(_, best)| candidate.0 > best.0) {
+                pick = Some((index, *candidate));
+            }
+        }
+        let Some((index, (generation, slot, checksum))) = pick else {
+            break;
+        };
+        tried[index] = true;
+        if checksum_slot(slot) == Some(checksum) && decode_slot(slot) {
+            // SAFETY: single server thread.
+            unsafe { disk() }.seq = generation;
+            return Some(generation);
+        }
+    }
+    None
+}
+
+/// Encode node `index` into a fixed-size image record.
+fn encode_node(tree: &[Node; MAX_NODES], index: usize, bytes: &mut [u8]) {
+    let record = &mut bytes[..RECORD_BYTES];
+    for byte in record.iter_mut() {
+        *byte = 0;
+    }
+    let node = &tree[index];
+    let kind = if node.is_dir {
+        1
+    } else if node.named || node.refs > 0 || node.len > 0 {
+        2
+    } else {
+        0
+    };
+    record[R_KIND] = kind;
+    record[R_GENERATION..R_GENERATION + 4].copy_from_slice(&node.generation.to_le_bytes());
+    if kind == 0 {
+        return;
+    }
+    record[R_FLAGS] = (node.writable as u8) | ((node.named as u8) << 1);
+    record[R_COUNT] = node.count as u8;
+    record[R_GENERATION..R_GENERATION + 4].copy_from_slice(&node.generation.to_le_bytes());
+    record[R_LEN..R_LEN + 4].copy_from_slice(&(node.len as u32).to_le_bytes());
+    for index in 0..node.count {
+        let entry = &node.entries[index];
+        let at = R_ENTRIES + index * R_ENTRY_BYTES;
+        record[at] = entry.node;
+        record[at + 1] = entry.len;
+        record[at + 2..at + 2 + entry.len as usize]
+            .copy_from_slice(&entry.name[..entry.len as usize]);
+    }
+    record[R_DATA..R_DATA + node.len].copy_from_slice(&node.data[..node.len]);
+}
+
+/// Write a full snapshot to the inactive slot, flush it, then publish a new
+/// superblock and flush that. A crash before the superblock write leaves the
+/// previous generation current; a torn image fails its checksum at recovery.
+fn disk_commit(tree: &[Node; MAX_NODES], level: u64) -> Option<u64> {
+    // SAFETY: single server thread.
+    let sequence = unsafe { disk() }.seq;
+    if level == 0 {
+        return Some(sequence);
+    }
+    let generation = sequence.wrapping_add(1);
+    let slot = (generation & 1) as u32;
+    let base = slot_start(slot);
+    let mut hash = FNV_OFFSET;
+    for index in 0..MAX_NODES {
+        // SAFETY: the window is mapped and this thread is the only writer.
+        let bytes = unsafe { window() };
+        encode_node(tree, index, bytes);
+        for &byte in &bytes[..RECORD_BYTES] {
+            hash = (hash ^ byte as u64).wrapping_mul(FNV_PRIME);
+        }
+        disk_io(
+            BLK_WRITE,
+            base + index as u64 * RECORD_SECTORS,
+            RECORD_SECTORS,
+        )?;
+    }
+    disk_io(BLK_FLUSH, 0, 0)?;
+
+    let mut superblock = [0u8; SB_BYTES];
+    superblock[..8].copy_from_slice(DISK_MAGIC);
+    superblock[8..12].copy_from_slice(&DISK_VERSION.to_le_bytes());
+    superblock[12..16]
+        .copy_from_slice(&((MAX_NODES as u32) * RECORD_SECTORS as u32).to_le_bytes());
+    superblock[16..24].copy_from_slice(&generation.to_le_bytes());
+    superblock[24..32].copy_from_slice(&hash.to_le_bytes());
+    superblock[32..36].copy_from_slice(&slot.to_le_bytes());
+    let mut header_hash = FNV_OFFSET;
+    for &byte in &superblock[..SB_HEADER] {
+        header_hash = (header_hash ^ byte as u64).wrapping_mul(FNV_PRIME);
+    }
+    superblock[40..48].copy_from_slice(&header_hash.to_le_bytes());
+    // SAFETY: the window is mapped and the image records are already written.
+    let bytes = unsafe { window() };
+    bytes[..SB_BYTES].copy_from_slice(&superblock);
+    disk_io(BLK_WRITE, DISK_SB_A + slot as u64, 1)?;
+    disk_io(BLK_FLUSH, 0, 0)?;
+    // SAFETY: single server thread.
+    unsafe { disk() }.seq = generation;
+    Some(generation)
+}
+
+/// Commit according to the requested durability level. A volatile mount keeps
+/// its historical sequence of zero.
+fn durable_sync(tree: &[Node; MAX_NODES], level: u64) -> Option<u64> {
+    // SAFETY: single server thread.
+    if !unsafe { disk() }.active {
+        return Some(0);
+    }
+    disk_commit(tree, level)
 }
 
 fn write_name(entry: &mut Entry, name: &[u8]) {
@@ -856,8 +1285,12 @@ fn dispatch(
                 dir_node(tree, token).is_some()
             };
             if live {
-                // The tree is volatile, so the committed sequence is always 0.
-                (0, 0, 0, 0)
+                // A volatile mount keeps sequence zero; a durable mount
+                // publishes the generation that reached the disk.
+                match durable_sync(tree, arg0) {
+                    Some(sequence) => (0, sequence, 0, 0),
+                    None => (EIO, 0, 0, 0),
+                }
             } else {
                 (EBADF, 0, 0, 0)
             }
@@ -990,6 +1423,22 @@ fn start(boot: &BootInfo) -> i32 {
     }
     let control_out = message.cap;
     let _ = close(bootstrap);
+
+    // Recover durable storage before publishing MOUNT_READY. A mount whose
+    // snapshot cannot be read is still usable, but it starts from the seed
+    // tree at sequence zero rather than pretending old data survived.
+    if disk_open(boot) {
+        match disk_recover() {
+            Some(sequence) => println!("fs-durable: recovered seq={}", sequence),
+            None => {
+                init_tree();
+                println!("fs-durable: fresh");
+            }
+        }
+    } else {
+        init_tree();
+    }
+
     if send(
         control_out,
         [TAG_MOUNT_READY, server.mount_id, server.epoch, 1],
@@ -999,7 +1448,6 @@ fn start(boot: &BootInfo) -> i32 {
     {
         return 5;
     }
-    init_tree();
     serve(&server, control_in, control_out)
 }
 

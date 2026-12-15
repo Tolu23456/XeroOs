@@ -13,7 +13,9 @@ use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::x86_64::interrupts::InterruptFrame;
-use crate::cap::{MemoryObject, Namespace, Object, Rights, EACCES, EBADF, ENOENT, ENOMEM, NAME_MAX};
+use crate::cap::{
+    Cap, MemoryObject, Namespace, Object, Rights, EACCES, EBADF, ENOENT, ENOMEM, NAME_MAX,
+};
 use crate::fsproxy::EIO;
 use crate::device::DeviceGrant;
 use crate::domain::Domain;
@@ -242,8 +244,8 @@ static DMA_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dma.bin"));
 static EDU_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/edu.bin"));
 /// Ring-3 virtio console driver.
 static CONSOLE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/virtio_console.bin"));
-/// Ring-3 virtio block read driver.
-static BLOCK_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/virtio_block.bin"));
+/// Ring-3 virtio block service (`ELF`, owns the device after the proof).
+static BLKDRIVER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blkdriver.elf"));
 /// Ring-3 job budget and kill probe.
 static JOBS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/jobs.bin"));
 /// Ring-3 tmpfs and path-containment probe.
@@ -361,6 +363,13 @@ pub const CONSOLE_RX_SIGNATURE: &[u8; 16] = b"XERO-CONSOLE-RX\n";
 static BLOCK_MEMORY: SpinLock<Option<Arc<MemoryObject>>> = SpinLock::new(None);
 static BLOCK_DEVICE_HANDLE: AtomicU64 = AtomicU64::new(0);
 static BLOCK_MEMORY_HANDLE: AtomicU64 = AtomicU64::new(0);
+/// Service endpoints installed in the driver domain, as `(request, reply)`
+/// pairs for mount A and its restart slot. A request queue and a reply queue
+/// are separate, so a client can never dequeue its own request while it waits
+/// for the driver's answer.
+static BLOCK_DRIVER_ENDPOINTS: SpinLock<[u64; 4]> = SpinLock::new([0, 0, 0, 0]);
+/// Endpoint objects for the two durable-capable filesystem servers.
+static BLOCK_CHANNELS: SpinLock<[Option<Arc<Object>>; 4]> = SpinLock::new([None, None, None, None]);
 static BLOCK_DONE: AtomicBool = AtomicBool::new(false);
 static BLOCK_FAILED: AtomicBool = AtomicBool::new(false);
 static JOBS_DONE: AtomicBool = AtomicBool::new(false);
@@ -786,14 +795,42 @@ pub fn block_prepare(
     caps: crate::pci::VirtioCaps,
     device_handle: u64,
     memory_handle: u64,
+    domain: &Arc<Domain>,
 ) -> bool {
     if !write_virtio_layout(&memory, caps, BLOCK_MAGIC) {
         return false;
     }
+    // One request queue and one reply queue per durable-capable mount slot.
+    // The driver owns the service side; the filesystem server owns the client
+    // side. An endpoint is a single queue, so a shared channel would let the
+    // client's own `recv` consume the request it just sent.
+    let mut endpoints = [0u64; 4];
+    let mut channels: [Option<Arc<Object>>; 4] = [None, None, None, None];
+    for (index, endpoint) in endpoints.iter_mut().enumerate() {
+        let Some(object) = Object::try_arc(|| Object::Endpoint(Endpoint::new(8))) else {
+            return false;
+        };
+        let Some(handle) = domain.install_cap(object.clone(), Rights::SEND | Rights::RECV) else {
+            return false;
+        };
+        *endpoint = handle;
+        channels[index] = Some(object);
+    }
+    *BLOCK_DRIVER_ENDPOINTS.lock() = endpoints;
+    *BLOCK_CHANNELS.lock() = channels;
     *BLOCK_MEMORY.lock() = Some(memory);
     BLOCK_DEVICE_HANDLE.store(device_handle, Ordering::Release);
     BLOCK_MEMORY_HANDLE.store(memory_handle, Ordering::Release);
     true
+}
+
+/// `(request, reply)` endpoint objects for durable mount slot `index`, if the
+/// block function was prepared. Each server process receives exactly one pair.
+pub fn block_channel(index: usize) -> Option<(Arc<Object>, Arc<Object>)> {
+    let channels = BLOCK_CHANNELS.lock();
+    let request = channels.get(index * 2).cloned().flatten()?;
+    let reply = channels.get(index * 2 + 1).cloned().flatten()?;
+    Some((request, reply))
 }
 
 /// Whether a virtio block function was handed to the ring-3 driver.
@@ -801,9 +838,30 @@ pub fn block_prepared() -> bool {
     BLOCK_MEMORY.lock().is_some()
 }
 
-/// Whether the block driver finished, successfully or not.
+/// Stage word the block driver publishes after the DMA proof.
+///
+/// The service driver does not exit after the proof, so the boot probe waits
+/// for this word instead of a process exit.
+fn block_stage() -> u64 {
+    let Some(memory) = BLOCK_MEMORY.lock().clone() else {
+        return 0;
+    };
+    let Some(layout) = memory.frame(0) else {
+        return 0;
+    };
+    // SAFETY: the object owns the frame and the driver writes the word last.
+    unsafe {
+        (crate::memory::phys_to_virt(layout) as *const u64)
+            .add(BLOCK_LAYOUT_WORDS)
+            .read_volatile()
+    }
+}
+
+/// Whether the block driver finished its proof, successfully or not.
 pub fn block_finished() -> bool {
-    BLOCK_DONE.load(Ordering::Acquire) || BLOCK_FAILED.load(Ordering::Acquire)
+    BLOCK_DONE.load(Ordering::Acquire)
+        || BLOCK_FAILED.load(Ordering::Acquire)
+        || block_stage() == BLOCK_STAGE_OK
 }
 
 /// Whether the job probe has reported, successfully or not.
@@ -954,7 +1012,7 @@ pub fn block_status() -> u8 {
 /// can produce it. The sector-1 pattern is checked here and again in the host
 /// disk image after QEMU exits, which proves the write direction.
 pub fn block_ok() -> bool {
-    if !BLOCK_DONE.load(Ordering::Acquire) || BLOCK_FAILED.load(Ordering::Acquire) {
+    if BLOCK_FAILED.load(Ordering::Acquire) {
         return false;
     }
     let Some(memory) = BLOCK_MEMORY.lock().clone() else {
@@ -3661,12 +3719,35 @@ pub extern "C" fn console(_arg: usize) -> ! {
     run_image2(CONSOLE_IMAGE, device, memory)
 }
 
-/// Run the virtio block read driver with the device handle in `rdi` and the
-/// shared object in `rsi`.
+/// Replace the block driver thread with the Rust virtio driver and service.
+///
+/// The bootstrap handles are device, virtqueue object, then one endpoint per
+/// durable-capable mount slot. The driver proves the device before it starts
+/// serving, so this image must be entered through the ELF loader rather than
+/// the flat `run_image` path.
 pub extern "C" fn block(_arg: usize) -> ! {
-    let device = BLOCK_DEVICE_HANDLE.load(Ordering::Acquire) as usize;
-    let memory = BLOCK_MEMORY_HANDLE.load(Ordering::Acquire) as usize;
-    run_image2(BLOCK_IMAGE, device, memory)
+    let device = BLOCK_DEVICE_HANDLE.load(Ordering::Acquire);
+    let memory = BLOCK_MEMORY_HANDLE.load(Ordering::Acquire);
+    let endpoints = *BLOCK_DRIVER_ENDPOINTS.lock();
+    let domain = current_domain();
+    let handles = [
+        device,
+        memory,
+        endpoints[0],
+        endpoints[1],
+        endpoints[2],
+        endpoints[3],
+    ];
+    match crate::elf::exec(domain, BLKDRIVER_IMAGE, &handles, &[] as &[&[u8]]) {
+        Ok((entry, _)) => enter_user(entry, crate::elf::STACK_BOOTSTRAP_BASE, 0),
+        Err(code) => {
+            println!("virtio-block: exec refused {}", code);
+            BLOCK_FAILED.store(true, Ordering::Release);
+            loop {
+                crate::thread::yield_now();
+            }
+        }
+    }
 }
 
 /// Run the job budget and fork-bomb kill probe.
@@ -3982,7 +4063,7 @@ pub extern "C" fn fs_supervisor(_arg: usize) -> ! {
 
     let mut handles = alloc::vec::Vec::new();
     handles.push(manager);
-    for _ in 0..3 {
+    for index in 0..3 {
         let Some(endpoint) = Object::try_arc(|| Object::Endpoint(Endpoint::new(8))) else {
             println!("fs-supervisor: server endpoint refused");
             fs_supervisor_halt()
@@ -3992,7 +4073,23 @@ pub extern "C" fn fs_supervisor(_arg: usize) -> ! {
             println!("fs-supervisor: server bootstrap handle refused");
             fs_supervisor_halt()
         };
-        match spawn_elf_fds_reserved(FSSERVER_IMAGE, job.clone(), &[bootstrap], &Args::new()) {
+        // Mount A and its restart slot each receive one private disk-service
+        // endpoint. The third server is the volatile isolation mount and gets
+        // no storage authority. The block driver owns the device; a server can
+        // only read and write sectors through that bounded channel.
+        let mut caps = alloc::vec::Vec::new();
+        caps.push(bootstrap);
+        if let Some((request, reply)) = block_channel(index) {
+            caps.push(Cap::new(
+                request,
+                Rights::SEND | Rights::RECV | Rights::GRANT,
+            ));
+            caps.push(Cap::new(
+                reply,
+                Rights::SEND | Rights::RECV | Rights::GRANT,
+            ));
+        }
+        match spawn_elf_fds_reserved(FSSERVER_IMAGE, job.clone(), &caps, &Args::new()) {
             Ok(server) => {
                 handles.push(handle);
                 handles.push(server);

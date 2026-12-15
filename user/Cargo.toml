@@ -1,5 +1,13 @@
 [workspace]
-members = ["libxero", "rust_hello", "xsh", "xsh_child", "fsserver", "posixprobe"]
+members = [
+    "libxero",
+    "rust_hello",
+    "xsh",
+    "xsh_child",
+    "fsserver",
+    "posixprobe",
+    "blkdriver",
+]
 resolver = "2"
 
 # User programs are small, static images, so even a debug build is optimized a

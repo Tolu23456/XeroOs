@@ -29,6 +29,7 @@ const TIMEOUT_MS: u64 = 5_000;
 
 const HELLO: &[u8] = b"hello from fs server\n";
 const README: &[u8] = b"xero filesystem server v2\n";
+const DURABLE: &[u8] = b"durable across restart\n";
 const TAG_ABOUT_TO_READ: u64 = 0x534C4F57;
 /// Kernel round trips burned between the client's report and the kill, so the
 /// child reaches its slow read before the job dies. The server's stall is much
@@ -328,7 +329,7 @@ fn run(boot: &BootInfo) -> i32 {
         return fail("phasec enumerate entry");
     }
     match sync(phasec_dir, 2) {
-        Ok(0) => {}
+        Ok(_) => {}
         _ => return fail("phasec sync"),
     }
     if unlink(phasec_dir, b"phasec2").is_err() {
@@ -437,9 +438,29 @@ fn run(boot: &BootInfo) -> i32 {
     let _ = close(tmp_big);
     println!("fs-rpc: big-io ok");
 
+    // Durable storage: write a file, commit it through SYS_SYNC, then restart
+    // the mount and read it back from the recovered snapshot. The replacement
+    // server recovers before it publishes MOUNT_READY.
+    let Ok(durable_dir) = open(client_a, b"tmp", READ_WRITE) else {
+        return fail("durable open tmp");
+    };
+    let Ok(durable) = create(durable_dir, b"durable") else {
+        return fail("durable create");
+    };
+    if file_write(durable, DURABLE).is_err() {
+        return fail("durable write");
+    }
+    let durable_seq = match sync(durable_dir, 2) {
+        Ok(sequence) if sequence > 0 => sequence,
+        _ => return fail("durable sync"),
+    };
+    let _ = close(durable);
+    let _ = close(durable_dir);
+    println!("fs-durable: synced seq={}", durable_seq);
+
     // Restart: the replacement server completes MOUNT_READY before the epoch
     // advances. The old root handle must now be stale, not silently remapped.
-    let Ok(_mount_a2) = fs_mount(
+    let Ok(mount_a2) = fs_mount(
         MODE_RESTART,
         handles.manager,
         mount_a,
@@ -454,6 +475,21 @@ fn run(boot: &BootInfo) -> i32 {
         Err(code) if code == ESTALE => println!("fs-mount: stale=ESTALE"),
         _ => return fail("stale check"),
     }
+    let client_a2 = match fs_attach(mount_a2, TIMEOUT_MS) {
+        Ok(handle) => handle,
+        Err(code) => return fail_code("attach restarted A", code),
+    };
+    if !read_exact(client_a2, b"tmp/durable", DURABLE) {
+        return fail("durable read after restart");
+    }
+    let recovered_seq = match sync(client_a2, 2) {
+        Ok(sequence) if sequence > durable_seq => sequence,
+        Ok(sequence) => return fail_code("durable sequence after restart", sequence as i64),
+        Err(code) => return fail_code("durable sync after restart", code),
+    };
+    println!("fs-durable: recommitted seq={}", recovered_seq);
+    println!("fs-durable: ok (snapshot, restart)");
+    let _ = close(client_a2);
 
     // Mount B is a separate mount and a separate server process. Revoking A's
     // attachment must not touch B.

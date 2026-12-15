@@ -356,7 +356,13 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
                     if let (Some(device_handle), Some(memory_handle)) =
                         (device_handle, memory_handle)
                     {
-                        if sys::block_prepare(object, caps, device_handle, memory_handle) {
+                        if sys::block_prepare(
+                            object,
+                            caps,
+                            device_handle,
+                            memory_handle,
+                            &domain,
+                        ) {
                             thread::spawn_in(domain, "virtio-block", sys::block, 0);
                         }
                     }

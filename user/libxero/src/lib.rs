@@ -83,12 +83,19 @@ pub mod sys {
     pub const SPAWN_ELF: u64 = 40;
     pub const EXEC: u64 = 41;
     pub const SPAWN_FDS: u64 = 42;
+    pub const IRQ_WAIT: u64 = 16;
+    pub const MMIO_MAP: u64 = 19;
+    pub const DMA_MAP: u64 = 20;
+    pub const DMA_UNMAP: u64 = 21;
 }
 
 /// Capability rights, as the kernel's bitmask. Only the bits a user program
 /// needs to name an attenuation are listed.
 pub mod rights {
     pub const GRANT: u64 = 1 << 2;
+    pub const MAP: u64 = 1 << 4;
+    pub const READ: u64 = 1 << 5;
+    pub const WRITE: u64 = 1 << 6;
     pub const LOOKUP: u64 = 1 << 9;
 }
 
@@ -903,6 +910,61 @@ pub fn map(memory: u64, address: u64, writable: bool, executable: bool) -> Resul
 pub fn unmap(address: u64, pages: u64) -> Result<()> {
     // SAFETY: the kernel validates that the range is a live shared mapping.
     result(unsafe { syscall2(sys::UNMAP, address, pages) }).map(|_| ())
+}
+
+/// Map device BAR `bar` uncached at `address`; `writable` selects read/write.
+pub fn mmio_map(device: u64, bar: u64, address: u64, writable: bool) -> Result<()> {
+    // SAFETY: the kernel validates the device handle, the BAR index, and the
+    // destination range; the mapping is uncached and non-executable.
+    result(unsafe {
+        syscall6(
+            sys::MMIO_MAP,
+            device,
+            bar,
+            address,
+            writable as u64,
+            0,
+            0,
+        )
+    })
+    .map(|_| ())
+}
+
+/// Give `device` DMA access to `memory` pages `first..first+pages` and return
+/// the device address (an IOVA, not a physical address).
+pub fn dma_map(
+    device: u64,
+    memory: u64,
+    first: u64,
+    pages: u64,
+    writable: bool,
+) -> Result<u64> {
+    // SAFETY: the kernel checks both handles, the page range, and the write
+    // flag before it programs the device's second-level table.
+    result(unsafe {
+        syscall6(
+            sys::DMA_MAP,
+            device,
+            memory,
+            first,
+            pages,
+            writable as u64,
+            0,
+        )
+    })
+}
+
+/// Remove a DMA mapping previously installed by [`dma_map`].
+pub fn dma_unmap(device: u64, iova: u64, pages: u64) -> Result<()> {
+    // SAFETY: the kernel requires the range to match one live mapping.
+    result(unsafe { syscall3(sys::DMA_UNMAP, device, iova, pages) }).map(|_| ())
+}
+
+/// Wait at most `timeout_ms` for the device's interrupt line. Returns the
+/// line's interrupt count, or `ETIMEDOUT`.
+pub fn irq_wait(device: u64, timeout_ms: u64) -> Result<u64> {
+    // SAFETY: the kernel validates the device handle and the timeout.
+    result(unsafe { syscall2(sys::IRQ_WAIT, device, timeout_ms) })
 }
 
 struct Console;
