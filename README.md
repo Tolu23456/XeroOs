@@ -8,11 +8,10 @@ job can never take the machine down.
 
 Start here:
 
-- [`AGENTS.md`](AGENTS.md) — rules for contributors and parallel agents
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the design and its invariants
-- [`docs/adr/`](docs/adr) — architecture decision records
-- [`docs/MILESTONES.md`](docs/MILESTONES.md) — the build order
-- [`docs/TASKS.md`](docs/TASKS.md) — parallel-safe work packages
+- [`docs/adr/`](docs/adr) — architecture decision records, highest numbers first
+- [`docs/MILESTONES.md`](docs/MILESTONES.md) — the build order and status
+- [`docs/GUI_MILESTONES.md`](docs/GUI_MILESTONES.md) — the separate GUI track
 
 ## Requirements
 
