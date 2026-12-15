@@ -4,6 +4,8 @@
 - **Date:** 2026-12-15
 - **Builds on:** ADR-0036, ADR-0053, ADR-0058, ADR-0061
 - **Resolves:** the block-backed storage item ADR-0058 left open
+- **Amended by:** ADR-0070 (a commit appends a delta group; this snapshot
+  sequence becomes the checkpoint path)
 
 ## Context
 
@@ -111,6 +113,14 @@ over those fields. The data checksum is FNV-1a over all 32 records in the slot.
 4. flush again;
 5. return the new generation as the commit sequence.
 
+ADR-0070 replaced steps 1-5 as the normal commit: a commit appends a delta
+group to the log that follows the two snapshot slots, and only check-points
+with this whole-slot sequence when the log would not fit or no snapshot exists.
+The steps above therefore describe the checkpoint, and the slot-parity rule
+that recovery used to apply to the superblock's generation was removed with the
+amendment. The device owner, the registered window, the record encoding, both
+checksums, and the idle writeback below still hold.
+
 A crash before step 3 leaves the previous superblock and its slot intact. A
 torn data write fails the data checksum, and a torn superblock fails the header
 checksum. Recovery reads both superblocks, drops invalid ones, and takes the
@@ -154,7 +164,9 @@ fails on the sequence, not on a decode error.
 - Commit is a full snapshot, not a log. It is O(tree size). A dirty tree is
   written back when the server has been idle for 100 ms (ADR-0067), so
   durability is no longer tied to an explicit `SYS_SYNC`, but a crash between a
-  reply and the next idle commit still loses the unsynced write.
+  reply and the next idle commit still loses the unsynced write. ADR-0070
+  amends the first half: a commit appends only the changed records, and this
+  whole-slot path remains as the checkpoint when the log is full.
 - The block driver polls its two request endpoints with short deadlines and
   runs one request at a time. A hung device is reported as `EIO` to the caller;
   there is no reset-and-retry recovery yet.

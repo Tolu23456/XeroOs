@@ -98,6 +98,8 @@ passes under both KVM and TCG.
 - A commit is still a full snapshot, not a log, and costs O(tree size). The
   writeback shortens the window in which a write is unsynced; it does not make
   it zero. A crash between the reply and the next idle commit loses the write.
+  ADR-0070 makes the normal commit a delta group, so the background path costs
+  only the changed records; the checkpoint path still costs O(tree size).
 - An idle commit runs on the request thread, so a commit in progress delays the
   next request until it finishes. There is no separate commit thread.
 - A server that cannot exit within the restart deadline is replaced anyway; the

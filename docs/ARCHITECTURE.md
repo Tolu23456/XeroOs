@@ -1040,7 +1040,7 @@ moves only files, and replaces a destination file under both directory locks;
 `SYS_STAT` (32) writes a 32-byte `{size, is_dir, writable, children}` record;
 `SYS_ENUMERATE` (33) writes 48-byte records from a caller-held cursor;
 `SYS_SYNC` (34) validates a durability level and returns the backend's commit
-sequence: 0 for the volatile tmpfs and server, or the new snapshot generation
+sequence: 0 for the volatile tmpfs and server, or the new commit generation
 for a durable mount. The server table is
 bounded but recycled: 32 nodes, 16 entries per directory, 4032-byte files, and
 16 open descriptions, with a node freed only after its name is gone and its last
@@ -1052,14 +1052,31 @@ create/write/unlink cycles over a six-node seed. `make test` then boots the
 same disk image again; the recovery boot reads the committed file back, proves
 an unlinked name stays gone, recommits a higher generation, and asserts
 `fs-reboot: ok (durable tree survived a reboot)`. A third boot runs after the
-host corrupts the newest generation's spare record: the data checksum rejects
-it, recovery falls back to the previous generation, and the supervisor re-reads
-and recommits. A dirty durable tree is also committed when the server's request
-loop has been idle for 100 ms, after the reply was delivered; the first boot
-writes `tmp/lazy` without syncing, the host greps it out of the disk image, and
-the recovery boot asserts `fs-reboot: unsynced write survived`. A restart
-retires the old server before the replacement recovers, so two servers cannot
-publish the same generation. See ADR-0067.
+host tears the newest log group and corrupts a record in the spare snapshot
+slot: the group hash rejects the whole group, the spare slot is not considered,
+recovery falls back to the previous generation, and the supervisor re-reads and
+recommits over the torn group. A dirty durable tree is also committed when the
+server's request loop has been idle for 100 ms, after the reply was delivered;
+the first boot writes `tmp/lazy` without syncing, the host greps it out of the
+disk image, and the recovery boot asserts
+`fs-reboot: unsynced write survived`. A restart retires the old server before
+the replacement recovers, so two servers cannot publish the same generation.
+See ADR-0067.
+
+A commit no longer rewrites the tree. Two snapshot slots remain at sectors 16
+and 304, and sector 592 starts an append-only log. The server hashes every
+node's encoding and writes only the records that changed, in node order, then a
+512-byte group header naming, sizing, and hashing them; the records are
+flushed before the header, and the header before the append point moves, so a
+crash leaves an unreachable group that the next commit overwrites. Recovery
+loads the newest valid snapshot, replays only groups whose generation follows
+and whose records match the header hash, and stops at the first absent, torn,
+stale, or out-of-order group, which becomes the next append point. A group is
+hashed in full before any record is decoded, so a torn tail is dropped whole. A
+fresh image, or a log with no room before the end of the 1 MiB image,
+check-points by writing a full snapshot into the other slot and restarting the
+log; stale groups left there carry older generations, so replay stops before
+them. See [ADR-0070](adr/0070-log-structured-commit.md).
 
 `SYS_MMAP` (39) maps a file's bytes as a copy: `rdi` is the file handle and
 must carry `READ`, `rsi` is a page-aligned hint or 0, `rdx` the length, `r10`
@@ -1093,14 +1110,15 @@ separate file `EXEC` right would add ceremony, not enforcement. The `fs-mmap`
 probe maps a `mov eax, 42; ret` stub, calls it, and requires `42`, then checks
 that exec combined with write is refused. See ADR-0043 and ADR-0069.
 
-Still open past M10: a log-structured commit (the durable backend now writes a
-dirty tree back in the background but still rewrites a full snapshot) and demand
-paging for executable mappings (they copy the whole range at map time). See
+Still open past M10: log compaction (a full log check-points by rewriting the
+whole snapshot) and demand paging for executable mappings (they copy the whole
+range at map time). See
 `kernel/src/fsproxy.rs`, ADR-0053, ADR-0058, ADR-0061, ADR-0062, ADR-0063,
 [ADR-0064](adr/0064-durable-block-filesystem.md),
 [ADR-0067](adr/0067-background-writeback.md),
-[ADR-0068](adr/0068-map-shared-writeback.md), and
-[ADR-0069](adr/0069-executable-file-mappings.md).
+[ADR-0068](adr/0068-map-shared-writeback.md),
+[ADR-0069](adr/0069-executable-file-mappings.md), and
+[ADR-0070](adr/0070-log-structured-commit.md).
 
 ## Efficiency targets
 

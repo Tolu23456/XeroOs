@@ -132,7 +132,8 @@ test: build
 	@if [ -f $(BUILD)/vc0.log ]; then grep -q "hello from virtio console" $(BUILD)/vc0.log || { echo "FAIL: console chardev did not receive output"; exit 1; }; else echo "FAIL: console chardev log missing"; exit 1; fi
 	@dd if=$(DISK) bs=512 skip=1 count=1 2>/dev/null | grep -q "XERO-BLK-WRITE1" || { echo "FAIL: block write did not reach the disk image"; exit 1; }
 	@dd if=$(DISK) bs=512 skip=8 count=1 2>/dev/null | grep -aq "XEROSB01" || { echo "FAIL: durable superblock missing from disk image"; exit 1; }
-	@dd if=$(DISK) bs=512 skip=16 count=288 2>/dev/null | grep -aq "durable across restart" || { echo "FAIL: durable snapshot missing from disk image"; exit 1; }
+	@dd if=$(DISK) bs=512 skip=592 count=1 2>/dev/null | grep -aq "XEROLOG1" || { echo "FAIL: durable delta log missing from disk image"; exit 1; }
+	@grep -aq "durable across restart" $(DISK) || { echo "FAIL: durable commit did not reach the disk image"; exit 1; }
 	@grep -aq "lazy across reboot" $(DISK) || { echo "FAIL: background writeback did not reach the disk image"; exit 1; }
 	@echo "reboot: second boot against the same disk image"
 	@rm -f $(BUILD)/serial.reboot.log $(BUILD)/vc0.log $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
@@ -145,14 +146,20 @@ test: build
 		grep -q "$$probe" $(BUILD)/serial.reboot.log || { echo "FAIL: reboot missing '$$probe'"; exit 1; }; \
 	done
 	@grep -q "hello from virtio console" $(BUILD)/vc0.log || { echo "FAIL: reboot console chardev did not receive output"; exit 1; }
-	@echo "torn: corrupt the newest snapshot's spare record and boot again"
+	@echo "torn: tear the newest log group and corrupt the spare snapshot, then boot again"
 	@newest=$$(grep -o "fs-reboot: recommitted seq=[0-9]*" $(BUILD)/serial.reboot.log | head -n 1 | cut -d= -f2); \
 	 if [ -z "$$newest" ]; then echo "FAIL: reboot log has no recommitted generation"; exit 1; fi; \
-	 slot=$$((newest % 2)); \
-	 if [ "$$slot" -eq 0 ]; then base=16; else base=304; fi; \
+	 log=$$(grep -o "fs-durable: commit seq=$$newest log=[0-9]*" $(BUILD)/serial.reboot.log | tail -n 1 | cut -d= -f3); \
+	 if [ -z "$$log" ]; then echo "FAIL: reboot committed no log group"; exit 1; fi; \
+	 count=$$(od -An -tu2 -j $$((log * 512 + 12)) -N2 $(DISK) | tr -d ' '); \
+	 gen_a=$$(od -An -tu8 -j 4112 -N8 $(DISK) | tr -d ' '); \
+	 gen_b=$$(od -An -tu8 -j 4624 -N8 $(DISK) | tr -d ' '); \
+	 if [ "$$gen_a" -lt "$$gen_b" ]; then spare=16; else spare=304; fi; \
 	 echo "$$newest" > $(BUILD)/torn.expect; \
-	 echo "torn: generation $$newest in slot $$slot"; \
-	 printf 'TORN-SLOT-DATA' | dd of=$(DISK) bs=512 seek=$$((base + 280)) conv=notrunc 2>/dev/null
+	 echo "torn: generation $$newest in $$count records at log sector $$log, spare slot $$spare"; \
+	 if [ "$$count" -gt 0 ]; then target=$$((log + 1)); else target=$$log; fi; \
+	 printf 'TORN-LOG-DATA' | dd of=$(DISK) bs=512 seek=$$target conv=notrunc 2>/dev/null; \
+	 printf 'TORN-SLOT-DATA' | dd of=$(DISK) bs=512 seek=$$((spare + 280)) conv=notrunc 2>/dev/null
 	@rm -f $(BUILD)/serial.torn.log $(BUILD)/vc0.log $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
 	@mkfifo $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
 	@set -eu; peer_pid=; cleanup() { if [ -n "$$peer_pid" ]; then kill "$$peer_pid" 2>/dev/null || true; wait "$$peer_pid" 2>/dev/null || true; fi; rm -f $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out; }; trap cleanup EXIT INT TERM; \

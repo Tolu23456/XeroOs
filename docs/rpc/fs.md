@@ -339,11 +339,15 @@ count. If a client loses the reply, it retries the same request ID, not a new
 write. A volatile tmpfs server cannot promise recovery of committed bytes over
 a process crash; after restart the epoch changes and the client receives
 `ESTALE`/`EIO` and must reopen or recover from its source. A block-backed server
-must commit before acknowledging `SYNC`; the durable server writes the whole
-snapshot to an inactive slot, flushes, publishes a new superblock with the
-generation and checksums, and flushes again. Recovery takes the newest valid
-superblock, so a crash leaves the previous generation current and a torn image
-is rejected rather than replayed.
+must commit before acknowledging `SYNC`; the durable server appends the node
+records that changed to a log, flushes them, writes and flushes a group header
+that names and hashes them, and only then returns the new generation. A fresh
+image or a full log check-points by writing the whole snapshot to the slot the
+newest one does not occupy, publishing a superblock with the generation and
+checksums, and restarting the log. Recovery takes the newest valid superblock
+and replays groups whose generation follows and whose records match the header
+hash, so a crash leaves the previous generation current, a torn tail group is
+dropped whole, and a torn image is rejected rather than replayed.
 
 The supervisor restarts the server with a new epoch and rebinds a fresh mount
 capability only after storage recovery. Existing namespace entries are not
@@ -360,9 +364,8 @@ proxy I/O chunks. Those are implementation limits, not wire-format
 permissions; a server may negotiate larger ring transfers while
 retaining a job budget. The durable backend is implemented by
 [ADR-0064](../adr/0064-durable-block-filesystem.md): a ring-3 block driver owns
-the device, each durable mount registers a two-page window, and a
-double-buffered snapshot with generation and checksums provides the commit
-point and recovery.
+the device, each durable mount registers a two-page window, and two snapshot
+slots plus an append-only delta log provide the commit point and recovery.
 
 The native xero package store is an important mount. An `xpm` bundle is verified
 before import; its manifest and content-addressed files are installed as
@@ -439,13 +442,14 @@ Phase C operations `SYS_RENAME` 31, `SYS_STAT` 32, `SYS_ENUMERATE` 33, and
   observed by re-reading rather than invalidating a cursor.
 - **`SYNC`:** implemented as `SYS_SYNC` 34. Takes a `Dir` or `File` handle and
   a durability level (`0..=2`). A volatile mount returns committed sequence
-  `0`. A durable mount writes a snapshot to the block device for levels 1 and
-  2, flushes it, publishes a new superblock, flushes again, and returns the new
-  generation. Level 0 returns the current generation without writing. The
-  server also writes a dirty tree back in the background after its request loop
-  has been idle for 100 ms; an explicit sync still forces a commit. See ADR-0064
-  for the layout and recovery rules and ADR-0067 for the writeback and restart
-  ordering. Requiring `CONTROL` on a mount handle remains open because that
+  `0`. A durable mount appends a delta group for levels 1 and 2, flushes the
+  changed records, then its header, and returns the new generation; a fresh
+  image or a log with no room check-points a full snapshot instead. Level 0
+  returns the current generation without writing. The server also writes a
+  dirty tree back in the background after its request loop has been idle for
+  100 ms; an explicit sync still forces a commit. See ADR-0064 for the image
+  layout, ADR-0070 for the log and replay rules, and ADR-0067 for the writeback
+  and restart ordering. Requiring `CONTROL` on a mount handle remains open because that
   handle type does not exist.
 - **Server bootstrap/mount:** implemented as `SYS_FS_MOUNT` 35 and
   `SYS_FS_ATTACH` 36 (ADR-0053, ADR-0058). A boot-issued `FsManager` held only

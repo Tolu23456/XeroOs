@@ -60,7 +60,7 @@ const OP_WRITE_AT: u8 = 13;
 const PROTOCOL_VERSION: u64 = 2;
 /// Milliseconds the request loop waits for control traffic before writing a
 /// dirty tree back. A client's last reply has already been sent, so a burst of
-/// mutations coalesces into one snapshot while the client keeps running.
+/// mutations coalesces into one commit while the client keeps running.
 const IDLE_MS: u64 = 100;
 const HEADER: usize = 64;
 /// Bytes in one ring page/slot.
@@ -114,14 +114,24 @@ const EIO: i32 = -11;
 /// sector 9        superblock B
 /// sectors 16..304 image slot 0 (32 records x 9 sectors)
 /// sectors 304..592 image slot 1
+/// sectors 592..2048 append-only delta log (group headers and records)
 /// ```
 const DISK_SB_A: u64 = 8;
 const DISK_SLOT_A: u64 = 16;
 const DISK_SLOT_B: u64 = 304;
+/// The append-only delta log starts after the two snapshot slots and runs to
+/// the end of the 1 MiB image.
+const DISK_LOG: u64 = DISK_SLOT_B + 288;
+const DISK_SECTORS: u64 = 2048;
 /// One node record is exactly nine 512-byte sectors so a snapshot record is one
 /// device request through the two-page service window.
 const RECORD_BYTES: usize = 4608;
 const RECORD_SECTORS: u64 = 9;
+/// A log group header is one sector: magic, version, record count, generation,
+/// records hash, node bitmap, next-group sector, and header hash.
+const LOG_MAGIC: &[u8; 8] = b"XEROLOG1";
+const LOG_VERSION: u32 = 1;
+const LOG_HASHED: usize = 56;
 const WIN_BASE: usize = 0x3200_0000;
 const WIN_PAGES: usize = 2;
 const WIN_BYTES: usize = WIN_PAGES * 4096;
@@ -215,6 +225,16 @@ struct Disk {
     active: bool,
     /// The live tree changed after the last successful commit.
     dirty: bool,
+    /// Slot of the newest snapshot, meaningful only when `has_snapshot`.
+    slot: u32,
+    /// Whether a snapshot exists to check-point onto and to recover from.
+    has_snapshot: bool,
+    /// Next free sector in the append-only delta log.
+    log_pos: u64,
+    /// Hash of every node's last committed encoding. A commit writes only the
+    /// records whose hash changed, so the server never marks nodes dirty at
+    /// each mutation site: the encoding is the source of truth.
+    hashes: [u64; MAX_NODES],
 }
 
 static mut DISK: Disk = Disk {
@@ -224,6 +244,10 @@ static mut DISK: Disk = Disk {
     seq: 0,
     active: false,
     dirty: false,
+    slot: 0,
+    has_snapshot: false,
+    log_pos: DISK_LOG,
+    hashes: [0; MAX_NODES],
 };
 
 struct Server {
@@ -329,6 +353,7 @@ fn disk_open(boot: &BootInfo) -> bool {
             disk.reply = reply_endpoint;
             disk.window = WIN_BASE as *mut u8;
             disk.active = true;
+            disk.log_pos = DISK_LOG;
             true
         }
         Ok(reply) => {
@@ -368,7 +393,6 @@ fn load_superblock(sector: u64) -> Option<(u64, u32, u64)> {
     if word32(8) != DISK_VERSION
         || word32(12) != (MAX_NODES as u32) * RECORD_SECTORS as u32
         || word32(32) > 1
-        || word32(32) != (word64(16) & 1) as u32
         || word64(16) == 0
     {
         return None;
@@ -412,6 +436,58 @@ fn checksum_slot(slot: u32) -> Option<u64> {
     Some(hash)
 }
 
+/// Decode one image record into `tree[index]`.
+///
+/// A snapshot record was covered by the slot checksum and a log record by its
+/// group hash before this runs, so a false return means corruption that
+/// preserved the hash rather than an ordinary torn write.
+fn decode_record(bytes: &[u8], index: usize) -> bool {
+    let kind = bytes[R_KIND];
+    let flags = bytes[R_FLAGS];
+    let count = bytes[R_COUNT] as usize;
+    let generation = u32::from_le_bytes([
+        bytes[R_GENERATION],
+        bytes[R_GENERATION + 1],
+        bytes[R_GENERATION + 2],
+        bytes[R_GENERATION + 3],
+    ]);
+    let len = u32::from_le_bytes([
+        bytes[R_LEN],
+        bytes[R_LEN + 1],
+        bytes[R_LEN + 2],
+        bytes[R_LEN + 3],
+    ]) as usize;
+    if kind > 2 || count > MAX_ENTRIES || len > MAX_DATA {
+        return false;
+    }
+    let mut node = EMPTY_NODE;
+    node.generation = generation;
+    if kind != 0 {
+        // Open descriptions do not survive a restart, so `refs` is reset
+        // instead of replayed; otherwise an unlinked node would leak.
+        node.is_dir = kind == 1;
+        node.writable = flags & 1 != 0;
+        node.named = flags & 2 != 0;
+        node.count = count;
+        node.len = len;
+        for entry_index in 0..count {
+            let entry = &bytes[R_ENTRIES + entry_index * R_ENTRY_BYTES..];
+            let child = entry[0] as usize;
+            let name_len = entry[1] as usize;
+            if child >= MAX_NODES || name_len > NAME_MAX {
+                return false;
+            }
+            node.entries[entry_index].node = child as u8;
+            node.entries[entry_index].len = name_len as u8;
+            node.entries[entry_index].name[..name_len].copy_from_slice(&entry[2..2 + name_len]);
+        }
+        node.data[..len].copy_from_slice(&bytes[R_DATA..R_DATA + len]);
+    }
+    // SAFETY: single server thread.
+    (unsafe { tree() })[index] = node;
+    true
+}
+
 /// Decode one validated image slot back into the static tree.
 fn decode_slot(slot: u32) -> bool {
     let base = slot_start(slot);
@@ -432,55 +508,164 @@ fn decode_slot(slot: u32) -> bool {
         }
         // SAFETY: the window is mapped and the request filled it.
         let bytes = unsafe { window() };
-        let kind = bytes[R_KIND];
-        let flags = bytes[R_FLAGS];
-        let count = bytes[R_COUNT] as usize;
-        let generation = u32::from_le_bytes([
-            bytes[R_GENERATION],
-            bytes[R_GENERATION + 1],
-            bytes[R_GENERATION + 2],
-            bytes[R_GENERATION + 3],
-        ]);
-        let len = u32::from_le_bytes([
-            bytes[R_LEN],
-            bytes[R_LEN + 1],
-            bytes[R_LEN + 2],
-            bytes[R_LEN + 3],
-        ]) as usize;
-        if kind > 2 || count > MAX_ENTRIES || len > MAX_DATA {
+        if !decode_record(bytes, record) {
             return false;
         }
-        let mut node = EMPTY_NODE;
-        node.generation = generation;
-        if kind != 0 {
-            // Open descriptions do not survive a restart, so `refs` is reset
-            // instead of replayed; otherwise an unlinked node would leak.
-            node.is_dir = kind == 1;
-            node.writable = flags & 1 != 0;
-            node.named = flags & 2 != 0;
-            node.count = count;
-            node.len = len;
-            for index in 0..count {
-                let entry = &bytes[R_ENTRIES + index * R_ENTRY_BYTES..];
-                let child = entry[0] as usize;
-                let name_len = entry[1] as usize;
-                if child >= MAX_NODES || name_len > NAME_MAX {
-                    return false;
-                }
-                node.entries[index].node = child as u8;
-                node.entries[index].len = name_len as u8;
-                node.entries[index].name[..name_len]
-                    .copy_from_slice(&entry[2..2 + name_len]);
-            }
-            node.data[..len].copy_from_slice(&bytes[R_DATA..R_DATA + len]);
-        }
-        tree[record] = node;
     }
     reset_descs();
     true
 }
 
-/// Load the newest valid snapshot. Returns its commit sequence.
+/// One validated delta-log group header.
+struct LogHeader {
+    generation: u64,
+    count: usize,
+    bitmap: u32,
+    records_hash: u64,
+    next: u64,
+}
+
+impl LogHeader {
+    /// Node index of the `nth` record in the group.
+    fn node(&self, nth: usize) -> Option<usize> {
+        let mut remaining = nth;
+        for index in 0..MAX_NODES {
+            if self.bitmap & (1u32 << index) == 0 {
+                continue;
+            }
+            if remaining == 0 {
+                return Some(index);
+            }
+            remaining -= 1;
+        }
+        None
+    }
+}
+
+/// Validate the header of the group that would start at sector `pos`.
+fn log_header(bytes: &[u8], pos: u64) -> Option<LogHeader> {
+    if &bytes[..8] != LOG_MAGIC {
+        return None;
+    }
+    let word32 = |at: usize| {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    };
+    let word64 = |at: usize| {
+        u64::from_le_bytes([
+            bytes[at],
+            bytes[at + 1],
+            bytes[at + 2],
+            bytes[at + 3],
+            bytes[at + 4],
+            bytes[at + 5],
+            bytes[at + 6],
+            bytes[at + 7],
+        ])
+    };
+    if word32(8) != LOG_VERSION {
+        return None;
+    }
+    let count = u16::from_le_bytes([bytes[12], bytes[13]]) as usize;
+    let generation = word64(16);
+    let records_hash = word64(24);
+    let bitmap = word32(32);
+    let next = word64(40);
+    // A commit with no changed records is legal and still advances the
+    // generation, so a sync with nothing to write keeps the sequence moving.
+    if generation == 0 || count > MAX_NODES {
+        return None;
+    }
+    if bitmap.count_ones() as usize != count {
+        return None;
+    }
+    if next != pos + 1 + count as u64 * RECORD_SECTORS {
+        return None;
+    }
+    // The header checksum covers every field above, so a torn metadata sector
+    // cannot advertise a group whose size or generation never existed.
+    let mut hash = FNV_OFFSET;
+    for &byte in &bytes[..LOG_HASHED] {
+        hash = (hash ^ byte as u64).wrapping_mul(FNV_PRIME);
+    }
+    if word64(56) != hash {
+        return None;
+    }
+    Some(LogHeader {
+        generation,
+        count,
+        bitmap,
+        records_hash,
+        next,
+    })
+}
+
+/// Replay the delta log onto the tree recovered from snapshot `current`.
+///
+/// Groups apply only in generation order, and only after every record in the
+/// group hashed to the value its header names. A torn tail is therefore
+/// ignored as a whole: recovery falls back to the previous generation instead
+/// of applying half a commit. The first header that is absent, invalid, stale,
+/// or out of order ends the replay, and that position becomes the next append
+/// point, so a retry overwrites the failed group.
+fn replay_log(mut current: u64) -> Option<u64> {
+    let mut pos = DISK_LOG;
+    loop {
+        if pos >= DISK_SECTORS {
+            break;
+        }
+        if disk_io(BLK_READ, pos, 1).is_none() {
+            return None;
+        }
+        // SAFETY: the window is mapped and the request filled its first sector.
+        let header = {
+            let bytes = unsafe { window() };
+            log_header(bytes, pos)
+        };
+        let Some(header) = header else { break };
+        if header.generation != current.wrapping_add(1) {
+            break;
+        }
+        // Hash the whole group before touching the tree, so a torn record can
+        // never leave a partially applied commit behind.
+        let mut hash = FNV_OFFSET;
+        for slot in 0..header.count {
+            let sector = pos + 1 + slot as u64 * RECORD_SECTORS;
+            if disk_io(BLK_READ, sector, RECORD_SECTORS).is_none() {
+                return None;
+            }
+            // SAFETY: the window is mapped and the request filled it.
+            let bytes = unsafe { window() };
+            for &byte in &bytes[..RECORD_BYTES] {
+                hash = (hash ^ byte as u64).wrapping_mul(FNV_PRIME);
+            }
+        }
+        if hash != header.records_hash {
+            break;
+        }
+        for slot in 0..header.count {
+            let sector = pos + 1 + slot as u64 * RECORD_SECTORS;
+            if disk_io(BLK_READ, sector, RECORD_SECTORS).is_none() {
+                return None;
+            }
+            let Some(index) = header.node(slot) else {
+                return None;
+            };
+            // SAFETY: the window is mapped and the request filled it.
+            let bytes = unsafe { window() };
+            if !decode_record(bytes, index) {
+                return None;
+            }
+        }
+        current = header.generation;
+        pos = header.next;
+    }
+    // SAFETY: single server thread.
+    unsafe { disk() }.log_pos = pos;
+    Some(current)
+}
+
+/// Load the newest valid snapshot and replay the delta log on top of it.
+/// Returns the recovered commit sequence.
 fn disk_recover() -> Option<u64> {
     let mut candidates = [None; 2];
     candidates[0] = load_superblock(DISK_SB_A);
@@ -505,8 +690,18 @@ fn disk_recover() -> Option<u64> {
         tried[index] = true;
         if checksum_slot(slot) == Some(checksum) && decode_slot(slot) {
             // SAFETY: single server thread.
-            unsafe { disk() }.seq = generation;
-            return Some(generation);
+            {
+                let disk = unsafe { disk() };
+                disk.seq = generation;
+                disk.slot = slot;
+                disk.has_snapshot = true;
+                disk.log_pos = DISK_LOG;
+            }
+            let recovered = replay_log(generation)?;
+            // SAFETY: single server thread.
+            unsafe { disk() }.seq = recovered;
+            commit_hashes(unsafe { tree() });
+            return Some(recovered);
         }
     }
     None
@@ -533,7 +728,6 @@ fn encode_node(tree: &[Node; MAX_NODES], index: usize, bytes: &mut [u8]) {
     }
     record[R_FLAGS] = (node.writable as u8) | ((node.named as u8) << 1);
     record[R_COUNT] = node.count as u8;
-    record[R_GENERATION..R_GENERATION + 4].copy_from_slice(&node.generation.to_le_bytes());
     record[R_LEN..R_LEN + 4].copy_from_slice(&(node.len as u32).to_le_bytes());
     for index in 0..node.count {
         let entry = &node.entries[index];
@@ -546,17 +740,31 @@ fn encode_node(tree: &[Node; MAX_NODES], index: usize, bytes: &mut [u8]) {
     record[R_DATA..R_DATA + node.len].copy_from_slice(&node.data[..node.len]);
 }
 
-/// Write a full snapshot to the inactive slot, flush it, then publish a new
-/// superblock and flush that. A crash before the superblock write leaves the
-/// previous generation current; a torn image fails its checksum at recovery.
-fn disk_commit(tree: &[Node; MAX_NODES], level: u64) -> Option<u64> {
-    // SAFETY: single server thread.
-    let sequence = unsafe { disk() }.seq;
-    if level == 0 {
-        return Some(sequence);
+/// Hash every node's current encoding into the committed-hash table.
+///
+/// Recovery calls this after replaying the log so the first new commit compares
+/// against what is actually on the device instead of rewriting every record.
+fn commit_hashes(tree: &[Node; MAX_NODES]) {
+    let mut hashes = [0u64; MAX_NODES];
+    for index in 0..MAX_NODES {
+        // SAFETY: the window is mapped and this thread is the only writer.
+        let bytes = unsafe { window() };
+        encode_node(tree, index, bytes);
+        let mut hash = FNV_OFFSET;
+        for &byte in &bytes[..RECORD_BYTES] {
+            hash = (hash ^ byte as u64).wrapping_mul(FNV_PRIME);
+        }
+        hashes[index] = hash;
     }
-    let generation = sequence.wrapping_add(1);
-    let slot = (generation & 1) as u32;
+    // SAFETY: single server thread.
+    unsafe { disk() }.hashes = hashes;
+}
+
+/// Write a full snapshot into `slot`, flush it, then publish its superblock.
+///
+/// A crash before the superblock write leaves the previous generation current;
+/// a torn image fails its slot checksum at recovery.
+fn write_snapshot(tree: &[Node; MAX_NODES], generation: u64, slot: u32) -> bool {
     let base = slot_start(slot);
     let mut hash = FNV_OFFSET;
     for index in 0..MAX_NODES {
@@ -566,13 +774,19 @@ fn disk_commit(tree: &[Node; MAX_NODES], level: u64) -> Option<u64> {
         for &byte in &bytes[..RECORD_BYTES] {
             hash = (hash ^ byte as u64).wrapping_mul(FNV_PRIME);
         }
-        disk_io(
+        if disk_io(
             BLK_WRITE,
             base + index as u64 * RECORD_SECTORS,
             RECORD_SECTORS,
-        )?;
+        )
+        .is_none()
+        {
+            return false;
+        }
     }
-    disk_io(BLK_FLUSH, 0, 0)?;
+    if disk_io(BLK_FLUSH, 0, 0).is_none() {
+        return false;
+    }
 
     let mut superblock = [0u8; SB_BYTES];
     superblock[..8].copy_from_slice(DISK_MAGIC);
@@ -590,30 +804,153 @@ fn disk_commit(tree: &[Node; MAX_NODES], level: u64) -> Option<u64> {
     // SAFETY: the window is mapped and the image records are already written.
     let bytes = unsafe { window() };
     bytes[..SB_BYTES].copy_from_slice(&superblock);
-    disk_io(BLK_WRITE, DISK_SB_A + slot as u64, 1)?;
-    disk_io(BLK_FLUSH, 0, 0)?;
-    // SAFETY: single server thread.
-    unsafe { disk() }.seq = generation;
-    Some(generation)
+    if disk_io(BLK_WRITE, DISK_SB_A + slot as u64, 1).is_none() {
+        return false;
+    }
+    disk_io(BLK_FLUSH, 0, 0).is_some()
 }
 
 /// Commit according to the requested durability level. A volatile mount keeps
 /// its historical sequence of zero.
+///
+/// A commit appends only the node records whose encoding changed since the last
+/// commit: the records are written first, then the group header that names and
+/// hashes them. A fresh image, a full rewrite, or a full log check-points by
+/// writing a complete snapshot into the slot the newest one does not occupy and
+/// restarting the log.
+fn disk_commit(tree: &[Node; MAX_NODES], level: u64) -> Option<(u64, Option<u64>)> {
+    // SAFETY: single server thread.
+    let sequence = unsafe { disk() }.seq;
+    if level == 0 {
+        return Some((sequence, None));
+    }
+    let generation = sequence.wrapping_add(1);
+
+    // Encode every node and hash it. This is CPU work over a bounded 144 KiB
+    // image, cheaper than the device traffic it avoids, and it means a missed
+    // "dirty" mark at a mutation site cannot lose data.
+    let mut hashes = [0u64; MAX_NODES];
+    let mut bitmap = 0u32;
+    let mut count = 0usize;
+    for index in 0..MAX_NODES {
+        // SAFETY: the window is mapped and this thread is the only writer.
+        let bytes = unsafe { window() };
+        encode_node(tree, index, bytes);
+        let mut hash = FNV_OFFSET;
+        for &byte in &bytes[..RECORD_BYTES] {
+            hash = (hash ^ byte as u64).wrapping_mul(FNV_PRIME);
+        }
+        hashes[index] = hash;
+        // SAFETY: single server thread.
+        if hash != unsafe { disk() }.hashes[index] {
+            bitmap |= 1u32 << index;
+            count += 1;
+        }
+    }
+
+    // SAFETY: single server thread.
+    let (has_snapshot, current_slot, log_pos) = {
+        let disk = unsafe { disk() };
+        (disk.has_snapshot, disk.slot, disk.log_pos)
+    };
+    let need = 1 + count as u64 * RECORD_SECTORS;
+    let fits = log_pos
+        .checked_add(need)
+        .is_some_and(|end| end <= DISK_SECTORS);
+    if !has_snapshot || !fits {
+        let slot = if has_snapshot { current_slot ^ 1 } else { 0 };
+        if !write_snapshot(tree, generation, slot) {
+            return None;
+        }
+        // SAFETY: single server thread.
+        let disk = unsafe { disk() };
+        disk.slot = slot;
+        disk.has_snapshot = true;
+        disk.log_pos = DISK_LOG;
+        disk.hashes = hashes;
+        disk.seq = generation;
+        return Some((generation, None));
+    }
+
+    let mut written = 0u64;
+    let mut records_hash = FNV_OFFSET;
+    for index in 0..MAX_NODES {
+        if bitmap & (1u32 << index) == 0 {
+            continue;
+        }
+        // SAFETY: the window is mapped and this thread is the only writer.
+        let bytes = unsafe { window() };
+        encode_node(tree, index, bytes);
+        for &byte in &bytes[..RECORD_BYTES] {
+            records_hash = (records_hash ^ byte as u64).wrapping_mul(FNV_PRIME);
+        }
+        disk_io(
+            BLK_WRITE,
+            log_pos + 1 + written * RECORD_SECTORS,
+            RECORD_SECTORS,
+        )?;
+        written += 1;
+    }
+    if disk_io(BLK_FLUSH, 0, 0).is_none() {
+        return None;
+    }
+
+    // The header is written last, after the records are durable. A crash
+    // before it leaves an unreachable group that the next commit overwrites.
+    let mut header = [0u8; SB_BYTES];
+    header[..8].copy_from_slice(LOG_MAGIC);
+    header[8..12].copy_from_slice(&LOG_VERSION.to_le_bytes());
+    header[12..14].copy_from_slice(&(count as u16).to_le_bytes());
+    header[16..24].copy_from_slice(&generation.to_le_bytes());
+    header[24..32].copy_from_slice(&records_hash.to_le_bytes());
+    header[32..36].copy_from_slice(&bitmap.to_le_bytes());
+    let next = log_pos + need;
+    header[40..48].copy_from_slice(&next.to_le_bytes());
+    let mut header_hash = FNV_OFFSET;
+    for &byte in &header[..LOG_HASHED] {
+        header_hash = (header_hash ^ byte as u64).wrapping_mul(FNV_PRIME);
+    }
+    header[56..64].copy_from_slice(&header_hash.to_le_bytes());
+    // SAFETY: the window is mapped and the group's records are already durable.
+    let bytes = unsafe { window() };
+    bytes[..SB_BYTES].copy_from_slice(&header);
+    if disk_io(BLK_WRITE, log_pos, 1).is_none() {
+        return None;
+    }
+    if disk_io(BLK_FLUSH, 0, 0).is_none() {
+        return None;
+    }
+    // SAFETY: single server thread.
+    let disk = unsafe { disk() };
+    disk.log_pos = next;
+    disk.hashes = hashes;
+    disk.seq = generation;
+    Some((generation, Some(log_pos)))
+}
+
+/// Commit and report the generation that reached the device.
 fn durable_sync(tree: &[Node; MAX_NODES], level: u64) -> Option<u64> {
     // SAFETY: single server thread.
     if !unsafe { disk() }.active {
         return Some(0);
     }
-    let committed = disk_commit(tree, level);
-    if committed.is_some() && level != 0 {
+    let committed = disk_commit(tree, level)?;
+    let (sequence, log_position) = committed;
+    if level != 0 {
         // SAFETY: single server thread; the tree just reached the device.
         unsafe { disk() }.dirty = false;
     }
-    committed
+    if level >= 2 {
+        match log_position {
+            Some(position) => println!("fs-durable: commit seq={} log={}", sequence, position),
+            None => println!("fs-durable: commit seq={} checkpoint", sequence),
+        }
+    }
+    Some(sequence)
 }
 
-/// Record that the live tree changed in a way a snapshot encodes. Only a
-/// durable mount tracks it; a volatile mount has nothing to write.
+/// Record that the live tree changed in a way a commit encodes. Only a durable
+/// mount tracks it; a volatile mount has nothing to write.
 fn mark_dirty() {
     // SAFETY: single server thread.
     let disk = unsafe { disk() };
@@ -624,7 +961,7 @@ fn mark_dirty() {
 
 /// Write a dirty tree back after the client has already received its reply.
 /// The request loop calls this only after `IDLE_MS` with no control traffic, so
-/// a burst of mutations coalesces into one snapshot and the writeback overlaps
+/// a burst of mutations coalesces into one commit and the writeback overlaps
 /// the client. A failed commit keeps the dirty mark: the next explicit
 /// `SYS_SYNC` retries it and reports `EIO` if the device is still failing.
 fn background_commit() {
@@ -933,7 +1270,7 @@ fn dispatch(
     let tree = unsafe { tree() };
     // Every operation that changes what a record encodes marks the tree for
     // background writeback. A request that fails early can leave a spurious
-    // mark; the cost is one extra commit, never a stale snapshot. `OP_OPEN`
+    // mark; the cost is one extra commit, never a late one. `OP_OPEN`
     // and `OP_SEEK` are absent because recovery resets open descriptions.
     if matches!(
         op,
@@ -1508,8 +1845,8 @@ fn start(boot: &BootInfo) -> i32 {
     let _ = close(bootstrap);
 
     // Recover durable storage before publishing MOUNT_READY. A mount whose
-    // snapshot cannot be read is still usable, but it starts from the seed
-    // tree at sequence zero rather than pretending old data survived.
+    // image cannot be read is still usable, but it starts from the seed tree
+    // at sequence zero rather than pretending old data survived.
     if disk_open(boot) {
         match disk_recover() {
             Some(sequence) => println!("fs-durable: recovered seq={}", sequence),

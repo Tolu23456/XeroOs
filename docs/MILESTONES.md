@@ -75,7 +75,7 @@ parents share a mount, replaces a destination file under both directory locks,
 and refuses directories and cross-mount moves with `EXDEV`; stat returns a fixed
 32-byte record; enumerate returns 48-byte records from a caller-held cursor; and
 sync reports committed sequence 0 for the volatile tmpfs and server, or the new
-snapshot generation for a durable mount.
+commit generation for a durable mount.
 `SYS_CREATE` 29 and `SYS_UNLINK` 30 also read a mode word from `r10`: bit 0
 creates an empty directory or removes one, any other bit is `EINVAL`, and a
 non-empty directory is refused. Because a writable subtree can now nest, the
@@ -101,28 +101,38 @@ owns the device and keeps the boot DMA proof, while each durable-capable mount
 registers a two-page window through a private request/reply endpoint pair. The
 driver installs the window in the device's VT-d domain, so sectors move between
 the server and the device without a copy in the driver. `SYS_SYNC` on a durable
-mount writes the tree to the inactive half of a double-buffered snapshot,
-flushes, publishes a new superblock with a generation and both header and data
-checksums, flushes again, and returns that generation; a volatile mount still
-returns 0. Recovery picks the newest superblock whose slot still checks out, so
-a crash before the commit point leaves the previous generation current and a
-torn image is rejected. The supervisor writes `tmp/durable`, syncs it, restarts
-mount A, reattaches, reads the file back from the recovered snapshot, syncs
-again, and asserts `fs-durable: ok (snapshot, restart)`. The host then boots the
-same disk image a second time; that boot recovers the committed generation,
-re-reads the file, proves an unlinked name stays gone, recommits a higher
-generation, and asserts `fs-reboot: ok (durable tree survived a reboot)`.
-The host then corrupts a byte in the newest generation's spare record and boots
-a third time; the data checksum rejects that image, recovery falls back to the
-previous generation, and the supervisor re-reads the file and recommits into the
-stale slot. A recovery that ignored the checksum would have accepted the newer
-sequence, so the test fails on the sequence rather than on a decode error.
+mount appends a delta group to a log that follows two double-buffered snapshot
+slots: only the node records whose encoding changed since the last commit are
+written, then a 512-byte header naming, sizing, and hashing them, and the
+records are flushed before the header so a crash leaves an unreachable group
+that the next commit overwrites. A fresh image, or a log with no room before
+the end of the 1 MiB image, instead check-points by writing the whole tree into
+the slot the newest snapshot does not occupy and restarting the log; a
+volatile mount still returns 0. Recovery picks the newest superblock whose slot
+still checks out, then replays only the groups whose generation follows the
+previous one and whose records match the header hash, stopping at the first
+absent, torn, stale, or out-of-order group and making that sector the next
+append point. A group is hashed in full before any of its records is decoded,
+so a torn tail is dropped whole. The supervisor writes `tmp/durable`, syncs
+it, restarts mount A, reattaches, reads the file back from the recovered
+snapshot and log, syncs again, and asserts
+`fs-durable: ok (snapshot, restart)`. The host then boots the same disk image a
+second time; that boot recovers the committed generation, re-reads the file,
+proves an unlinked name stays gone, recommits a higher generation, and asserts
+`fs-reboot: ok (durable tree survived a reboot)`. The host then tears the first
+record of the newest log group and corrupts a record in the spare snapshot slot
+before a third boot; the group hash rejects the group whole, the spare slot is
+never considered, recovery falls back to the previous generation, and the
+supervisor re-reads the file and recommits over the torn group. A recovery that
+applied half a group would have accepted the newer sequence, so the test fails
+on the sequence rather than on a decode error.
 A dirty tree is also committed when the server request loop is idle for 100 ms:
 the first boot writes `tmp/lazy` without syncing, the host finds it in the disk
 image, and the reboot boot asserts `fs-reboot: unsynced write survived`. A
 restart retires the old server before the replacement recovers so two servers
-cannot publish the same generation. See [ADR-0064](adr/0064-durable-block-filesystem.md)
-and [ADR-0067](adr/0067-background-writeback.md).
+cannot publish the same generation. See [ADR-0064](adr/0064-durable-block-filesystem.md),
+[ADR-0067](adr/0067-background-writeback.md), and
+[ADR-0070](adr/0070-log-structured-commit.md).
 
 `MMAP_SHARED` is writeback, not coherence: it maps a private copy and copies
 the mapped prefix back to the file at `SYS_UNMAP`, through a server wire
@@ -139,8 +149,8 @@ requires `42`; exec combined with write is refused with `EINVAL`. See
 [ADR-0069](adr/0069-executable-file-mappings.md).
 
 Deferred beyond the milestone: a unified per-domain view of several mounted
-subtrees, coherent shared mappings, demand paging, and a log-structured
-commit.
+subtrees, coherent shared mappings, demand paging, and log compaction (a full
+log check-points by rewriting the whole snapshot).
 
 M8 is complete: device vectors `0x50..=0x5F` route through an `IrqLine`
 capability, `SYS_IRQ_WAIT` blocks a driver on the line with deadline semantics,
