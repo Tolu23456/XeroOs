@@ -1606,6 +1606,37 @@ mod tests {
         assert!(!dangling_target.exists());
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_checks_the_opened_object_not_the_path() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("open-regular");
+        let file = dir.join("file");
+        fs::write(&file, b"bytes").unwrap();
+        assert!(open_regular(&file, "input", true).is_ok());
+
+        // A directory opens read-only, so only the metadata of the descriptor
+        // can refuse it. This is the re-check that closes the swap race: a
+        // path that passed the pre-check cannot be substituted for a directory
+        // or a special file between that check and the open.
+        let subdir = dir.join("dir");
+        fs::create_dir(&subdir).unwrap();
+        assert!(open_regular(&subdir, "input", true).is_err());
+
+        // The final component is opened with O_NOFOLLOW, so a symlink is
+        // refused even when its target is an acceptable regular file.
+        let link = dir.join("link");
+        symlink(&file, &link).unwrap();
+        assert!(open_regular(&link, "input", true).is_err());
+
+        // A second hard link means the path is not uniquely owned; the
+        // descriptor's link count is what refuses it.
+        let hard = dir.join("hard");
+        fs::hard_link(&file, &hard).unwrap();
+        assert!(open_regular(&file, "input", true).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 

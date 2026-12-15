@@ -303,7 +303,8 @@ survive until their own acknowledged generation. The `exec-rb` check arms a
 one-shot replacement-map failure that fires after the first segment, so `exec`
 really installs a partial image, releases it, and restores the detached old
 image into its original frames with the domain's accounting balanced.
-`tools/xpm` covers live and dangling output symlinks and symlinked store
-components. Still not executed: delayed or missing TLB acknowledgements from a
-real AP, IOMMU failure injection on hardware, and the 250 ms end-to-end reclaim
-measurement.
+`tools/xpm` covers live and dangling output symlinks, symlinked store
+components, and descriptor validation that refuses a directory, symlink, or
+hard-linked file substituted at an input path after the pre-check. Still not
+executed: delayed or missing TLB acknowledgements from a real AP, IOMMU failure
+injection on hardware, and the 250 ms end-to-end reclaim measurement.
