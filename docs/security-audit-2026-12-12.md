@@ -292,3 +292,18 @@ Remaining verification, not code, gaps: concurrent opposite-edge insertion under
 load, forced IOMMU/QI failure injection on hardware, a scheduler-level 250 ms
 reclaim measurement, and QEMU firmware variations. The ordinary boot monitors,
 KVM and TCG runs, and `tools/xpm` tests cover the successful paths.
+
+The revocation and exec gaps in that verification order are now closed by boot
+self-tests that inject failures ring 3 cannot reach. The `tlbm` check broadcasts
+real shootdowns after AP bring-up and proves the initiator gate refuses an
+overlapping caller, that generations advance, and that a mapping quarantined
+while a shootdown is active is tagged with the following generation;
+`domain::self_test` then reclaims synthetic quarantines and asserts frames
+survive until their own acknowledged generation. The `exec-rb` check arms a
+one-shot replacement-map failure that fires after the first segment, so `exec`
+really installs a partial image, releases it, and restores the detached old
+image into its original frames with the domain's accounting balanced.
+`tools/xpm` covers live and dangling output symlinks and symlinked store
+components. Still not executed: delayed or missing TLB acknowledgements from a
+real AP, IOMMU failure injection on hardware, and the 250 ms end-to-end reclaim
+measurement.

@@ -18,6 +18,7 @@
 //! pointer; `sys::spawn_elf` validates and copies the range first.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cap::{EACCES, ENOMEM};
 use crate::domain::Domain;
@@ -297,8 +298,43 @@ fn map_replacement(domain: &Domain, image: &[u8], parsed: &Image) -> bool {
     map_inner(domain, image, parsed, true)
 }
 
+/// Sentinel for "no failure armed" in [`INJECTED_MAP_FAILURE`].
+const NO_INJECTED_FAILURE: usize = usize::MAX;
+
+/// One-shot fault injection: index of the replacement segment map that fails.
+///
+/// The boot self-test arms this so it reaches `exec`'s rollback branch
+/// deterministically. Exhausting the domain's frame budget would fail at an
+/// address that depends on how page tables happen to be laid out, which makes
+/// the observed failure a property of the allocator rather than of `exec`.
+static INJECTED_MAP_FAILURE: AtomicUsize = AtomicUsize::new(NO_INJECTED_FAILURE);
+
+/// Make the replacement map fail at `index` once, for the self-test.
+pub fn inject_map_failure_at(index: usize) {
+    INJECTED_MAP_FAILURE.store(index, Ordering::Release);
+}
+
+/// Whether an armed failure is still pending.
+///
+/// The self-test asserts it was consumed, so the switch cannot hide a later
+/// spawn or exec failure.
+pub fn map_failure_pending() -> bool {
+    INJECTED_MAP_FAILURE.load(Ordering::Acquire) != NO_INJECTED_FAILURE
+}
+
+fn injected_map_failure(index: usize) -> bool {
+    if INJECTED_MAP_FAILURE.load(Ordering::Acquire) != index {
+        return false;
+    }
+    INJECTED_MAP_FAILURE.store(NO_INJECTED_FAILURE, Ordering::Release);
+    true
+}
+
 fn map_inner(domain: &Domain, image: &[u8], parsed: &Image, keep_tables: bool) -> bool {
-    for segment in &parsed.segments {
+    for (index, segment) in parsed.segments.iter().enumerate() {
+        if injected_map_failure(index) {
+            return false;
+        }
         let in_page = segment.vaddr & 0xFFF;
         let mut flags = 0;
         if segment.flags & PF_W != 0 {
@@ -495,4 +531,140 @@ pub fn exec<A: AsRef<[u8]>>(
 
     domain.release_detached(old);
     Ok((parsed.entry, old_frames))
+}
+
+fn put_u16(image: &mut [u8], at: usize, value: u16) {
+    image[at..at + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(image: &mut [u8], at: usize, value: u32) {
+    image[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(image: &mut [u8], at: usize, value: u64) {
+    image[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_phdr(
+    image: &mut [u8],
+    at: usize,
+    flags: u32,
+    offset: usize,
+    vaddr: usize,
+    filesz: usize,
+    memsz: usize,
+) {
+    put_u32(image, at, PT_LOAD);
+    put_u32(image, at + 4, flags);
+    put_u64(image, at + 8, offset as u64);
+    put_u64(image, at + 16, vaddr as u64);
+    put_u64(image, at + 32, filesz as u64);
+    put_u64(image, at + 40, memsz as u64);
+    put_u64(image, at + 48, 0x1000);
+}
+
+/// A two-segment image used only by [`self_test`].
+fn rollback_test_image() -> Vec<u8> {
+    let mut image = alloc::vec![0u8; 0x2010];
+    image[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    image[EI_CLASS] = ELFCLASS64;
+    image[EI_DATA] = ELFDATA2LSB;
+    image[EI_VERSION] = EV_CURRENT;
+    image[EI_OSABI] = ELFOSABI_SYSV;
+    put_u16(&mut image, 16, ET_EXEC);
+    put_u16(&mut image, 18, EM_X86_64);
+    put_u32(&mut image, 20, 1);
+    put_u64(&mut image, 24, 0x40_0000);
+    put_u64(&mut image, 32, EHDR_SIZE as u64);
+    put_u16(&mut image, 52, EHDR_SIZE as u16);
+    put_u16(&mut image, 54, PHDR_SIZE as u16);
+    put_u16(&mut image, 56, 2);
+    put_phdr(&mut image, EHDR_SIZE, PF_R | PF_X, 0x1000, 0x40_0000, 16, 16);
+    put_phdr(
+        &mut image,
+        EHDR_SIZE + PHDR_SIZE,
+        PF_R | PF_W,
+        0x2000,
+        0x40_2000,
+        8,
+        8,
+    );
+    image[0x1000..0x1010].copy_from_slice(b"replacement text");
+    image[0x2000..0x2008].copy_from_slice(b"new data");
+    image
+}
+
+/// Deterministic check of `exec`'s failed-install rollback.
+///
+/// The test domain already holds a one-page image plus a stack at the same
+/// addresses the replacement uses, so restoring it needs no frame allocation.
+/// The replacement is then made to fail after its first segment: the first
+/// segment is really installed and must be released, the second is never
+/// mapped, and the old image must come back byte-for-byte in its original
+/// frames with the domain's accounting balanced.
+pub fn self_test() {
+    let domain = Domain::with_address_space(19, "exec-rollback", 64, 128)
+        .expect("exec-rb: address space");
+    const OLD_BASE: usize = 0x40_0000;
+    const OLD_TEXT: &[u8] = b"original image";
+    assert!(
+        domain
+            .map_region(OLD_BASE, 1, WRITABLE | NX, true)
+            .is_some(),
+        "exec-rb: old image map"
+    );
+    assert!(
+        domain
+            .map_region(STACK_BASE, STACK_PAGES, WRITABLE | NX, true)
+            .is_some(),
+        "exec-rb: old stack map"
+    );
+    let old_text = domain.translate(OLD_BASE).expect("exec-rb: old text frame");
+    let old_stack = domain.translate(STACK_BASE).expect("exec-rb: old stack frame");
+    // SAFETY: both frames belong to this test domain, and the direct map is
+    // live on the kernel root while boot runs this check.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            OLD_TEXT.as_ptr(),
+            phys_to_virt(old_text) as *mut u8,
+            OLD_TEXT.len(),
+        );
+    }
+
+    let before = domain.charged();
+    let image = rollback_test_image();
+    inject_map_failure_at(1);
+    let result = exec(&domain, &image, &[], &[] as &[&[u8]]);
+    assert_eq!(result.err(), Some(ENOMEM), "exec-rb: fault not reported");
+    assert!(!map_failure_pending(), "exec-rb: injection not consumed");
+
+    assert_eq!(
+        domain.translate(OLD_BASE),
+        Some(old_text),
+        "exec-rb: old text frame not restored"
+    );
+    assert_eq!(
+        domain.translate(STACK_BASE),
+        Some(old_stack),
+        "exec-rb: old stack frame not restored"
+    );
+    assert!(
+        domain.translate(0x40_2000).is_none(),
+        "exec-rb: rejected segment left mapped"
+    );
+    assert_eq!(
+        domain.charged(),
+        before,
+        "exec-rb: replacement frames not released"
+    );
+    assert!(domain.accounting_balanced(), "exec-rb: accounting unbalanced");
+    // SAFETY: the restored frame is still owned by this domain.
+    let restored = unsafe {
+        core::slice::from_raw_parts(phys_to_virt(old_text) as *const u8, OLD_TEXT.len())
+    };
+    assert_eq!(restored, OLD_TEXT, "exec-rb: old image bytes changed");
+
+    domain.destroy();
+    assert_eq!(domain.charged(), 0, "exec-rb: teardown lost frames");
+    println!("    exec-rb: ok (failed install restored the old image)");
 }

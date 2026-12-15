@@ -291,6 +291,38 @@ pub fn quarantine_after_generation() -> u64 {
     }
 }
 
+/// Deterministic boot-time check of the shootdown gate and generation tags.
+///
+/// Runs after AP bring-up, so the real shootdown broadcasts and waits for
+/// acknowledgements. The in-flight case is injected because the gate is only
+/// held during a broadcast: it proves a second caller fails closed instead of
+/// sharing a generation, and that a mapping quarantined at that instant is
+/// tagged with the following generation.
+pub fn self_test() {
+    TLB_SHOOTDOWN_ACTIVE.store(true, Ordering::Release);
+    assert!(
+        tlb_shootdown().is_none(),
+        "tlbm: overlapping shootdown admitted"
+    );
+    let in_flight = ACTIVE_TLB_GENERATION.load(Ordering::Acquire);
+    assert_eq!(
+        quarantine_after_generation(),
+        in_flight.saturating_add(1),
+        "tlbm: wrong quarantine tag during an active generation"
+    );
+    TLB_SHOOTDOWN_ACTIVE.store(false, Ordering::Release);
+    assert_eq!(
+        quarantine_after_generation(),
+        0,
+        "tlbm: quarantine tag while idle"
+    );
+
+    let first = tlb_shootdown().expect("tlbm: shootdown");
+    let second = tlb_shootdown().expect("tlbm: second shootdown");
+    assert!(second > first, "tlbm: generation did not advance");
+    println!("    tlbm   : ok (generation ack, quarantine, overlap)");
+}
+
 fn wait_pm(ticks: u32) {
     let start = apic::pm_ticks();
     while apic::pm_elapsed(start) < ticks {

@@ -1924,6 +1924,96 @@ pub fn self_test() {
     assert_eq!(owner.charged(), 0, "memobj: object drop did not uncharge");
     println!("    memobj : ok (zero-copy)");
 
+    // Revocation quarantine: a revoked mapping's PTEs are cleared, but its
+    // mapping record and object stay pinned until a generation-tagged shootdown
+    // acknowledges the flush. A quarantine registered after a generation is
+    // published waits for a later one, so a stale or missing acknowledgement
+    // can never release frames that a remote CPU might still translate.
+    let q1 = Arc::new(
+        Domain::with_address_space(20, "tlb-q1", 64, 128).expect("tlbm: q1 address space"),
+    );
+    let q2 = Arc::new(
+        Domain::with_address_space(21, "tlb-q2", 64, 128).expect("tlbm: q2 address space"),
+    );
+    const Q1_VIRT: usize = 0x4800_0000;
+    const Q2_VIRT: usize = 0x5000_0000;
+
+    let lineage1 = Arc::new(Revocation::new());
+    let object1 = Arc::new(MemoryObject::new(1, &q1).expect("tlbm: object 1"));
+    assert!(
+        q1.map_object(&object1, Q1_VIRT, false, false, Some(lineage1.clone())),
+        "tlbm: map 1"
+    );
+    lineage1.revoke();
+    assert_eq!(q1.prune_revoked_mappings(), 1, "tlbm: prune 1");
+    assert!(
+        q1.translate(Q1_VIRT).is_none(),
+        "tlbm: stale PTE after prune"
+    );
+    assert_eq!(
+        Arc::strong_count(&object1),
+        2,
+        "tlbm: object dropped before acknowledgement"
+    );
+    quarantine_domain(&q1);
+    tag_tlb_quarantine(7);
+    reclaim_tlb_quarantine(6);
+    assert_eq!(
+        Arc::strong_count(&object1),
+        2,
+        "tlbm: reclaimed before its generation"
+    );
+    assert!(
+        q1.has_quarantined_mappings(),
+        "tlbm: q1 left quarantine early"
+    );
+
+    // Registering a second quarantine after generation 7 is published must not
+    // let generation 7's acknowledgement release it.
+    let lineage2 = Arc::new(Revocation::new());
+    let object2 = Arc::new(MemoryObject::new(1, &q2).expect("tlbm: object 2"));
+    assert!(
+        q2.map_object(&object2, Q2_VIRT, false, false, Some(lineage2.clone())),
+        "tlbm: map 2"
+    );
+    lineage2.revoke();
+    assert_eq!(q2.prune_revoked_mappings(), 1, "tlbm: prune 2");
+    quarantine_domain(&q2);
+    tag_tlb_quarantine(8);
+    reclaim_tlb_quarantine(7);
+    assert_eq!(
+        Arc::strong_count(&object1),
+        2,
+        "tlbm: q1 reclaimed by a later generation"
+    );
+    assert_eq!(
+        Arc::strong_count(&object2),
+        2,
+        "tlbm: q2 reclaimed before its own generation"
+    );
+    reclaim_tlb_quarantine(8);
+    assert_eq!(
+        Arc::strong_count(&object1),
+        1,
+        "tlbm: q1 frames retained after acknowledgement"
+    );
+    assert_eq!(
+        Arc::strong_count(&object2),
+        1,
+        "tlbm: q2 frames retained after acknowledgement"
+    );
+    assert!(
+        !q1.has_quarantined_mappings() && !q2.has_quarantined_mappings(),
+        "tlbm: acknowledged quarantine not reclaimed"
+    );
+    drop(object1);
+    drop(object2);
+    q1.destroy();
+    q2.destroy();
+    assert_eq!(q1.charged(), 0, "tlbm: q1 frames not returned");
+    assert_eq!(q2.charged(), 0, "tlbm: q2 frames not returned");
+    println!("    tlbm   : ok (revoke quarantine generations)");
+
     a.destroy();
     b.destroy();
     println!("    domain : ok (isolation)");

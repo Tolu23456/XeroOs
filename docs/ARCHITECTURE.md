@@ -527,6 +527,14 @@ the console control/multiport queues.
   TLB shootdown. A revoked lineage cannot install a new mapping even if a stale
   handle reaches the path. Revoking a driver therefore removes the BAR it had
   already mapped, instead of leaving a live PTE behind (ADR-0029).
+- **Reclaim waits for an acknowledged generation:** a pruned mapping is
+  quarantined, not freed. Its frames and object stay pinned until a
+  generation-tagged shootdown is acknowledged, and a mapping registered while
+  one is active waits for a later generation, so a delayed or missing
+  acknowledgement can never let a frame be reused behind a stale translation.
+  The `tlbm` boot self-test proves the single-initiator gate refuses an
+  overlapping shootdown, that generations advance, and that quarantined frames
+  survive until their own generation is acknowledged.
 - **No success after a racing revoke:** `map_object` and `map_mmio` record the
   run and then re-check the lineage that authorized it. If a revoke landed
   while the PTEs were being installed, the call prunes the revoked run and
@@ -664,7 +672,10 @@ the console control/multiport queues.
   allocated, so restoring the old image writes into tables that already exist
   and needs no frame allocation. If a concurrent revocation nevertheless makes
   the restore fail, exec returns an internal `EROLLBACK` and the process is
-  killed with a fault status rather than resumed on a partial image.
+  killed with a fault status rather than resumed on a partial image. The
+  `exec-rb` boot self-test arms a one-shot failure of the second replacement
+  segment, proves the first segment was released, and checks that the old image
+  comes back in its original frames with the domain accounting balanced.
 - **Bootstrap header:** a fresh stack reserves the top 2048 bytes. `rsp` points
   at a five-word header — magic, `argc`, `argv`, `envp`, handle count. The
   inherited handle numbers follow at offset 40, then the `argv` pointer array and

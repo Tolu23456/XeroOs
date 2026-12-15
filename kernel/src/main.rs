@@ -112,6 +112,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     }
     domain::init();
     domain::self_test();
+    elf::self_test();
     cap::self_test();
     fsproxy::self_test();
     fs::self_test();
@@ -156,6 +157,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     // The AP trampoline is finished; from here the kernel reaches physical
     // memory only through the higher-half direct map.
     smp::drop_identity();
+    smp::self_test();
     time::start();
 
     thread::spawn("worker-a", bench::worker, 0);
