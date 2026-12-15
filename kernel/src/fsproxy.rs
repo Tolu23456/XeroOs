@@ -1013,8 +1013,11 @@ pub fn create_mount(
     Ok(Arc::new(Dir::server_proxy_root(mount, epoch, root_token)))
 }
 
-/// Replace a mount's server. The epoch advances only after the replacement
-/// completes its handshake; a failure leaves the old mount untouched.
+/// Replace a mount's server. The old server is retired before the replacement
+/// recovers, so the replacement reads the old server's final generation instead
+/// of racing a stale writer on the same image slot. A failure after the retire
+/// leaves the mount without a live server; the caller can restart it again with
+/// a fresh process.
 pub fn restart_mount(
     mount: &Arc<Mount>,
     server: &Arc<crate::process::Process>,
@@ -1024,6 +1027,25 @@ pub fn restart_mount(
     let old_epoch = mount.epoch();
     let epoch = old_epoch.wrapping_add(1);
     mount.begin(deadline)?;
+    // Revoking the control endpoints is how a server is told to stop: its next
+    // receive fails and it exits after any request it already accepted. The
+    // idle deadline bounds that, and any commit in flight finishes first.
+    let (old_in, old_out, old_server) = {
+        let state = mount.state.lock();
+        (
+            state.control_in_cap.clone(),
+            state.control_out_cap.clone(),
+            state.server.clone(),
+        )
+    };
+    old_in.revoke();
+    old_out.revoke();
+    if old_server.wait(deadline).is_err() {
+        // A server stuck past the caller's deadline is already being torn down
+        // by the revoke; report it and continue rather than leaving the mount
+        // without a replacement.
+        println!("    fsproxy: restart retired a slow server");
+    }
     let outcome = handshake(mount.id, epoch, bootstrap, deadline);
     bootstrap.revoke();
     match outcome {
@@ -1041,8 +1063,10 @@ pub fn restart_mount(
                 )
             };
             mount.end();
-            old_in.revoke();
-            old_out.revoke();
+            // Both were already revoked before the replacement started; drop
+            // them outside the mount lock.
+            drop(old_in);
+            drop(old_out);
             Ok(Arc::new(Dir::server_proxy_root(
                 mount.clone(),
                 epoch,

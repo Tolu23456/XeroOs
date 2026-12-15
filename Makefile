@@ -126,13 +126,14 @@ test: build
 		sh $(CONSOLE_PEER) $(CONSOLE_PIPE).out $(CONSOLE_PIPE).in - $(BUILD)/vc0.log & peer_pid=$$!; \
 		timeout 30 $(QEMU) $(QEMUFLAGS) -accel $(ACCEL) $(CPUFLAG) $(LOADFLAGS) -serial file:serial.log -kernel $(BOOT_ELF) || true
 	@cat serial.log
-	@for probe in "xero: alive" "kernel base     :" "running at      :" "identity map    : dropped" "hardening       :" "frames : ok" "paging : ok" "split  : ok" "range  : ok" "heap   : ok" "quota  : ok" "domain : ok" "handles: ok" "process: ok" "memobj : ok (zero-copy)" "names  : ok" "userptr: ok" "idt    : ok" "syscall: ok (fast path benchmark)" "caps   : ok (attenuation and revocation)" "fsproxy: ok (lineage, revoke" "mmio   : ok" "ring3  : ok" "teardown: ok" "userfault: ok" "nx     : ok" "init   : ok" "hello from ring 3" "user-pointer checks passed" "endpoint handle ok" "xero: namespace ok" "xero: supervisor ok" "ipc    : ok (queue, attenuated transfer)" "ipc    : ok (client -> server)" "ipc    : ok (blocking)" "acpi            :" "ioapic          :" "pci             : ok" "pci virtio      : ok" "iommu           : ok" "iommu dma       : ok" "dev             : ok" "dma    : ok (slpt, refusal, revoke)" "edu    : ok (bus-master isolation)" "virtio : ok (console tx+rx)" "virtio : ok (block transfer)" "irq    : ok (vector routed)" "jobs   : ok (fork bomb killed" "cpu-share: ok (" "thread-floor: ok (" "files  : ok (tmpfs, containment, read-only)" "fs-read-txn     : ok (shared cursor rollback serialized)" "fs              : ok" "signals: ok (handler, page repair, sigreturn)" "signals-eintr: ok (blocked wait interrupted)" "signals-async: ok (post, delivery, mask)" "signals-altstack: ok (onstack, nesting, clear)" "fs-mount: refusals ok" "fs-phasec: ok (rename, stat, enumerate, sync)" "fs-phasec: proxy ok (rename, stat, enumerate, sync)" "fs-mount: created mount=A epoch=1" "fs-mount: attached client=A" "fs-mount: multi-attach ok" "fs-mmap: ok (server-backed private copy)" "fs-mount: read-write ok" "fs-mount: close-reclaimed" "fs-rpc: big-io ok" "fs-rpc: ok (protocol v2, rings, credit)" "fs-durable: ok (snapshot, restart)" "fs-mount: restart epoch=2" "fs-mount: stale=ESTALE" "fs-mount: revoke=EACCES" "fs-mount: mount-b-isolated" "fs-mount: concurrent-attach ok" "fs-mount: forged-widened=EACCES" "fs-mount: in-flight-killed" "fsproxy: stale reply drained" "thread-reserve: ok (service started at user ceiling)" "elf    : ok (entry, w^x, bad header)" "hello from ELF" "fds    : ok (child reads, parent sees write)" "exec   : ok (image replaced, handles kept)" "xero: exec ok" "rust   : ok (libxero, static ELF)" "posix  : ok (fd table, paths, metadata)" "xero: rust userland ok" "xero: shell argv ok" "xero: shell ok" "xsh: run: isolated job" "xsh-child: argc=3 argv: child alpha beta" "shell  : ok (argv, exec child)" "xero: ipc server received" "xero: ipc capability transferred" "xero: ipc capability moved" "xero: shared memory ok" "xero: channel ok (4 records)" "xero: ipc timeout ok" "reap   : ok" "timer  : ok" "smp    : ok" "threads: ok" "apwork : ok" "preempt: ok" "bench  :"; do \
+	@for probe in "xero: alive" "kernel base     :" "running at      :" "identity map    : dropped" "hardening       :" "frames : ok" "paging : ok" "split  : ok" "range  : ok" "heap   : ok" "quota  : ok" "domain : ok" "handles: ok" "process: ok" "memobj : ok (zero-copy)" "names  : ok" "userptr: ok" "idt    : ok" "syscall: ok (fast path benchmark)" "caps   : ok (attenuation and revocation)" "fsproxy: ok (lineage, revoke" "mmio   : ok" "ring3  : ok" "teardown: ok" "userfault: ok" "nx     : ok" "init   : ok" "hello from ring 3" "user-pointer checks passed" "endpoint handle ok" "xero: namespace ok" "xero: supervisor ok" "ipc    : ok (queue, attenuated transfer)" "ipc    : ok (client -> server)" "ipc    : ok (blocking)" "acpi            :" "ioapic          :" "pci             : ok" "pci virtio      : ok" "iommu           : ok" "iommu dma       : ok" "dev             : ok" "dma    : ok (slpt, refusal, revoke)" "edu    : ok (bus-master isolation)" "virtio : ok (console tx+rx)" "virtio : ok (block transfer)" "irq    : ok (vector routed)" "jobs   : ok (fork bomb killed" "cpu-share: ok (" "thread-floor: ok (" "files  : ok (tmpfs, containment, read-only)" "fs-read-txn     : ok (shared cursor rollback serialized)" "fs              : ok" "signals: ok (handler, page repair, sigreturn)" "signals-eintr: ok (blocked wait interrupted)" "signals-async: ok (post, delivery, mask)" "signals-altstack: ok (onstack, nesting, clear)" "fs-mount: refusals ok" "fs-phasec: ok (rename, stat, enumerate, sync)" "fs-phasec: proxy ok (rename, stat, enumerate, sync)" "fs-mount: created mount=A epoch=1" "fs-mount: attached client=A" "fs-mount: multi-attach ok" "fs-mmap: ok (server-backed private copy)" "fs-mount: read-write ok" "fs-mount: close-reclaimed" "fs-rpc: big-io ok" "fs-rpc: ok (protocol v2, rings, credit)" "fs-durable: ok (snapshot, restart)" "fs-durable: lazy writeback (no sync)" "fs-mount: restart epoch=2" "fs-mount: stale=ESTALE" "fs-mount: revoke=EACCES" "fs-mount: mount-b-isolated" "fs-mount: concurrent-attach ok" "fs-mount: forged-widened=EACCES" "fs-mount: in-flight-killed" "fsproxy: stale reply drained" "thread-reserve: ok (service started at user ceiling)" "elf    : ok (entry, w^x, bad header)" "hello from ELF" "fds    : ok (child reads, parent sees write)" "exec   : ok (image replaced, handles kept)" "xero: exec ok" "rust   : ok (libxero, static ELF)" "posix  : ok (fd table, paths, metadata)" "xero: rust userland ok" "xero: shell argv ok" "xero: shell ok" "xsh: run: isolated job" "xsh-child: argc=3 argv: child alpha beta" "shell  : ok (argv, exec child)" "xero: ipc server received" "xero: ipc capability transferred" "xero: ipc capability moved" "xero: shared memory ok" "xero: channel ok (4 records)" "xero: ipc timeout ok" "reap   : ok" "timer  : ok" "smp    : ok" "threads: ok" "apwork : ok" "preempt: ok" "bench  :"; do \
 		grep -q "$$probe" serial.log || { echo "FAIL: missing '$$probe'"; exit 1; }; \
 	done
 	@if [ -f $(BUILD)/vc0.log ]; then grep -q "hello from virtio console" $(BUILD)/vc0.log || { echo "FAIL: console chardev did not receive output"; exit 1; }; else echo "FAIL: console chardev log missing"; exit 1; fi
 	@dd if=$(DISK) bs=512 skip=1 count=1 2>/dev/null | grep -q "XERO-BLK-WRITE1" || { echo "FAIL: block write did not reach the disk image"; exit 1; }
 	@dd if=$(DISK) bs=512 skip=8 count=1 2>/dev/null | grep -aq "XEROSB01" || { echo "FAIL: durable superblock missing from disk image"; exit 1; }
 	@dd if=$(DISK) bs=512 skip=16 count=288 2>/dev/null | grep -aq "durable across restart" || { echo "FAIL: durable snapshot missing from disk image"; exit 1; }
+	@grep -aq "lazy across reboot" $(DISK) || { echo "FAIL: background writeback did not reach the disk image"; exit 1; }
 	@echo "reboot: second boot against the same disk image"
 	@rm -f $(BUILD)/serial.reboot.log $(BUILD)/vc0.log $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
 	@mkfifo $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
@@ -140,17 +141,16 @@ test: build
 		sh $(CONSOLE_PEER) $(CONSOLE_PIPE).out $(CONSOLE_PIPE).in - $(BUILD)/vc0.log & peer_pid=$$!; \
 		timeout 30 $(QEMU) $(QEMUFLAGS) -accel $(ACCEL) $(CPUFLAG) $(LOADFLAGS) -serial file:$(BUILD)/serial.reboot.log -kernel $(BOOT_ELF) || true
 	@cat $(BUILD)/serial.reboot.log
-	@for probe in "xero: alive" "virtio : ok (console tx+rx)" "virtio : ok (block transfer)" "init   : ok" "xero: shell ok" "fs-durable: recovered seq=" "fs-reboot: recommitted seq=" "fs-reboot: ok (durable tree survived a reboot)"; do \
+	@for probe in "xero: alive" "virtio : ok (console tx+rx)" "virtio : ok (block transfer)" "init   : ok" "xero: shell ok" "fs-durable: recovered seq=" "fs-reboot: unsynced write survived" "fs-reboot: recommitted seq=" "fs-reboot: ok (durable tree survived a reboot)"; do \
 		grep -q "$$probe" $(BUILD)/serial.reboot.log || { echo "FAIL: reboot missing '$$probe'"; exit 1; }; \
 	done
 	@grep -q "hello from virtio console" $(BUILD)/vc0.log || { echo "FAIL: reboot console chardev did not receive output"; exit 1; }
 	@echo "torn: corrupt the newest snapshot's spare record and boot again"
-	@recovered=$$(grep -o "fs-durable: recovered seq=[0-9]*" $(BUILD)/serial.reboot.log | head -n 1 | cut -d= -f2); \
-	 if [ -z "$$recovered" ]; then echo "FAIL: reboot log has no recovered generation"; exit 1; fi; \
-	 newest=$$((recovered + 1)); \
+	@newest=$$(grep -o "fs-reboot: recommitted seq=[0-9]*" $(BUILD)/serial.reboot.log | head -n 1 | cut -d= -f2); \
+	 if [ -z "$$newest" ]; then echo "FAIL: reboot log has no recommitted generation"; exit 1; fi; \
 	 slot=$$((newest % 2)); \
 	 if [ "$$slot" -eq 0 ]; then base=16; else base=304; fi; \
-	 echo "$$recovered $$newest" > $(BUILD)/torn.expect; \
+	 echo "$$newest" > $(BUILD)/torn.expect; \
 	 echo "torn: generation $$newest in slot $$slot"; \
 	 printf 'TORN-SLOT-DATA' | dd of=$(DISK) bs=512 seek=$$((base + 280)) conv=notrunc 2>/dev/null
 	@rm -f $(BUILD)/serial.torn.log $(BUILD)/vc0.log $(CONSOLE_PIPE).in $(CONSOLE_PIPE).out
@@ -159,8 +159,11 @@ test: build
 		sh $(CONSOLE_PEER) $(CONSOLE_PIPE).out $(CONSOLE_PIPE).in - $(BUILD)/vc0.log & peer_pid=$$!; \
 		timeout 30 $(QEMU) $(QEMUFLAGS) -accel $(ACCEL) $(CPUFLAG) $(LOADFLAGS) -serial file:$(BUILD)/serial.torn.log -kernel $(BOOT_ELF) || true
 	@cat $(BUILD)/serial.torn.log
-	@read recovered newest < $(BUILD)/torn.expect; \
-	 for probe in "xero: alive" "fs-durable: recovered seq=$$recovered" "fs-reboot: recommitted seq=$$newest" "fs-reboot: ok (durable tree survived a reboot)"; do \
+	@newest=$$(cat $(BUILD)/torn.expect); \
+	 recovered=$$(grep -o "fs-durable: recovered seq=[0-9]*" $(BUILD)/serial.torn.log | head -n 1 | cut -d= -f2); \
+	 if [ -z "$$recovered" ]; then echo "FAIL: torn boot log has no recovered generation"; exit 1; fi; \
+	 if [ "$$recovered" -ne $$((newest - 1)) ]; then echo "FAIL: torn boot recovered $$recovered, want $$((newest - 1))"; exit 1; fi; \
+	 for probe in "xero: alive" "fs-durable: recovered seq=$$recovered" "fs-reboot: unsynced write survived" "fs-reboot: ok (durable tree survived a reboot)"; do \
 		grep -q "$$probe" $(BUILD)/serial.torn.log || { echo "FAIL: torn boot missing '$$probe'"; exit 1; }; \
 	done
 	@grep -q "hello from virtio console" $(BUILD)/vc0.log || { echo "FAIL: torn boot console chardev did not receive output"; exit 1; }

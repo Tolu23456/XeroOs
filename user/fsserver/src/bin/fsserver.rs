@@ -14,7 +14,7 @@
 
 use libxero::{
     attenuate, close, exit, map, memory_create, println, recv, rights, send, send_cap, unmap,
-    BootInfo,
+    BootInfo, ETIMEDOUT,
 };
 
 /// First request-ring mapping. Read-only to this process. Attachment `n` maps
@@ -56,6 +56,10 @@ const OP_SYNC: u8 = 11;
 const OP_READ_AT: u8 = 12;
 
 const PROTOCOL_VERSION: u64 = 2;
+/// Milliseconds the request loop waits for control traffic before writing a
+/// dirty tree back. A client's last reply has already been sent, so a burst of
+/// mutations coalesces into one snapshot while the client keeps running.
+const IDLE_MS: u64 = 100;
 const HEADER: usize = 64;
 /// Bytes in one ring page/slot.
 const SLOT: usize = 4096;
@@ -207,6 +211,8 @@ struct Disk {
     window: *mut u8,
     seq: u64,
     active: bool,
+    /// The live tree changed after the last successful commit.
+    dirty: bool,
 }
 
 static mut DISK: Disk = Disk {
@@ -215,6 +221,7 @@ static mut DISK: Disk = Disk {
     window: core::ptr::null_mut(),
     seq: 0,
     active: false,
+    dirty: false,
 };
 
 struct Server {
@@ -595,7 +602,36 @@ fn durable_sync(tree: &[Node; MAX_NODES], level: u64) -> Option<u64> {
     if !unsafe { disk() }.active {
         return Some(0);
     }
-    disk_commit(tree, level)
+    let committed = disk_commit(tree, level);
+    if committed.is_some() && level != 0 {
+        // SAFETY: single server thread; the tree just reached the device.
+        unsafe { disk() }.dirty = false;
+    }
+    committed
+}
+
+/// Record that the live tree changed in a way a snapshot encodes. Only a
+/// durable mount tracks it; a volatile mount has nothing to write.
+fn mark_dirty() {
+    // SAFETY: single server thread.
+    let disk = unsafe { disk() };
+    if disk.active {
+        disk.dirty = true;
+    }
+}
+
+/// Write a dirty tree back after the client has already received its reply.
+/// The request loop calls this only after `IDLE_MS` with no control traffic, so
+/// a burst of mutations coalesces into one snapshot and the writeback overlaps
+/// the client. A failed commit keeps the dirty mark: the next explicit
+/// `SYS_SYNC` retries it and reports `EIO` if the device is still failing.
+fn background_commit() {
+    // SAFETY: single server thread.
+    if !unsafe { disk() }.active || !unsafe { disk() }.dirty {
+        return;
+    }
+    // SAFETY: single server thread.
+    let _ = durable_sync(unsafe { tree() }, 1);
 }
 
 fn write_name(entry: &mut Entry, name: &[u8]) {
@@ -893,6 +929,16 @@ fn dispatch(
 ) -> (i32, u64, u64, usize) {
     // SAFETY: single server thread for the whole dispatch.
     let tree = unsafe { tree() };
+    // Every operation that changes what a record encodes marks the tree for
+    // background writeback. A request that fails early can leave a spurious
+    // mark; the cost is one extra commit, never a stale snapshot. `OP_OPEN`
+    // and `OP_SEEK` are absent because recovery resets open descriptions.
+    if matches!(
+        op,
+        OP_WRITE | OP_CREATE | OP_UNLINK | OP_CLOSE | OP_RENAME
+    ) {
+        mark_dirty();
+    }
     match op {
         OP_OPEN => {
             let Some(dir) = dir_node(tree, token) else {
@@ -1503,8 +1549,13 @@ fn serve(server: &Server, control_in: u64, control_out: u64) -> i32 {
     // enough to answer the ATTACH_PARENT that follows ATTACH_INIT.
     let mut pending = 0u64;
     loop {
-        let message = match recv(control_in, 60_000) {
+        let message = match recv(control_in, IDLE_MS) {
             Ok(message) => message,
+            // No control traffic: flush a dirty tree while the client runs.
+            Err(code) if code == ETIMEDOUT => {
+                background_commit();
+                continue;
+            }
             // Revocation makes the endpoint unusable; a finished mount is a
             // clean shutdown, not a fault.
             Err(_) => return 0,

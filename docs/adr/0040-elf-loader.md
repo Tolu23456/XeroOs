@@ -43,7 +43,8 @@ them.
   mapped `NX`). It never adds a right the header did not request, so an image
   that was read-only or non-executable in the file is not mapped writable.
 - **Bounded work.** The file is capped at 64 KiB (`MAX_IMAGE_BYTES`, shared
-  with `SYS_SPAWN`), at most 64 pages may be mapped including `.bss`, and at
+  with `SYS_SPAWN`; raised to 96 KiB by ADR-0067 while keeping the same
+  64-page mapped cap), at most 64 pages may be mapped including `.bss`, and at
   most 8 `PT_LOAD` segments are accepted. `p_filesz` bytes are copied to the
   segment's frames and the `p_memsz - p_filesz` tail is explicitly zeroed
   through the direct map.

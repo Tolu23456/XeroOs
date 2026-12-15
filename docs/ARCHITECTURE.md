@@ -621,7 +621,7 @@ the console control/multiport queues.
   a bounded buffer and parses the kernel copy; no user pointer is dereferenced.
 - **Accepted image:** ELF64, little-endian, `ET_EXEC`, `EM_X86_64`, 1–16
   program headers, at most 8 `PT_LOAD` segments, and at most 64 mapped pages
-  including `.bss`. The file is capped at 64 KiB, the same `MAX_IMAGE_BYTES` as
+  including `.bss`. The file is capped at 96 KiB, the same `MAX_IMAGE_BYTES` as
   the flat spawn path. File ranges must be inside the image, page-congruent,
   and `p_filesz <= p_memsz`; segment page ranges must not overlap.
 - **Rights:** each segment is mapped with exactly its header rights. x86 has no
@@ -1043,7 +1043,12 @@ an unlinked name stays gone, recommits a higher generation, and asserts
 `fs-reboot: ok (durable tree survived a reboot)`. A third boot runs after the
 host corrupts the newest generation's spare record: the data checksum rejects
 it, recovery falls back to the previous generation, and the supervisor re-reads
-and recommits.
+and recommits. A dirty durable tree is also committed when the server's request
+loop has been idle for 100 ms, after the reply was delivered; the first boot
+writes `tmp/lazy` without syncing, the host greps it out of the disk image, and
+the recovery boot asserts `fs-reboot: unsynced write survived`. A restart
+retires the old server before the replacement recovers, so two servers cannot
+publish the same generation. See ADR-0067.
 
 `SYS_MMAP` (39) maps a file's bytes as a private, non-executable copy: `rdi` is
 the file handle and must carry `READ`, `rsi` is a page-aligned hint or 0,
@@ -1058,10 +1063,12 @@ The `files` and `fs-mmap` probes prove the contents, zero-fill,
 overlap/flag/alignment refusals, unmap, and that a private write does not reach
 the file. See ADR-0062 and ADR-0063.
 
-Still open past M10: `MAP_SHARED`/writeback and background or log-structured
-commit for the durable backend. See `kernel/src/fsproxy.rs`, ADR-0053, ADR-0058,
-ADR-0061, ADR-0062, ADR-0063, and
-[ADR-0064](adr/0064-durable-block-filesystem.md).
+Still open past M10: `MAP_SHARED`/writeback and a log-structured commit (the
+durable backend now writes a dirty tree back in the background but still
+rewrites a full snapshot). See `kernel/src/fsproxy.rs`, ADR-0053, ADR-0058,
+ADR-0061, ADR-0062, ADR-0063,
+[ADR-0064](adr/0064-durable-block-filesystem.md), and
+[ADR-0067](adr/0067-background-writeback.md).
 
 ## Efficiency targets
 

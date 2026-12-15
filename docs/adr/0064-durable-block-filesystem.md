@@ -119,6 +119,12 @@ seeds the static tree at sequence 0. Open descriptions are not replayed;
 `refs` is reset, so a file that was unlinked but still open before a crash is
 not resurrected.
 
+The server also commits a dirty tree on its own when its request loop has been
+idle for 100 ms, after the client's reply has been sent. That background
+writeback is ADR-0067; it uses the same double-buffered commit and does not
+change the explicit `SYS_SYNC` levels. A restart retires the old server before
+starting the replacement so two servers never publish the same generation.
+
 A volatile mount keeps its historical sequence `0`; the supervisor now asserts
 that mount A's sync returns a nonzero generation, writes `tmp/durable`, syncs,
 restarts mount A, reattaches, reads the file back, syncs again, and observes a
@@ -145,8 +151,10 @@ fails on the sequence, not on a decode error.
 
 - Two durable-capable slots, one outstanding request per slot, 16 sectors per
   request. A 32-node snapshot is 288 sectors plus a superblock per commit.
-- Commit is a full snapshot, not a log. It is O(tree size) and there is no
-  background writeback; durability is only as fresh as the last `SYS_SYNC`.
+- Commit is a full snapshot, not a log. It is O(tree size). A dirty tree is
+  written back when the server has been idle for 100 ms (ADR-0067), so
+  durability is no longer tied to an explicit `SYS_SYNC`, but a crash between a
+  reply and the next idle commit still loses the unsynced write.
 - The block driver polls its two request endpoints with short deadlines and
   runs one request at a time. A hung device is reported as `EIO` to the caller;
   there is no reset-and-retry recovery yet.

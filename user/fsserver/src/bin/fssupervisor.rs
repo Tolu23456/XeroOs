@@ -30,6 +30,9 @@ const TIMEOUT_MS: u64 = 5_000;
 const HELLO: &[u8] = b"hello from fs server\n";
 const README: &[u8] = b"xero filesystem server v2\n";
 const DURABLE: &[u8] = b"durable across restart\n";
+/// Written on the first boot and deliberately never synced. The server's
+/// background writeback must commit it before the reboot.
+const LAZY: &[u8] = b"lazy across reboot\n";
 const TAG_ABOUT_TO_READ: u64 = 0x534C4F57;
 /// Kernel round trips burned between the client's report and the kill, so the
 /// child reaches its slow read before the job dies. The server's stall is much
@@ -222,6 +225,12 @@ fn run(boot: &BootInfo) -> i32 {
             if !read_exact(client_a, b"docs/readme", README) {
                 return fail("reboot readme");
             }
+            // Nothing synced `tmp/lazy`: only the server's idle writeback can
+            // have reached the disk between the first and second boot.
+            if !read_exact(client_a, b"tmp/lazy", LAZY) {
+                return fail("reboot lazy writeback");
+            }
+            println!("fs-reboot: unsynced write survived");
             // The snapshot is also the namespace commit point: `phasec` was
             // renamed to `phasec2` and that name unlinked before the commit, so
             // recovery must not resurrect either one.
@@ -533,6 +542,22 @@ fn run(boot: &BootInfo) -> i32 {
     };
     println!("fs-durable: recommitted seq={}", recovered_seq);
     println!("fs-durable: ok (snapshot, restart)");
+
+    // Background writeback: write a file on the restarted mount and never sync
+    // it. The server commits a dirty tree once its request loop goes idle, so
+    // the reboot boot must find this in a generation no client asked for.
+    let Ok(lazy_dir) = open(client_a2, b"tmp", READ_WRITE) else {
+        return fail("lazy open tmp");
+    };
+    let Ok(lazy) = create(lazy_dir, b"lazy") else {
+        return fail("lazy create");
+    };
+    if file_write(lazy, LAZY).is_err() {
+        return fail("lazy write");
+    }
+    let _ = close(lazy);
+    let _ = close(lazy_dir);
+    println!("fs-durable: lazy writeback (no sync)");
     let _ = close(client_a2);
 
     // Mount B is a separate mount and a separate server process. Revoking A's

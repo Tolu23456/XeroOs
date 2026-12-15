@@ -116,11 +116,15 @@ a third time; the data checksum rejects that image, recovery falls back to the
 previous generation, and the supervisor re-reads the file and recommits into the
 stale slot. A recovery that ignored the checksum would have accepted the newer
 sequence, so the test fails on the sequence rather than on a decode error.
-See [ADR-0064](adr/0064-durable-block-filesystem.md).
+A dirty tree is also committed when the server request loop is idle for 100 ms:
+the first boot writes `tmp/lazy` without syncing, the host finds it in the disk
+image, and the reboot boot asserts `fs-reboot: unsynced write survived`. A
+restart retires the old server before the replacement recovers so two servers
+cannot publish the same generation. See [ADR-0064](adr/0064-durable-block-filesystem.md)
+and [ADR-0067](adr/0067-background-writeback.md).
 
 Deferred beyond the milestone: a unified per-domain view of several mounted
-subtrees, shared or writable-through mappings, and background writeback or a
-log-structured commit.
+subtrees, shared or writable-through mappings, and a log-structured commit.
 
 M8 is complete: device vectors `0x50..=0x5F` route through an `IrqLine`
 capability, `SYS_IRQ_WAIT` blocks a driver on the line with deadline semantics,

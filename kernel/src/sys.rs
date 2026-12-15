@@ -212,8 +212,12 @@ const SPAWN_IN_BLOCK_BYTES: usize = 48;
 /// Largest memory object, in pages (4 MiB), so one request cannot exhaust the
 /// allocator.
 const MAX_MEMORY_PAGES: usize = 1024;
-/// Largest process image accepted by the image syscalls (64 KiB).
-pub(crate) const MAX_IMAGE_BYTES: usize = 64 * 1024;
+/// Largest process image accepted by the image syscalls (96 KiB).
+///
+/// This also bounds the one heap copy a user-supplied image costs. The loader's
+/// mapped-page cap (256 KiB) remains the real bound on address space, so this is
+/// only the file-size headroom a service image needs.
+pub(crate) const MAX_IMAGE_BYTES: usize = 96 * 1024;
 /// Frames a spawned service may hold before it must free something.
 const CHILD_SOFT_FRAMES: usize = 64;
 const CHILD_HARD_FRAMES: usize = 256;

@@ -437,9 +437,12 @@ Phase C operations `SYS_RENAME` 31, `SYS_STAT` 32, `SYS_ENUMERATE` 33, and
   a durability level (`0..=2`). A volatile mount returns committed sequence
   `0`. A durable mount writes a snapshot to the block device for levels 1 and
   2, flushes it, publishes a new superblock, flushes again, and returns the new
-  generation. Level 0 returns the current generation without writing. See
-  ADR-0064 for the layout and recovery rules. Requiring `CONTROL` on a mount
-  handle remains open because that handle type does not exist.
+  generation. Level 0 returns the current generation without writing. The
+  server also writes a dirty tree back in the background after its request loop
+  has been idle for 100 ms; an explicit sync still forces a commit. See ADR-0064
+  for the layout and recovery rules and ADR-0067 for the writeback and restart
+  ordering. Requiring `CONTROL` on a mount handle remains open because that
+  handle type does not exist.
 - **Server bootstrap/mount:** implemented as `SYS_FS_MOUNT` 35 and
   `SYS_FS_ATTACH` 36 (ADR-0053, ADR-0058). A boot-issued `FsManager` held only
   by `init` gates mount creation; the kernel checks mount epochs, publishes a
