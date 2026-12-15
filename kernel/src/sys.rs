@@ -1528,16 +1528,20 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             // handles never have that bit set, so an older caller keeps the
             // original three-register form unchanged.
             if frame.rdx & SPAWN_IN_EXTENDED == 0 {
-                frame.rax = match current_domain().cap(frame.rdx, Rights::SPAWN) {
-                    Ok(cap) => match cap.object.job() {
-                        Some(job) => match read_image(frame.rdi as usize, len) {
-                            Ok(image) => match spawn_image(&image, job.clone()) {
-                                Ok(handle) => handle,
-                                Err(code) => code,
-                            },
+                let job = if frame.rdx == 0 {
+                    Ok(crate::thread::current_job())
+                } else {
+                    current_domain().cap(frame.rdx, Rights::SPAWN).and_then(|cap| {
+                        cap.object.job().cloned().ok_or(EBADF)
+                    })
+                };
+                frame.rax = match job {
+                    Ok(job) => match read_image(frame.rdi as usize, len) {
+                        Ok(image) => match spawn_image(&image, job) {
+                            Ok(handle) => handle,
                             Err(code) => code,
                         },
-                        None => EBADF,
+                        Err(code) => code,
                     },
                     Err(code) => code,
                 };

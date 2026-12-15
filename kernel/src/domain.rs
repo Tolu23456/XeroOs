@@ -95,6 +95,7 @@ struct Mapping {
 
 /// Size of a domain's capability table.
 pub const MAX_HANDLES: usize = 64;
+pub const MAX_MAPPINGS: usize = 1024;
 
 /// Handles are `generation:47 | index:16` with bit 63 clear, so a handle stays
 /// a positive integer for user code that treats it as signed.
@@ -642,7 +643,15 @@ impl Domain {
         }
 
         let check = lineage.clone();
-        self.mappings.lock().push(Mapping {
+        let mut mappings = self.mappings.lock();
+        if mappings.len() >= MAX_MAPPINGS || mappings.try_reserve(1).is_err() {
+            drop(mappings);
+            for i in 0..object.pages() {
+                self.unmap_user_page(virt + i * 4096);
+            }
+            return false;
+        }
+        mappings.push(Mapping {
             virt,
             pages: object.pages(),
             _owner: MappingOwner::Memory {
@@ -652,6 +661,7 @@ impl Domain {
             quarantined: false,
             quarantine_generation: 0,
         });
+        drop(mappings);
         // Close the map/revoke race: the rights check in the syscall and the
         // pre-check above are not atomic with installing the PTE. If the
         // lineage was revoked while this run was being installed, remove the
