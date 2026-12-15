@@ -54,6 +54,8 @@ const OP_STAT: u8 = 9;
 const OP_ENUMERATE: u8 = 10;
 const OP_SYNC: u8 = 11;
 const OP_READ_AT: u8 = 12;
+/// Random access write that does not move the open description's offset.
+const OP_WRITE_AT: u8 = 13;
 
 const PROTOCOL_VERSION: u64 = 2;
 /// Milliseconds the request loop waits for control traffic before writing a
@@ -935,7 +937,7 @@ fn dispatch(
     // and `OP_SEEK` are absent because recovery resets open descriptions.
     if matches!(
         op,
-        OP_WRITE | OP_CREATE | OP_UNLINK | OP_CLOSE | OP_RENAME
+        OP_WRITE | OP_WRITE_AT | OP_CREATE | OP_UNLINK | OP_CLOSE | OP_RENAME
     ) {
         mark_dirty();
     }
@@ -1016,6 +1018,41 @@ fn dispatch(
             }
             // Random access must not disturb the open description's cursor.
             (0, want as u64, 0, want)
+        }
+        OP_WRITE_AT => {
+            let Some(index) = desc_index(token) else {
+                return (EBADF, 0, 0, 0);
+            };
+            if data.len() > MAX_IO {
+                return (EINVAL, 0, 0, 0);
+            }
+            // SAFETY: single server thread.
+            let desc = (unsafe { descs() })[index];
+            if !desc.used || desc.node as usize >= MAX_NODES {
+                return (EBADF, 0, 0, 0);
+            }
+            let offset = if arg0 > usize::MAX as u64 {
+                return (EINVAL, 0, 0, 0);
+            } else {
+                arg0 as usize
+            };
+            let node = &mut tree[desc.node as usize];
+            if node.is_dir || !node.writable {
+                return (EACCES, 0, 0, 0);
+            }
+            let Some(end) = offset.checked_add(data.len()) else {
+                return (ENOMEM, 0, 0, 0);
+            };
+            if end > MAX_DATA {
+                return (ENOMEM, 0, 0, 0);
+            }
+            node.data[offset..end].copy_from_slice(data);
+            if end > node.len {
+                node.len = end;
+            }
+            // `MAP_SHARED` writeback must not disturb a reader's cursor, so
+            // unlike OP_WRITE this leaves `desc.offset` alone.
+            (0, data.len() as u64, 0, 0)
         }
         OP_WRITE => {
             let Some(index) = desc_index(token) else {

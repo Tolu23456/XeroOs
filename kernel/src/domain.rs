@@ -62,7 +62,7 @@ pub struct Region {
 /// of the BAR must not disappear while a driver still has it mapped.
 enum MappingOwner {
     Memory {
-        _object: Arc<MemoryObject>,
+        object: Arc<MemoryObject>,
         lineage: Option<Arc<Revocation>>,
     },
     Device {
@@ -83,10 +83,32 @@ impl MappingOwner {
     }
 }
 
+/// A file range a `MAP_SHARED` mapping copies back when it is unmapped.
+///
+/// The mapping itself is still a private copy: the kernel has no page cache
+/// shared with the filesystem server, so "shared" means the bytes are written
+/// back through the same open description at `SYS_UNMAP`. The file handle is
+/// held for the mapping's lifetime, which is also why no capability needs to
+/// stay in the caller's table.
+pub struct FileWriteback {
+    file: Arc<crate::fs::File>,
+    offset: u64,
+    len: usize,
+}
+
+impl FileWriteback {
+    pub fn new(file: Arc<crate::fs::File>, offset: u64, len: usize) -> Self {
+        Self { file, offset, len }
+    }
+}
+
 struct Mapping {
     virt: usize,
     pages: usize,
     _owner: MappingOwner,
+    /// Present for a `MAP_SHARED` file mapping; absent for private and device
+    /// mappings.
+    writeback: Option<FileWriteback>,
     /// Revoked mappings remain here until all remote CR3 reloads acknowledge.
     quarantined: bool,
     /// Earliest generation whose acknowledgement can safely reclaim this map.
@@ -602,6 +624,23 @@ impl Domain {
         executable: bool,
         lineage: Option<Arc<Revocation>>,
     ) -> bool {
+        self.map_object_backed(object, virt, writable, executable, lineage, None)
+    }
+
+    /// As [`map_object`](Self::map_object), with an optional file writeback.
+    ///
+    /// `SYS_MMAP` `MAP_SHARED` uses this: the mapping records the file range it
+    /// must copy back, while the frames and page tables are exactly the private
+    /// path's.
+    pub fn map_object_backed(
+        self: &Arc<Self>,
+        object: &Arc<MemoryObject>,
+        virt: usize,
+        writable: bool,
+        executable: bool,
+        lineage: Option<Arc<Revocation>>,
+        writeback: Option<FileWriteback>,
+    ) -> bool {
         if virt & 0xFFF != 0 || virt == 0 || object.pages() == 0 {
             return false;
         }
@@ -669,9 +708,10 @@ impl Domain {
             virt,
             pages: object.pages(),
             _owner: MappingOwner::Memory {
-                _object: object.clone(),
+                object: object.clone(),
                 lineage,
             },
+            writeback,
             quarantined: false,
             quarantine_generation: 0,
         });
@@ -774,6 +814,7 @@ impl Domain {
                     _grant: grant.clone(),
                     lineage,
                 },
+                writeback: None,
                 quarantined: false,
                 quarantine_generation: 0,
             });
@@ -788,9 +829,14 @@ impl Domain {
     }
 
     /// Remove a shared mapping recorded by `map_object`.
-    pub fn unmap_object(&self, virt: usize, pages: usize) -> bool {
+    ///
+    /// A `MAP_SHARED` file mapping copies its bytes back before the frames are
+    /// released. The page tables are torn down either way; a writeback failure
+    /// is reported as `EIO` and the mapping is gone, so the caller cannot retry
+    /// by unmapping again.
+    pub fn unmap_object(&self, virt: usize, pages: usize) -> Result<(), u64> {
         if virt & 0xFFF != 0 || pages == 0 {
-            return false;
+            return Err(crate::user::EINVAL);
         }
         let mut mappings = self.mappings.lock();
         let Some(index) = mappings
@@ -799,18 +845,73 @@ impl Domain {
                 !mapping.quarantined && mapping.virt == virt && mapping.pages == pages
             })
         else {
-            return false;
+            return Err(crate::user::EINVAL);
         };
         // Hold the pin until the PTEs are gone, then release it. Dropping it
         // first could free the frames while a stale translation still exists.
         let mapping = mappings.remove(index);
         drop(mappings);
 
+        // Writeback runs while the mapping still owns its frames, so dropping
+        // the object cannot free them mid-copy. Access that races an unmap is
+        // undefined at the syscall boundary, exactly as a private unmap is.
+        let outcome = self.writeback_mapping(&mapping);
         for i in 0..pages {
             self.unmap_user_page(virt + i * 4096);
         }
         drop(mapping);
-        true
+        outcome
+    }
+
+    /// Copy a `MAP_SHARED` mapping's bytes back through its file description.
+    ///
+    /// The loop reads from the object's own frames through the direct map, so
+    /// the user cannot have remapped or freed them, and writes in chunks that
+    /// fit the proxy's inline slot. Only an explicit unmap reaches here:
+    /// revocation and teardown deliberately drop mappings without I/O.
+    fn writeback_mapping(&self, mapping: &Mapping) -> Result<(), u64> {
+        let Some(backing) = &mapping.writeback else {
+            return Ok(());
+        };
+        let MappingOwner::Memory { object, .. } = &mapping._owner else {
+            return Ok(());
+        };
+        let mut buffer = [0u8; 512];
+        let mut done = 0usize;
+        while done < backing.len {
+            let chunk = (backing.len - done).min(buffer.len());
+            let mut copied = 0usize;
+            while copied < chunk {
+                let index = (done + copied) / 0x1000;
+                let in_page = (done + copied) % 0x1000;
+                let span = (0x1000 - in_page).min(chunk - copied);
+                let Some(frame) = object.frame(index) else {
+                    return Err(crate::cap::EIO);
+                };
+                let source = crate::memory::phys_to_virt(frame) as *const u8;
+                // SAFETY: `frame` belongs to the object this mapping pins, the
+                // direct map makes it readable in ring 0, and `in_page + span`
+                // stays inside that 4 KiB page while `copied + span` stays
+                // inside `buffer`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        source.add(in_page),
+                        buffer.as_mut_ptr().add(copied),
+                        span,
+                    );
+                }
+                copied += span;
+            }
+            match backing
+                .file
+                .write_at(backing.offset + done as u64, &buffer[..chunk])
+            {
+                Ok(count) if count == chunk => {}
+                _ => return Err(crate::cap::EIO),
+            }
+            done += chunk;
+        }
+        Ok(())
     }
 
     /// Remove one private region and free its frames.
@@ -1795,7 +1896,7 @@ pub fn self_test() {
         crate::arch::x86_64::write_cr3(kernel_root as u64);
     }
     assert!(
-        mapper.unmap_object(PIN_TEST, 1),
+        mapper.unmap_object(PIN_TEST, 1).is_ok(),
         "memobj: pin unmap"
     );
 

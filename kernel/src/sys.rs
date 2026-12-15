@@ -193,6 +193,15 @@ const MAX_INHERIT: usize = 8;
 
 /// Largest private file mapping `SYS_MMAP` accepts, in pages (256 KiB).
 const MAX_MMAP_PAGES: usize = 64;
+/// `SYS_MMAP` flag: make the copy writable.
+const MMAP_WRITE: u64 = 1;
+/// `SYS_MMAP` flag: write the mapping back to the file at `SYS_UNMAP`.
+///
+/// Requires `MMAP_WRITE` and a handle carrying `WRITE`. The mapping is still a
+/// private copy; there is no page cache shared with the file's owner, so two
+/// mappings are not coherent and writeback is last-unmap-wins over the mapped
+/// range. See ADR-0068.
+const MMAP_SHARED: u64 = 1 << 1;
 /// First address the kernel considers when `SYS_MMAP` is given no hint.
 ///
 /// It is well above the flat image base (`0x40_0000`) and well below the ELF
@@ -1449,10 +1458,9 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             };
         }
         SYS_UNMAP => {
-            frame.rax = if current_domain().unmap_object(frame.rdi as usize, frame.rsi as usize) {
-                0
-            } else {
-                EINVAL
+            frame.rax = match current_domain().unmap_object(frame.rdi as usize, frame.rsi as usize) {
+                Ok(()) => 0,
+                Err(code) => code,
             };
         }
         SYS_NAMESPACE_CREATE => {
@@ -1568,7 +1576,23 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             let offset = frame.r10;
             let len = frame.rdx as usize;
             let hint = frame.rsi as usize;
-            frame.rax = match domain.cap(frame.rdi, Rights::READ) {
+            // Reject unknown flags and a shared mapping without write access
+            // before any capability lookup or frame is allocated.
+            if flags & !(MMAP_WRITE | MMAP_SHARED) != 0
+                || (flags & MMAP_SHARED != 0 && flags & MMAP_WRITE == 0)
+            {
+                frame.rax = EINVAL;
+                return;
+            }
+            // A private write never reaches the file, so READ alone can make a
+            // writable private copy. Shared writeback does write through the
+            // file description, so it also needs WRITE on the handle.
+            let required = if flags & MMAP_SHARED != 0 {
+                Rights::READ.union(Rights::WRITE)
+            } else {
+                Rights::READ
+            };
+            frame.rax = match domain.cap(frame.rdi, required) {
                 Ok(cap) => match cap.object.file() {
                     Some(file) => match mmap_file(&domain, file, hint, len, offset, flags) {
                         Ok(base) => base as u64,
@@ -3212,13 +3236,16 @@ fn run_image2(image: &[u8], arg: usize, arg2: usize) -> ! {
 /// is free, so a mapping cannot shadow code, a stack, or another object.
 fn mmap_file(
     domain: &Arc<Domain>,
-    file: &crate::fs::File,
+    file: &Arc<crate::fs::File>,
     hint: usize,
     len: usize,
     offset: u64,
     flags: u64,
 ) -> Result<usize, u64> {
-    if len == 0 || flags & !1 != 0 || offset & 0xFFF != 0 {
+    if len == 0 || flags & !(MMAP_WRITE | MMAP_SHARED) != 0 || offset & 0xFFF != 0 {
+        return Err(EINVAL);
+    }
+    if flags & MMAP_SHARED != 0 && flags & MMAP_WRITE == 0 {
         return Err(EINVAL);
     }
     let pages = len.checked_add(0xFFF).ok_or(EINVAL)? / 0x1000;
@@ -3250,6 +3277,10 @@ fn mmap_file(
     // existing `SYS_UNMAP` path releases both the PTEs and the frames.
     let object = Arc::new(MemoryObject::new(pages, domain).ok_or(ENOMEM)?);
     let mut buffer = [0u8; 512];
+    // `copied` is the file prefix that exists inside the mapping. A shared
+    // writeback writes exactly that prefix back, so mapping past EOF never
+    // extends the file with the zero fill the copy added.
+    let mut copied = 0usize;
     for index in 0..pages {
         let Some(frame) = object.frame(index) else {
             return Err(ENOMEM);
@@ -3279,9 +3310,26 @@ fn mmap_file(
                 break;
             }
         }
+        copied = copied.max(index * 0x1000 + in_page);
     }
 
-    if !domain.map_object(&object, base, flags & 1 != 0, false, None) {
+    let writeback = if flags & MMAP_SHARED != 0 {
+        Some(crate::domain::FileWriteback::new(
+            file.clone(),
+            offset,
+            copied,
+        ))
+    } else {
+        None
+    };
+    if !domain.map_object_backed(
+        &object,
+        base,
+        flags & MMAP_WRITE != 0,
+        false,
+        None,
+        writeback,
+    ) {
         return Err(EINVAL);
     }
     Ok(base)

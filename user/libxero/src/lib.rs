@@ -401,12 +401,21 @@ pub fn seek(file: u64, offset: i64, whence: u8) -> Result<u64> {
 
 /// `SYS_MMAP` flag: make the private mapping writable.
 pub const MMAP_WRITE: u64 = 1;
-
-/// Map `len` bytes of `file` privately at `offset`, which must be page-aligned.
+/// `SYS_MMAP` flag: write the mapping back to the file at `munmap`.
 ///
-/// `hint` is a page-aligned address or `0` to let the kernel choose. Writes stay
-/// in the mapping and never reach the file, and the mapping is never executable.
-/// Bytes past EOF are zero-filled. Returns the mapped base address.
+/// Requires [`MMAP_WRITE`] and a handle opened for writing. The mapping is
+/// still a private copy, not a coherent page cache: two mappings of one file
+/// do not observe each other, and the writeback copies the whole mapped range
+/// at `munmap`, so the last unmap wins. See ADR-0068.
+pub const MMAP_SHARED: u64 = 2;
+
+/// Map `len` bytes of `file` at `offset`, which must be page-aligned.
+///
+/// `hint` is a page-aligned address or `0` to let the kernel choose. A private
+/// mapping's writes stay in the mapping and never reach the file; with
+/// [`MMAP_SHARED`] the mapped range is written back by [`munmap`] instead. The
+/// mapping is never executable, and bytes past EOF are zero-filled. Returns the
+/// mapped base address.
 pub fn mmap(file: u64, offset: u64, len: usize, flags: u64, hint: usize) -> Result<usize> {
     // SAFETY: no user pointer is passed; the kernel validates the handle, range,
     // and flags, and writes only to its own mapping table.

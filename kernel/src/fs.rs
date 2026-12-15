@@ -878,6 +878,42 @@ impl File {
         Ok(input.len())
     }
 
+    /// Write at an absolute offset without moving this description's cursor.
+    ///
+    /// `SYS_MMAP` `MAP_SHARED` writeback uses this so copying a mapping back
+    /// cannot disturb a concurrent reader sharing the same description. The
+    /// write may grow the file, charged exactly like [`write`](Self::write).
+    pub fn write_at(&self, offset: u64, input: &[u8]) -> Result<usize, u64> {
+        if let FileBackend::ServerProxy(proxy) = &self.backend {
+            return crate::fsproxy::write_at(self, proxy, offset, input);
+        }
+        if !self.node.writable() {
+            return Err(EACCES);
+        }
+        let Some(data) = self.node.data() else {
+            return Err(EINVAL);
+        };
+        let start = usize::try_from(offset).map_err(|_| EINVAL)?;
+        let end = start.checked_add(input.len()).ok_or(ENOMEM)?;
+        if end > MAX_FILE_BYTES {
+            return Err(ENOMEM);
+        }
+        let mut data = data.lock();
+        if end > data.len() {
+            let extra = end - data.len();
+            if !charge(&self.node.quota, extra) {
+                return Err(ENOMEM);
+            }
+            if data.try_reserve(extra).is_err() {
+                uncharge(&self.node.quota, extra);
+                return Err(ENOMEM);
+            }
+            data.resize(end, 0);
+        }
+        data[start..end].copy_from_slice(input);
+        Ok(input.len())
+    }
+
     /// Metadata for this open description's node.
     pub fn stat(&self) -> Stat {
         self.node.stat()

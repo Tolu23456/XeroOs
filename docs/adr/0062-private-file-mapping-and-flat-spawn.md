@@ -98,9 +98,10 @@ changes.
 - The `jobs` probe spawns a flat child with one inherited endpoint and one
   argument; the child checks the header and sends a word back through the
   inherited handle.
-- Server-backed `mmap`, `MAP_SHARED`, writeback, and executable mappings remain
-  open. Each needs a real wire operation or a new policy decision, not merely a
-  new syscall number.
+- Server-backed `mmap` was lifted by ADR-0063's `READ_AT`. `MAP_SHARED` and
+  writeback are defined by ADR-0068 as a copy written back at `SYS_UNMAP`; they
+  are not coherent shared pages. Executable mappings remain open and would need
+  a new policy decision, not merely a new syscall number.
 
 ## Alternatives considered
 

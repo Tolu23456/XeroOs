@@ -17,7 +17,7 @@ use libxero::{
     attenuate, close, create, enumerate, exit, file_write, fs_attach, fs_mount, job_kill, map,
     mkdir, mmap, munmap, open, ping, println, read, recv, rename, revoke, rights, rmdir, seek,
     send_cap, spawn_fds, stat, sync, unlink, wait, BootInfo, DirEntry, EACCES, ENOENT, ESTALE,
-    MMAP_WRITE,
+    EINVAL, MMAP_SHARED, MMAP_WRITE,
 };
 
 const MODE_CREATE: u64 = 0;
@@ -33,6 +33,10 @@ const DURABLE: &[u8] = b"durable across restart\n";
 /// Written on the first boot and deliberately never synced. The server's
 /// background writeback must commit it before the reboot.
 const LAZY: &[u8] = b"lazy across reboot\n";
+/// Initial contents of the `MAP_SHARED` probe file, and the in-place update the
+/// mapping writes back at `munmap`.
+const SHARED_INITIAL: &[u8] = b"shared-mapping-v1\n";
+const SHARED_UPDATED: &[u8] = b"Xhared-mapping-v1\n";
 const TAG_ABOUT_TO_READ: u64 = 0x534C4F57;
 /// Kernel round trips burned between the client's report and the kill, so the
 /// child reaches its slow read before the job dies. The server's stall is much
@@ -231,6 +235,12 @@ fn run(boot: &BootInfo) -> i32 {
                 return fail("reboot lazy writeback");
             }
             println!("fs-reboot: unsynced write survived");
+            // `tmp/shared` only held SHARED_UPDATED because `SYS_UNMAP` wrote the
+            // shared mapping back before the first boot's sync committed it.
+            if !read_exact(client_a, b"tmp/shared", SHARED_UPDATED) {
+                return fail("reboot shared writeback");
+            }
+            println!("fs-reboot: shared writeback survived");
             // The snapshot is also the namespace commit point: `phasec` was
             // renamed to `phasec2` and that name unlinked before the commit, so
             // recovery must not resurrect either one.
@@ -302,6 +312,71 @@ fn run(boot: &BootInfo) -> i32 {
     }
     let _ = close(map_file);
     println!("fs-mmap: ok (server-backed private copy)");
+
+    // `MAP_SHARED` is writeback, not coherence: the mapping is still a private
+    // copy, but `SYS_UNMAP` copies the mapped prefix back through the file
+    // description. The kernel requires `WRITE` on the handle, so the file is
+    // created (read-write) rather than reopened read-only.
+    let Ok(shared_dir) = open(client_a, b"tmp", READ_WRITE) else {
+        return fail("shared open tmp");
+    };
+    let Ok(shared) = create(shared_dir, b"shared") else {
+        return fail("shared create");
+    };
+    if file_write(shared, SHARED_INITIAL).is_err() {
+        return fail("shared write");
+    }
+    let shared_map = match mmap(
+        shared,
+        0,
+        SHARED_INITIAL.len(),
+        MMAP_SHARED | MMAP_WRITE,
+        0,
+    ) {
+        Ok(base) => base,
+        Err(code) => return fail_code("shared mmap", code),
+    };
+    // SAFETY: the mapping is writable over `SHARED_INITIAL.len()` bytes.
+    unsafe {
+        *(shared_map as *mut u8) = b'X';
+    }
+    // Nothing has been written back while the mapping is live.
+    if seek(shared, 0, 0).is_err() || !read_exact_handle(shared, SHARED_INITIAL) {
+        return fail("shared wrote through before unmap");
+    }
+    if munmap(shared_map, 1).is_err() {
+        return fail("shared munmap");
+    }
+    // The unmap copied the range back without moving the description cursor on
+    // any other request, and the file now holds the mapped bytes.
+    if seek(shared, 0, 0).is_err() || !read_exact_handle(shared, SHARED_UPDATED) {
+        return fail("shared writeback");
+    }
+    // Shared without write is contradictory; the kernel refuses it before it
+    // allocates any frame.
+    match mmap(shared, 0, SHARED_UPDATED.len(), MMAP_SHARED, 0) {
+        Err(code) if code == EINVAL => {}
+        _ => return fail("shared without write"),
+    }
+    // A read-only description never gains the WRITE right, so a shared request
+    // against it is refused even though the node itself is writable.
+    let Ok(shared_ro) = open(client_a, b"tmp/shared", READ) else {
+        return fail("shared reopen read-only");
+    };
+    match mmap(
+        shared_ro,
+        0,
+        SHARED_UPDATED.len(),
+        MMAP_SHARED | MMAP_WRITE,
+        0,
+    ) {
+        Err(code) if code == EACCES => {}
+        _ => return fail("shared read-only handle"),
+    }
+    let _ = close(shared_ro);
+    let _ = close(shared);
+    let _ = close(shared_dir);
+    println!("fs-mmap: ok (shared writeback at unmap)");
 
     if !read_exact(client_a, b"hello", HELLO) {
         return fail("read hello");

@@ -131,6 +131,11 @@ pub const OP_ENUMERATE: u8 = 10;
 pub const OP_SYNC: u8 = 11;
 /// Random access read that does not move the server-side description offset.
 pub const OP_READ_AT: u8 = 12;
+/// Random access write that does not move the server-side description offset.
+///
+/// `SYS_MMAP` `MAP_SHARED` writeback uses this to copy a mapping back without
+/// disturbing a concurrent reader's cursor.
+pub const OP_WRITE_AT: u8 = 13;
 
 /// Trusted directory backend tag. User buffers never supply this value.
 #[derive(Clone)]
@@ -1360,6 +1365,43 @@ pub fn read_at(
     }
     let count = reply.arg0 as usize;
     if count > reply.payload || count > out.len() {
+        return Err(EIO);
+    }
+    Ok(count)
+}
+
+/// Write at an absolute offset without moving the server-side description
+/// cursor. Used by `SYS_MMAP` `MAP_SHARED` writeback on the unmap path; the
+/// data already lives in kernel memory, so `rpc` copies it into the slot.
+pub fn write_at(
+    file: &File,
+    proxy: &ServerProxy,
+    offset: u64,
+    data: &[u8],
+) -> Result<usize, u64> {
+    if data.is_empty() || data.len() > MAX_IO {
+        return Err(EINVAL);
+    }
+    let attachment = check_proxy(proxy, file.authority())?;
+    let reply = rpc(
+        &attachment,
+        proxy.epoch,
+        OP_WRITE_AT,
+        proxy.token,
+        offset,
+        0,
+        &[],
+        data,
+        None,
+        &mut [],
+        None,
+        deadline(),
+    )?;
+    if reply.status != 0 {
+        return Err(map_wire_error(reply.status));
+    }
+    let count = reply.arg0 as usize;
+    if count != data.len() {
         return Err(EIO);
     }
     Ok(count)

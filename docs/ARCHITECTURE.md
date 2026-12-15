@@ -1050,25 +1050,35 @@ the recovery boot asserts `fs-reboot: unsynced write survived`. A restart
 retires the old server before the replacement recovers, so two servers cannot
 publish the same generation. See ADR-0067.
 
-`SYS_MMAP` (39) maps a file's bytes as a private, non-executable copy: `rdi` is
-the file handle and must carry `READ`, `rsi` is a page-aligned hint or 0,
-`rdx` the length, `r10` the page-aligned file offset, and `r8` bit 0 selects a
-writable mapping. The kernel copies into fresh frames before installing the
-mapping, charges them to the caller's domain and job, zero-fills past EOF, and
-refuses overlap, reserved flags, bad alignment, and more than 64 pages. Writes
-never reach the file, and `SYS_UNMAP` releases the mapping through the existing
-mapping list. The in-kernel tmpfs and the server proxy both support it; the proxy uses a
-wire `READ_AT` operation that does not disturb the shared description's cursor.
-The `files` and `fs-mmap` probes prove the contents, zero-fill,
-overlap/flag/alignment refusals, unmap, and that a private write does not reach
-the file. See ADR-0062 and ADR-0063.
+`SYS_MMAP` (39) maps a file's bytes as a non-executable copy: `rdi` is the
+file handle and must carry `READ`, `rsi` is a page-aligned hint or 0, `rdx` the
+length, `r10` the page-aligned file offset, and `r8` bit 0 selects a writable
+mapping. The kernel copies into fresh frames before installing the mapping,
+charges them to the caller's domain and job, zero-fills past EOF, and refuses
+overlap, reserved flags, bad alignment, and more than 64 pages. A private
+write never reaches the file, and `SYS_UNMAP` releases the mapping through the
+existing mapping list. The in-kernel tmpfs and the server proxy both support
+it; the proxy uses a wire `READ_AT` operation that does not disturb the shared
+description's cursor.
 
-Still open past M10: `MAP_SHARED`/writeback and a log-structured commit (the
-durable backend now writes a dirty tree back in the background but still
-rewrites a full snapshot). See `kernel/src/fsproxy.rs`, ADR-0053, ADR-0058,
-ADR-0061, ADR-0062, ADR-0063,
-[ADR-0064](adr/0064-durable-block-filesystem.md), and
-[ADR-0067](adr/0067-background-writeback.md).
+`r8` bit 1 is `MMAP_SHARED`: it requires bit 0 and `WRITE` on the handle, and
+makes `SYS_UNMAP` copy the mapped prefix back through a wire `WRITE_AT`
+operation before the frames are released. This is writeback, not coherence: the
+mapping is still a private copy, two mappings do not observe each other, and
+the whole mapped prefix is written back last-unmap-wins. Mapping past EOF never
+extends the file, and revocation or process teardown discards a mapping without
+I/O. A failed writeback removes the mapping and returns `EIO`. The `files` and
+`fs-mmap` probes prove the contents, zero-fill, overlap/flag/alignment
+refusals, unmap, that a private write does not reach the file, and that a shared
+unmap does; the reboot boot re-reads the shared file. See ADR-0062, ADR-0063,
+and ADR-0068.
+
+Still open past M10: a log-structured commit (the durable backend now writes a
+dirty tree back in the background but still rewrites a full snapshot) and
+executable mappings. See `kernel/src/fsproxy.rs`, ADR-0053, ADR-0058, ADR-0061,
+ADR-0062, ADR-0063, [ADR-0064](adr/0064-durable-block-filesystem.md),
+[ADR-0067](adr/0067-background-writeback.md), and
+[ADR-0068](adr/0068-map-shared-writeback.md).
 
 ## Efficiency targets
 

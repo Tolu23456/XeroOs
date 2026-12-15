@@ -342,7 +342,7 @@ pub fn self_test() -> bool {
     }
 
     // Re-map read-only and confirm WRITABLE is the only bit that changed.
-    ok &= domain.unmap_object(virt, 1);
+    ok &= domain.unmap_object(virt, 1).is_ok();
     ok &= domain.map_mmio(&grant, 0, virt, false, Some(cap.lineage()));
     match translate_flags_in(domain.root(), virt) {
         Some((mapped, flags)) => {

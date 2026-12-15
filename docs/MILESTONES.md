@@ -123,8 +123,15 @@ restart retires the old server before the replacement recovers so two servers
 cannot publish the same generation. See [ADR-0064](adr/0064-durable-block-filesystem.md)
 and [ADR-0067](adr/0067-background-writeback.md).
 
+`MMAP_SHARED` is writeback, not coherence: it maps a private copy and copies
+the mapped prefix back to the file at `SYS_UNMAP`, through a server wire
+`WRITE_AT` operation that leaves the description cursor alone. The probe proves
+the file is untouched while the mapping is live, holds the mapped bytes after
+`munmap`, and the reboot boot re-reads them from the durable snapshot. See
+[ADR-0068](adr/0068-map-shared-writeback.md).
+
 Deferred beyond the milestone: a unified per-domain view of several mounted
-subtrees, shared or writable-through mappings, and a log-structured commit.
+subtrees, coherent shared mappings, and a log-structured commit.
 
 M8 is complete: device vectors `0x50..=0x5F` route through an `IrqLine`
 capability, `SYS_IRQ_WAIT` blocks a driver on the line with deadline semantics,

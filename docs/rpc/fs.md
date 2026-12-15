@@ -278,6 +278,10 @@ header. The following arguments are normative:
 - `READ_AT`: file token, `arg0` file offset, `arg1` requested byte count; reply
   `arg0` is bytes read and payload carries returned bytes without advancing the
   server descriptor offset.
+- `WRITE_AT`: file token, `arg0` file offset, inline data bounded by the slot;
+  reply `arg0` is bytes committed. It does not advance the server descriptor
+  offset and grows the node like `WRITE`. `SYS_MMAP` `MAP_SHARED` uses it to
+  copy a mapping back at `SYS_UNMAP` (ADR-0068).
 - `CLOSE`: token in `client_token`; no payload; success releases the server
   reference.
 
@@ -451,10 +455,14 @@ Phase C operations `SYS_RENAME` 31, `SYS_STAT` 32, `SYS_ENUMERATE` 33, and
   server is a new epoch, and an old proxy returns `ESTALE`. Delivering reduced
   server-side rights uses a kernel-internal attenuated-transfer helper, so the
   server cannot re-grant a mount. File `mmap` remains separate.
-- **File bulk mapping:** `SYS_MMAP` 39 now maps a file range as a private copy
-  in fresh frames (ADR-0062), using `READ_AT` on a proxy file (ADR-0063). The
-  shared-memory rings described here remain explicit I/O bulk transport, not
-  `MAP_SHARED` or writeback.
+- **File bulk mapping:** `SYS_MMAP` 39 maps a file range as a copy in fresh
+  frames (ADR-0062), using `READ_AT` on a proxy file (ADR-0063). Bit 0
+  `MMAP_WRITE` makes the copy writable; bit 1 `MMAP_SHARED` (ADR-0068) writes
+  the mapped prefix back through `WRITE_AT` at `SYS_UNMAP` and requires `WRITE`
+  on the handle. Any other bit, and `MMAP_SHARED` without `MMAP_WRITE`, returns
+  `EINVAL`; a handle without `WRITE` returns `EACCES` for a shared request. A
+  shared mapping is writeback, not coherent shared pages. The shared-memory
+  rings described here remain explicit I/O bulk transport.
 - **Ring ownership for a kernel proxy:** ADR-0053 selects two 9-page one-way
   `MemoryObject`s: a kernel-proxy-produced request ring and a server-produced
   reply ring. Each producer has write access and the consumer has read-only
