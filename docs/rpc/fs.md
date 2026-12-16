@@ -29,10 +29,13 @@ same subtree inside that mount.
 
 A namespace may bind a mount or a subtree under several names. Those names are
 only names-to-capabilities, matching the current `Namespace` implementation;
-the server does not implement a global name lookup. Rebinding a namespace name
-uses the existing revocation rule: the old lineage, including handles already
-resolved from the name, is revoked. A namespace rebind therefore cannot leave a
-client proxy live by accident.
+the server does not implement a global name lookup. `SYS_OPEN` and `SYS_STAT`
+also take a namespace handle, where the first component of an absolute path is a
+mount name and the remainder is resolved inside that mount; the kernel does the
+split and the server still sees one relative path below one token. Rebinding a
+namespace name uses the existing revocation rule: the old lineage, including
+handles already resolved from the name, is revoked. A namespace rebind therefore
+cannot leave a client proxy live by accident.
 
 Per-mount servers make failure and revocation local. Restarting a package-store
 server invalidates that mount's handles without invalidating unrelated mounts.
@@ -181,8 +184,8 @@ capability: the proxy masks requested rights against the rights in the kernel
 
 | Operation | Required capability/right | Kernel proxy check | Server check |
 |---|---|---|---|
-| `LOOKUP` | `LOOKUP` on a `Dir` | live lineage, mount/epoch, subtree token, path bounds, `..` refusal | token is a directory, path stays below token, name exists |
-| `OPEN` | `LOOKUP` on parent `Dir`; requested `READ`/`WRITE` on resulting `File` | parent lineage and requested rights; install a narrowed `File` proxy | node type, read/write policy, open-description creation |
+| `LOOKUP` | `LOOKUP` on a `Dir`, or on a `Namespace` for a mount name | live lineage, mount/epoch, subtree token, path bounds, `..` refusal | token is a directory, path stays below token, name exists |
+| `OPEN` | `LOOKUP` on parent `Dir`, or on a `Namespace` plus a mount name in the path; requested `READ`/`WRITE` on resulting `File` | parent lineage and requested rights; install a narrowed `File` proxy | node type, read/write policy, open-description creation |
 | `READ` | `READ` on `File` | live file lineage, buffer/ring bounds | open description and read permission; offset update |
 | `WRITE` | `WRITE` on `File` | live file lineage, source/ring bounds | node writable, quota, write and offset semantics |
 | `SEEK` | any live `File` handle (`Rights::NONE` liveness check today) | file token and offset bounds | offset/whence validity |
@@ -428,11 +431,12 @@ Phase C operations `SYS_RENAME` 31, `SYS_STAT` 32, `SYS_ENUMERATE` 33, and
   `arg0`, the source name as the path field, and the destination name in the
   payload after it.
 - **`STAT`:** implemented as `SYS_STAT` 32. Takes a `Dir` handle and relative
-  path, or a live file/dir handle (`rdx` zero), and writes a fixed 32-byte
-  struct `{size, is_dir, writable, children}` as four little-endian `u64`s to
-  `r10`; `r8` must be at least 32. Requires `LOOKUP` for a path and only
-  liveness for the object handle. A server mount answers `STAT` from either a
-  directory token or an open-description token.
+  path, a `Namespace` handle and an absolute mount path, or a live file/dir
+  handle (`rdx` zero), and writes a fixed 32-byte struct
+  `{size, is_dir, writable, children}` as four little-endian `u64`s to `r10`;
+  `r8` must be at least 32. Requires `LOOKUP` for a path and only liveness for
+  the object handle; a namespace handle needs a non-empty path. A server mount
+  answers `STAT` from either a directory token or an open-description token.
 - **`ENUMERATE`:** implemented as `SYS_ENUMERATE` 33. Takes a `Dir` handle,
   cursor, destination, and byte length (`rdx`/`r10`; the length must be a
   multiple of 48). Writes up to `length / 48` records of

@@ -873,6 +873,16 @@ the console control/multiport queues.
   `NAMESPACE` rights; `SYS_BIND` (12) takes a namespace handle, name pointer and
   length, and a capability handle; `SYS_LOOKUP` (13) takes the same name and
   returns a fresh handle, or `ENOENT`.
+- **Mount view:** `SYS_OPEN` (25) and `SYS_STAT` (32) also accept a namespace
+  handle. An absolute path is split into a leading mount name and a remainder:
+  the name is resolved through the entry's stored capability and the remainder
+  is opened or stat'ed by that entry's backend, so one handle reaches several
+  mounts and every result intersects the entry's rights. A name is one path
+  component — bind rejects `/`, `.`, and `..` — an empty remainder hands out the
+  entry capability for a directory, and a non-directory entry opened by path is
+  `EINVAL` because an open description owns one cursor. `..` stays the backend's
+  containment rule, so a path cannot climb out of the mount it entered. See
+  ADR-0071.
 - **Proof:** `init` creates a namespace, binds an endpoint as `echo`, proves the
   bound handle now returns `EBADF`, resolves the name, and sends and receives on
   the resolved handle. The monitor reports `xero: namespace ok`. A kernel
@@ -896,8 +906,10 @@ the console control/multiport queues.
   endpoint/namespace cycle 2000 times and requires `EACCES` every time, so a
   refused cycle cannot drain the heap. The monitor reports
   `caps : ok (attenuation and revocation)`.
-- **Not yet:** names are flat, there is no directory or inheritance, and lookup
-  does not attenuate per requester beyond the rights the entry already holds.
+- **Not yet:** names are flat — one namespace has no nested namespaces and no
+  directory of mounts — and lookup does not attenuate per requester beyond the
+  rights the entry already holds. A path below a name belongs to the mount's own
+  backend, not to the namespace.
 
 ## Threads and SMP (M3)
 
@@ -1014,7 +1026,10 @@ job, charged on creation and refunded when the last reference drops. A
 per-domain namespace binds a
 subtree under a name and resolves
 it to a fresh handle, so the mount view is a name-to-capability table inside the
-domain rather than a kernel path table. Unlinking a file drops the name while an
+domain rather than a kernel path table. `SYS_OPEN` and `SYS_STAT` accept that
+namespace handle plus an absolute path whose first component names a mount, so
+one handle crosses into any published subtree while the entry's rights still cap
+the result. Unlinking a file drops the name while an
 open description keeps the bytes alive; removing a non-empty directory needs a
 recursive policy that does not exist yet, so it is refused. `SYS_CREATE` (29)
 and `SYS_UNLINK` (30) read a mode word from `r10`: bit 0 creates an empty
@@ -1117,8 +1132,9 @@ range at map time). See
 [ADR-0064](adr/0064-durable-block-filesystem.md),
 [ADR-0067](adr/0067-background-writeback.md),
 [ADR-0068](adr/0068-map-shared-writeback.md),
-[ADR-0069](adr/0069-executable-file-mappings.md), and
-[ADR-0070](adr/0070-log-structured-commit.md).
+[ADR-0069](adr/0069-executable-file-mappings.md),
+[ADR-0070](adr/0070-log-structured-commit.md), and
+[ADR-0071](adr/0071-namespace-path-resolution.md).
 
 ## Efficiency targets
 

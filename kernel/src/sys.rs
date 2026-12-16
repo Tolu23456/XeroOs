@@ -1178,6 +1178,100 @@ fn open_node(
     }
 }
 
+/// Split a path into its leading mount name and the rest.
+///
+/// Leading and repeated separators are skipped, so `/mnt/a`, `mnt/a`, and
+/// `//mnt//a` all resolve `mnt` and then `a`. The remainder keeps whatever
+/// separator it started with, which both directory backends skip, and is only
+/// separators when the path names the mount itself.
+fn split_mount(path: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut start = 0;
+    while start < path.len() && path[start] == b'/' {
+        start += 1;
+    }
+    if start == path.len() {
+        return None;
+    }
+    let end = path[start..]
+        .iter()
+        .position(|&byte| byte == b'/')
+        .map_or(path.len(), |index| start + index);
+    Some((&path[start..end], &path[end..]))
+}
+
+/// True when `rest` names no component below its mount.
+fn mount_remainder_is_empty(rest: &[u8]) -> bool {
+    rest.iter().all(|&byte| byte == b'/')
+}
+
+/// Open `path` inside `dir`, through whichever backend owns it.
+fn open_in_dir(
+    domain: &Domain,
+    dir: &Arc<crate::fs::Dir>,
+    parent: Rights,
+    path: &[u8],
+    read: bool,
+    write: bool,
+) -> u64 {
+    match dir.server_proxy() {
+        Some(proxy) => match crate::fsproxy::open(domain, dir, proxy, path, read, write, parent) {
+            Ok(handle) => handle,
+            Err(code) => code,
+        },
+        None => match dir.resolve(path) {
+            Ok(node) => open_node(domain, node, read, write, parent),
+            Err(code) => code,
+        },
+    }
+}
+
+/// Open a path whose first component names a namespace entry.
+///
+/// This is what makes a namespace a mount view: one handle names several
+/// subtrees by mount name, and an absolute path crosses into one of them. The
+/// mount name is resolved with the capability the namespace stores, so the
+/// caller needs `LOOKUP` on the namespace and nothing more; the remainder is
+/// then opened inside the entry, and every new handle intersects that entry's
+/// rights. Nothing here widens: an entry without `LOOKUP` cannot be traversed,
+/// and `..` is still refused by the directory backend, so a path cannot climb
+/// out of the mount it entered.
+fn open_in_namespace(
+    domain: &Domain,
+    namespace: &crate::cap::Namespace,
+    path: &[u8],
+    read: bool,
+    write: bool,
+) -> u64 {
+    let Some((mount, rest)) = split_mount(path) else {
+        return EINVAL;
+    };
+    if mount == b".." {
+        return EACCES;
+    }
+    let Some(entry) = namespace.lookup(mount) else {
+        return ENOENT;
+    };
+    if mount_remainder_is_empty(rest) {
+        // Opening the mount point hands out the entry's directory capability,
+        // as `SYS_LOOKUP` would, so a rebind revokes it. A non-directory entry
+        // is refused because that capability owns one cursor; name it with
+        // `SYS_LOOKUP` instead.
+        return if entry.object.dir().is_some() {
+            domain.install(entry).unwrap_or(ENOMEM)
+        } else {
+            EINVAL
+        };
+    }
+    let Some(dir) = entry.object.dir() else {
+        return EACCES;
+    };
+    if !entry.allows(Rights::LOOKUP) {
+        return EACCES;
+    }
+    let parent = entry.rights;
+    open_in_dir(domain, dir, parent, rest, read, write)
+}
+
 /// Flatten a message into the little-endian byte layout `copy_to_user` expects.
 ///
 /// The first word is the transferred capability's new handle, or zero. The four
@@ -2255,30 +2349,48 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                                 let write = flags & 2 != 0;
                                 if !read && !write {
                                     EINVAL
-                                } else if let Some(proxy) = dir.server_proxy() {
-                                    match crate::fsproxy::open(
+                                } else {
+                                    open_in_dir(
                                         &domain,
                                         dir,
-                                        proxy,
+                                        parent,
                                         &path[..len],
                                         read,
                                         write,
-                                        parent,
-                                    ) {
-                                        Ok(handle) => handle,
-                                        Err(code) => code,
-                                    }
-                                } else {
-                                    match dir.resolve(&path[..len]) {
-                                        Ok(node) => open_node(&domain, node, read, write, parent),
-                                        Err(code) => code,
-                                    }
+                                    )
                                 }
                             }
                             Err(code) => code,
                         }
                     }
-                    None => EBADF,
+                    // A namespace handle names mounts, not files: the first
+                    // path component selects one, and the rest is opened there.
+                    None => match cap.object.namespace() {
+                        Some(namespace) => match crate::user::copy_from_user(
+                            frame.rsi as usize,
+                            frame.rdx as usize,
+                            &mut path,
+                        ) {
+                            Ok(len) => {
+                                let flags = frame.r10 as u32;
+                                let read = flags & 1 != 0;
+                                let write = flags & 2 != 0;
+                                if !read && !write {
+                                    EINVAL
+                                } else {
+                                    open_in_namespace(
+                                        &domain,
+                                        namespace,
+                                        &path[..len],
+                                        read,
+                                        write,
+                                    )
+                                }
+                            }
+                            Err(code) => code,
+                        },
+                        None => EBADF,
+                    },
                 },
                 Err(code) => code,
             };
@@ -2616,6 +2728,54 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             frame.rax = match domain.cap(frame.rdi, Rights::NONE) {
                 Ok(cap) => {
                     let result = (|| -> Result<crate::fs::Stat, u64> {
+                        if let Some(namespace) = cap.object.namespace() {
+                            // The namespace itself has no metadata; a path
+                            // selects a mount and then a name inside it.
+                            if frame.rdx == 0 || !cap.allows(Rights::LOOKUP) {
+                                return Err(if frame.rdx == 0 { EINVAL } else { EACCES });
+                            }
+                            let mut path = [0u8; crate::fs::PATH_MAX];
+                            let len = crate::user::copy_from_user(
+                                frame.rsi as usize,
+                                frame.rdx as usize,
+                                &mut path,
+                            )?;
+                            let Some((mount, rest)) = split_mount(&path[..len]) else {
+                                return Err(EINVAL);
+                            };
+                            if mount == b".." {
+                                return Err(EACCES);
+                            }
+                            let Some(entry) = namespace.lookup(mount) else {
+                                return Err(ENOENT);
+                            };
+                            if mount_remainder_is_empty(rest) {
+                                if let Some(dir) = entry.object.dir() {
+                                    return match dir.server_proxy() {
+                                        Some(proxy) => crate::fsproxy::stat(dir, proxy, &[]),
+                                        None => dir.stat(&[]),
+                                    };
+                                }
+                                if let Some(file) = entry.object.file() {
+                                    return match file.server_proxy_ref() {
+                                        Some(proxy) => crate::fsproxy::stat_file(file, proxy),
+                                        None => Ok(file.stat()),
+                                    };
+                                }
+                                // An endpoint or memory entry has no metadata.
+                                return Err(EINVAL);
+                            }
+                            let Some(dir) = entry.object.dir() else {
+                                return Err(EACCES);
+                            };
+                            if !entry.allows(Rights::LOOKUP) {
+                                return Err(EACCES);
+                            }
+                            return match dir.server_proxy() {
+                                Some(proxy) => crate::fsproxy::stat(dir, proxy, rest),
+                                None => dir.stat(rest),
+                            };
+                        }
                         if let Some(dir) = cap.object.dir() {
                             if frame.rdx == 0 {
                                 return match dir.server_proxy() {

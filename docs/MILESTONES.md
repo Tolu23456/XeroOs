@@ -148,9 +148,17 @@ is claimed executable, so W^X stays an object property. The probe writes a
 requires `42`; exec combined with write is refused with `EINVAL`. See
 [ADR-0069](adr/0069-executable-file-mappings.md).
 
-Deferred beyond the milestone: a unified per-domain view of several mounted
-subtrees, coherent shared mappings, demand paging, and log compaction (a full
-log check-points by rewriting the whole snapshot).
+A per-domain namespace is also a mount view: `SYS_OPEN` and `SYS_STAT` accept a
+namespace handle and an absolute path whose first component names a mount, so
+one handle reaches several server mounts without a kernel path table. The entry
+is resolved through the capability the namespace stores, the remainder is opened
+by the mount's own backend, and `..` still cannot climb out of the mount the
+path entered. `user/files.S` proves the path form on the tmpfs and the
+`fs-supervisor` proves it across two server mounts. See
+[ADR-0071](adr/0071-namespace-path-resolution.md).
+
+Deferred beyond the milestone: coherent shared mappings, demand paging, and log
+compaction (a full log check-points by rewriting the whole snapshot).
 
 M8 is complete: device vectors `0x50..=0x5F` route through an `IrqLine`
 capability, `SYS_IRQ_WAIT` blocks a driver on the line with deadline semantics,

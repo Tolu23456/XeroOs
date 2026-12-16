@@ -462,7 +462,15 @@ impl Namespace {
         name: &[u8],
         cap: Cap,
     ) -> Result<Option<Cap>, (u64, Cap)> {
-        if name.is_empty() || name.len() > NAME_MAX {
+        // A name is one path component. Rejecting separators keeps every
+        // entry reachable by the same path form `SYS_OPEN` resolves, and
+        // refusing `.` and `..` keeps those from naming a mount at all.
+        if name.is_empty()
+            || name.len() > NAME_MAX
+            || name.contains(&b'/')
+            || name == b"."
+            || name == b".."
+        {
             return Err((crate::user::EINVAL, cap));
         }
 
@@ -606,6 +614,26 @@ pub fn self_test() {
     ) {
         Err((_, cap)) => assert!(cap.allows(Rights::SEND), "names: lost cap on failed bind"),
         Ok(()) => panic!("names: oversized name accepted"),
+    }
+
+    // A mount name is one path component: a separator, `.`, `..`, or an empty
+    // name would be split differently by the path form, so it is refused and
+    // the capability comes back.
+    for name in [&b"a/b"[..], &b"."[..], &b".."[..], &b""[..]] {
+        match namespace.bind(
+            name,
+            Cap::new(
+                Object::try_arc(|| Object::Endpoint(Endpoint::new(1)))
+                    .expect("caps: object budget"),
+                Rights::SEND,
+            ),
+        ) {
+            Err((crate::user::EINVAL, cap)) => {
+                assert!(cap.allows(Rights::SEND), "names: lost cap on split name")
+            }
+            Err(_) => panic!("names: split name refused with the wrong code"),
+            Ok(()) => panic!("names: split name accepted"),
+        }
     }
 
     // Reachability rejects the classic cycle: an endpoint that already holds a

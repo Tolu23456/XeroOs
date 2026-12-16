@@ -371,7 +371,12 @@ pub fn write(bytes: &[u8]) -> Result<usize> {
     result(unsafe { syscall3(sys::WRITE, ptr, len, 0) }).map(|n| n as usize)
 }
 
-/// Open a path relative to `dir` (a directory handle).
+/// Open `path` relative to `dir`.
+///
+/// `dir` is either a directory handle, where the path stays inside that
+/// subtree, or a namespace handle, where the first component names a mount and
+/// the rest is opened inside it. A namespace path needs `LOOKUP` on the
+/// namespace; the resolved handle never carries more than the mount entry did.
 pub fn open(dir: u64, path: &[u8], flags: u64) -> Result<u64> {
     let (ptr, len) = ptr_len(path);
     // SAFETY: `path` is a live byte slice for `len`.
@@ -526,7 +531,10 @@ pub fn rename(src_dir: u64, src: &[u8], dst_dir: u64, dst: &[u8]) -> Result<()> 
 }
 
 /// Metadata for `handle` itself when `path` is empty, or for `path` under a
-/// directory handle.
+/// directory or namespace handle.
+///
+/// A namespace handle needs a non-empty path: its first component names a
+/// mount, exactly as [`open`] resolves it.
 pub fn stat(handle: u64, path: &[u8]) -> Result<Stat> {
     let mut out = Stat::default();
     let (ptr, len) = if path.is_empty() {

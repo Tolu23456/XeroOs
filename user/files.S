@@ -24,6 +24,8 @@
  *   - a per-domain namespace binds the subtree under a name and resolves a
  *     fresh handle that still opens the file, proving the mount view is
  *     names-to-handles rather than a kernel path table;
+ *   - the same namespace handle opens a whole path, where the first component
+ *     names the mount, and `..` cannot climb out of the mount it entered;
  *   - `SYS_MMAP` copies a file into a private writable mapping, zero-fills
  *     past EOF, refuses an overlap or a reserved flag, and never writes back;
  *   - `SYS_UNMAP` releases that mapping.
@@ -358,6 +360,53 @@ _start:
     test rax, rax
     jne fail15
 
+    /* The namespace handle also resolves a whole path: the first component
+     * names the mount and the rest is opened inside it. */
+    mov rdi, r13
+    lea rsi, [rip + mount_path]
+    mov edx, mount_path_end - mount_path
+    mov r10d, 1
+    mov eax, 25                 /* SYS_OPEN */
+    syscall
+    test rax, rax
+    jle fail15
+    mov r14, rax
+    mov rdi, r14
+    lea rsi, [rsp]
+    mov edx, 32
+    mov eax, 26                 /* SYS_READ */
+    syscall
+    cmp rax, hello_text_end - hello_text
+    jne fail15
+    lea rdi, [rsp]
+    lea rsi, [rip + hello_text]
+    mov ecx, hello_text_end - hello_text
+    repe cmpsb
+    jne fail15
+    mov rdi, r14
+    mov eax, 6                  /* SYS_CLOSE */
+    syscall
+
+    /* `..` is a containment violation in the mount the path entered, and an
+     * unbound mount name is ENOENT rather than a search elsewhere. */
+    mov rdi, r13
+    lea rsi, [rip + escape_path]
+    mov edx, escape_path_end - escape_path
+    mov r10d, 1
+    mov eax, 25
+    syscall
+    cmp rax, -4                 /* EACCES */
+    jne fail15
+
+    mov rdi, r13
+    lea rsi, [rip + unmounted_path]
+    mov edx, unmounted_path_end - unmounted_path
+    mov r10d, 1
+    mov eax, 25
+    syscall
+    cmp rax, -7                 /* ENOENT */
+    jne fail15
+
     mov rdi, r13
     lea rsi, [rip + mount_name]
     mov edx, mount_name_end - mount_name
@@ -589,6 +638,15 @@ new_name_end:
 mount_name:
     .ascii "mount"
 mount_name_end:
+mount_path:
+    .ascii "mount/hello"
+mount_path_end:
+escape_path:
+    .ascii "mount/../hello"
+escape_path_end:
+unmounted_path:
+    .ascii "missing/hello"
+unmounted_path_end:
 gone_name:
     .ascii "gone"
 gone_name_end:

@@ -14,10 +14,10 @@
 #![no_main]
 
 use libxero::{
-    attenuate, close, create, enumerate, exit, file_write, fs_attach, fs_mount, job_kill, map,
-    mkdir, mmap, munmap, open, ping, println, read, recv, rename, revoke, rights, rmdir, seek,
-    send_cap, spawn_fds, stat, sync, unlink, wait, BootInfo, DirEntry, EACCES, ENOENT, ESTALE,
-    EINVAL, MMAP_EXEC, MMAP_SHARED, MMAP_WRITE,
+    attenuate, bind, close, create, enumerate, exit, file_write, fs_attach, fs_mount, job_kill,
+    map, mkdir, mmap, munmap, namespace_create, open, ping, println, read, recv, rename, revoke,
+    rights, rmdir, seek, send_cap, spawn_fds, stat, sync, unlink, wait, BootInfo, DirEntry, EACCES,
+    ENOENT, ESTALE, EINVAL, MMAP_EXEC, MMAP_SHARED, MMAP_WRITE,
 };
 
 const MODE_CREATE: u64 = 0;
@@ -690,7 +690,6 @@ fn run(boot: &BootInfo) -> i32 {
     let _ = close(lazy);
     let _ = close(lazy_dir);
     println!("fs-durable: lazy writeback (no sync)");
-    let _ = close(client_a2);
 
     // Mount B is a separate mount and a separate server process. Revoking A's
     // attachment must not touch B.
@@ -709,6 +708,62 @@ fn run(boot: &BootInfo) -> i32 {
         Ok(handle) => handle,
         Err(code) => return fail_code("attach B", code),
     };
+
+    // A namespace is the per-domain view of several mounts: one handle names
+    // both subtrees, and a path crosses into one by mount name. The entries are
+    // attenuated copies, so binding them does not consume the handles the
+    // probes below still use.
+    let view = match namespace_create() {
+        Ok(handle) => handle,
+        Err(code) => return fail_code("namespace create", code),
+    };
+    for (name, source) in [
+        (&b"a"[..], client_a2),
+        (&b"b"[..], client_b),
+    ] {
+        let Ok(entry) = attenuate(source, rights::LOOKUP | rights::GRANT) else {
+            return fail("namespace attenuate");
+        };
+        if bind(view, name, entry).is_err() {
+            return fail("namespace bind");
+        }
+    }
+    // Both mounts answer through the one path form, and the name selects the
+    // subtree rather than the first one that happens to hold the file.
+    if !read_exact(view, b"/a/hello", HELLO) {
+        return fail("namespace path A");
+    }
+    if !read_exact(view, b"/b/hello", HELLO) {
+        return fail("namespace path B");
+    }
+    // Opening the mount point itself yields its directory capability, so the
+    // same form reaches metadata and enumeration.
+    let Ok(mount_dir) = open(view, b"/a", READ) else {
+        return fail("namespace open mount");
+    };
+    let mut entries = [DirEntry::empty(); 4];
+    match enumerate(mount_dir, 0, &mut entries) {
+        Ok(count) if count > 0 => {}
+        _ => return fail("namespace enumerate mount"),
+    }
+    let _ = close(mount_dir);
+    match stat(view, b"/a/hello") {
+        Ok(meta) if meta.size == HELLO.len() as u64 => {}
+        _ => return fail("namespace stat"),
+    }
+    // `..` must not climb out of the mount the path entered, and a mount that
+    // was never bound is `ENOENT` rather than a search of another subtree.
+    match open(view, b"/a/../b/hello", READ) {
+        Err(_) => {}
+        Ok(_) => return fail("namespace escape"),
+    }
+    match open(view, b"/missing/hello", READ) {
+        Err(code) if code == ENOENT => {}
+        _ => return fail("namespace missing mount"),
+    }
+    println!("fs-mount: namespace ok (mounts, paths, refusals)");
+    let _ = close(client_a2);
+
     if revoke(client_a).is_err() {
         return fail("revoke A");
     }
