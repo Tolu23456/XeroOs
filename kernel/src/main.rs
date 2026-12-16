@@ -25,6 +25,7 @@ mod ipc;
 mod iommu;
 mod irq;
 mod job;
+mod linux;
 mod memory;
 mod pci;
 mod process;
@@ -119,6 +120,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     process::self_test();
     job::self_test();
     user::self_test();
+    linux::self_test();
 
     // Turn on WP, NX, and (where available) SMEP/SMAP before any user mapping
     // exists. The self-tests above run without SMAP so they can read user pages
@@ -449,6 +451,15 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
             .expect("rustprobe: address space"),
     );
     thread::spawn_in(rust_domain, "rustprobe", sys::rustprobe, 0);
+
+    // M11 Linux personality: a static ELF built for the Linux x86-64 ABI is
+    // spawned with `PERSONALITY_LINUX`, runs its own syscall numbers, and exits
+    // through the Linux `exit`.
+    let linux_domain = Arc::new(
+        domain::Domain::with_address_space(26, "linux", 64, 128)
+            .expect("linux: address space"),
+    );
+    thread::spawn_in(linux_domain, "linux", sys::linuxprobe, 0);
 
     // M10 POSIX layer: a Rust program drives a descriptor table and path
     // operations over a writable tmpfs subtree from ring 3.

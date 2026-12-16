@@ -5,6 +5,10 @@ edition = "2021"
 build = "build.rs"
 
 [dependencies]
+# The numbers of the Linux x86-64 ABI: syscall, errno, and structure layouts.
+# The kernel's Linux personality dispatches on these values and translates its
+# own errors into the Linux ones, so both sides read one definition.
+xero-abi = { path = "../abi" }
 
 [[bin]]
 name = "xero-kernel"

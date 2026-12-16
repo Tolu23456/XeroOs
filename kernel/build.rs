@@ -49,6 +49,11 @@ fn main() {
     // shared memory object through `SYS_SPAWN_FDS`.
     let async_child = link_user_elf(&cc, &manifest, &out, "signals_async_child", &[]);
 
+    // The Linux-personality probe is a static ELF that calls Linux syscall
+    // numbers. It is never linked into a flat image: it has to arrive through
+    // the same loader a real Linux executable does.
+    link_user_elf(&cc, &manifest, &out, "linuxprobe", &[]);
+
     // The Rust user images are built by the Makefile's separate user workspace,
     // before cargo takes the kernel workspace lock. Build.rs only copies the
     // finished ELFs so `include_bytes!` can embed them; it never invokes cargo.
@@ -219,6 +224,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/exec_elf.S");
     println!("cargo:rerun-if-changed=../user/execprobe.S");
     println!("cargo:rerun-if-changed=../user/rustprobe.S");
+    println!("cargo:rerun-if-changed=../user/linuxprobe.S");
     println!("cargo:rerun-if-changed=../user/shellprobe.S");
     println!("cargo:rerun-if-changed=../user/xsh/src/main.rs");
     println!("cargo:rerun-if-changed=../user/xsh_child/src/main.rs");

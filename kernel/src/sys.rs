@@ -176,19 +176,46 @@ pub const SYS_SIGRETURN: u64 = 38;
 pub const SYS_MMAP: u64 = 39;
 
 /// Load a static ELF64 executable: `rdi` image pointer, `rsi` byte length,
-/// `rdx` job handle (0 selects the caller's job; otherwise requires SPAWN).
-/// Returns a process handle carrying WAIT|GRANT|CONTROL.
+/// `rdx` job handle (0 selects the caller's job; otherwise requires SPAWN),
+/// `r10` argument block, `r8` personality flags (0 native, `PERSONALITY_LINUX`
+/// for the Linux x86-64 ABI). Returns a process handle carrying
+/// WAIT|GRANT|CONTROL.
 pub const SYS_SPAWN_ELF: u64 = 40;
 
 /// Replace the caller's image with a static ELF64 executable: `rdi` image
-/// pointer, `rsi` byte length. The domain, job, and handle table survive.
+/// pointer, `rsi` byte length, `rdx` argument block, `r8` personality flags.
+/// The domain, job, and handle table survive.
 pub const SYS_EXEC: u64 = 41;
+
+/// Query this domain's syscall personality: `rdi` operation, `0` returns `0`
+/// for the native ABI and `1` for the Linux ABI.
+///
+/// The query exists so a supervisor can prove which ABI a child runs under
+/// without observing its behaviour. There is no set operation: a program cannot
+/// choose its own personality any more than it can choose its domain.
+pub const SYS_PERSONALITY: u64 = 43;
 
 /// Spawn a static ELF64 executable with inherited handles: `rdi` image pointer,
 /// `rsi` length, `rdx` job handle (0 selects the caller's job), `r10` pointer to
 /// an array of handle numbers, `r8` count (0..=8). Each handle needs GRANT and
 /// is cloned with its rights and revocation lineage.
 pub const SYS_SPAWN_FDS: u64 = 42;
+
+/// `SYS_SPAWN_ELF`/`SYS_EXEC` flag word bit 63: the image expects the Linux
+/// x86-64 ABI.
+///
+/// The bit is carried in `r8` and selects the personality of the domain the
+/// image runs in, and with it the number space `rax` is interpreted in, the
+/// initial stack layout, and the descriptor table. It is chosen once, by the
+/// caller that starts the program; the program itself cannot change it, so a
+/// Linux image can never reach a native syscall and a native image can never
+/// reach a Linux one.
+///
+/// Like `SYS_SPAWN_IN`, the flag occupies the top bit so callers written
+/// before the register carried flags keep their register use: a fresh image
+/// starts with `r8` zero, and a program that only uses `r8` for other calls'
+/// arguments never sets bit 63 by accident.
+pub const PERSONALITY_LINUX: u64 = 1 << 63;
 
 /// Largest handle list `SYS_SPAWN_FDS` accepts.
 const MAX_INHERIT: usize = 8;
@@ -295,6 +322,7 @@ static EXEC_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/execp
 
 /// Ring-3 Rust userland probe. It embeds the ELF from `user/rust_hello`.
 static RUST_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustprobe.bin"));
+static LINUX_PROBE_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linuxprobe.elf"));
 
 /// Ring-3 POSIX-layer probe. It embeds the ELF from `user/posixprobe`.
 static POSIX_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/posixprobe.bin"));
@@ -417,6 +445,9 @@ static EXEC_FAILED: AtomicBool = AtomicBool::new(false);
 
 static RUST_DONE: AtomicBool = AtomicBool::new(false);
 static RUST_FAILED: AtomicBool = AtomicBool::new(false);
+
+static LINUX_DONE: AtomicBool = AtomicBool::new(false);
+static LINUX_FAILED: AtomicBool = AtomicBool::new(false);
 
 static POSIX_DONE: AtomicBool = AtomicBool::new(false);
 static POSIX_FAILED: AtomicBool = AtomicBool::new(false);
@@ -963,6 +994,16 @@ pub fn exec_ok() -> bool {
 }
 
 /// Whether the Rust userland probe has finished, successfully or not.
+/// Whether the Linux-personality probe finished, successfully or not.
+pub fn linux_finished() -> bool {
+    LINUX_DONE.load(Ordering::Acquire) || LINUX_FAILED.load(Ordering::Acquire)
+}
+
+/// Whether the Linux-personality probe succeeded.
+pub fn linux_ok() -> bool {
+    LINUX_DONE.load(Ordering::Acquire) && !LINUX_FAILED.load(Ordering::Acquire)
+}
+
 pub fn rust_finished() -> bool {
     RUST_DONE.load(Ordering::Acquire) || RUST_FAILED.load(Ordering::Acquire)
 }
@@ -1425,6 +1466,20 @@ syscall_entry:
 
 /// Handle a syscall frame. The return value goes back in `rax`.
 pub fn dispatch(frame: &mut InterruptFrame) {
+    // A Linux-personality domain reads `rax` as a Linux syscall number. The
+    // check happens before the native match, so the two number spaces never
+    // overlap: a Linux program cannot reach a native handler by guessing its
+    // number, and a native program cannot reach a Linux one.
+    //
+    // Only a ring-3 frame has a domain to ask. The legacy `int 0x80` self-test
+    // runs in ring 0 before per-CPU state exists (its GS base is still zero),
+    // so it is the native dispatcher's own probe and skips the personality
+    // lookup entirely.
+    if frame.cs & 3 == 3 && current_domain().personality() == crate::linux::Personality::Linux {
+        crate::linux::dispatch(frame);
+        return;
+    }
+
     match frame.rax {
         SYS_PING => {
             PINGS.fetch_add(1, Ordering::Relaxed);
@@ -1814,13 +1869,16 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             };
             frame.rax = match job {
                 Err(code) => code,
-                Ok(job) => match read_image(frame.rdi as usize, len) {
-                    Ok(image) => match spawn_elf(&image, job, &args) {
-                        Ok(handle) => handle,
+                Ok(job) => {
+                    let personality = personality_from(frame.r8);
+                    match read_image(frame.rdi as usize, len) {
+                        Ok(image) => match spawn_elf(&image, job, &args, personality) {
+                            Ok(handle) => handle,
+                            Err(code) => code,
+                        },
                         Err(code) => code,
-                    },
-                    Err(code) => code,
-                },
+                    }
+                }
             };
         }
         SYS_SPAWN_FDS => {
@@ -1982,12 +2040,56 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 }
             };
 
+            let personality = personality_from(frame.r8);
+
             let domain = current_domain();
             let before = domain.charged();
             let mut handles = [0u64; crate::domain::MAX_HANDLES];
             let count = domain.live_handles(&mut handles);
-            match crate::elf::exec(domain, &image, &handles[..count], &args) {
-                Ok((entry, released)) => {
+            let replacement = match personality {
+                crate::linux::Personality::Native => {
+                    crate::elf::exec(domain, &image, &handles[..count], &args)
+                        .map(|(entry, released)| {
+                            (entry, crate::elf::STACK_BOOTSTRAP_BASE, released)
+                        })
+                }
+                crate::linux::Personality::Linux => {
+                    // A Linux image's stack is the ABI's, not the handle
+                    // bootstrap, and its program headers must be reachable so a
+                    // static libc can find `PT_TLS` before `main`.
+                    let parsed = match crate::elf::parse(&image) {
+                        Ok(parsed) => parsed,
+                        Err(code) => {
+                            frame.rax = code;
+                            return;
+                        }
+                    };
+                    let Some(phdr) = parsed.phdr_vaddr() else {
+                        frame.rax = EACCES;
+                        return;
+                    };
+                    let info = crate::linux::start::Info {
+                        phdr,
+                        phnum: parsed.phnum(),
+                        phent: parsed.phent(),
+                        entry: parsed.entry,
+                    };
+                    let borrowed: alloc::vec::Vec<&[u8]> =
+                        args.iter().map(|arg| arg.as_slice()).collect();
+                    let env: &[&[u8]] = &[];
+                    // SAFETY: no unsafe state is involved; `exec_linux` copies
+                    // the image and lays the stack out itself.
+                    crate::elf::exec_linux(domain, &image, &borrowed, env, &info).map(
+                        |(entry, rsp, released)| {
+                            domain.reset_linux_address_space(parsed.image_end());
+                            (entry, rsp, released)
+                        },
+                    )
+                }
+            };
+            match replacement {
+                Ok((entry, rsp, released)) => {
+                    domain.set_personality(personality);
                     domain.clear_signal_actions();
                     crate::thread::reset_signals();
                     let after = domain.charged();
@@ -1998,8 +2100,9 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                         domain.accounting_balanced(),
                     );
 
-                    // Resume ring 3 at the new entry with the handle bootstrap
-                    // array as the initial stack. Exec does not return to the
+                    // Resume ring 3 at the new entry with the stack the loader
+                    // laid out: the handle bootstrap for a native image, the
+                    // `argc` word for a Linux one. Exec does not return to the
                     // old image.
                     frame.rip = entry as u64;
                     frame.rax = 0;
@@ -2022,7 +2125,7 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     // `isr_common`'s frame. The new stack is mapped.
                     unsafe {
                         let raw = frame as *mut InterruptFrame as *mut u64;
-                        raw.add(20).write(crate::elf::STACK_BOOTSTRAP_BASE as u64);
+                        raw.add(20).write(rsp as u64);
                         raw.add(21).write(0x1B);
                     }
                 }
@@ -2097,6 +2200,12 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                     None => EBADF,
                 },
                 Err(code) => code,
+            };
+        }
+        SYS_PERSONALITY => {
+            frame.rax = match frame.rdi {
+                0 => current_domain().personality().as_byte() as u64,
+                _ => EINVAL,
             };
         }
         SYS_WAIT => {
@@ -2989,163 +3098,174 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             };
         }
         SYS_EXIT => {
-            RING3_OK.store(true, Ordering::Release);
-            // rdi is the exit status: zero is success. A supervised child
-            // records it on its process so a waiting parent sees it.
-            let success = frame.rdi == 0;
-            crate::process::exit_current(frame.rdi);
-            // SAFETY: the current thread owns its domain for its lifetime.
-            match unsafe { (*crate::thread::current_domain_ptr()).name } {
-                "init" => {
-                    INIT_DONE.store(true, Ordering::Release);
-                    if !success {
-                        INIT_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "ipc-server" => {
-                    IPC_SERVER_DONE.store(true, Ordering::Release);
-                    if !success {
-                        IPC_SERVER_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "ipc-client" => {
-                    IPC_CLIENT_DONE.store(true, Ordering::Release);
-                    if !success {
-                        IPC_CLIENT_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "sysbench" => {
-                    SYSBENCH_DONE.store(true, Ordering::Release);
-                    if !success {
-                        SYSBENCH_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "caps" => {
-                    CAPS_DONE.store(true, Ordering::Release);
-                    if !success {
-                        CAPS_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "mmio" => {
-                    MMIO_DONE.store(true, Ordering::Release);
-                    if !success {
-                        MMIO_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "dma" => {
-                    DMA_DONE.store(true, Ordering::Release);
-                    if !success {
-                        DMA_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "edu" => {
-                    EDU_DONE.store(true, Ordering::Release);
-                    if !success {
-                        EDU_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "virtio-console" => {
-                    CONSOLE_DONE.store(true, Ordering::Release);
-                    if !success {
-                        CONSOLE_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "virtio-block" => {
-                    BLOCK_DONE.store(true, Ordering::Release);
-                    if !success {
-                        BLOCK_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "jobs" => {
-                    JOBS_DONE.store(true, Ordering::Release);
-                    if !success {
-                        JOBS_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "files" => {
-                    FILES_DONE.store(true, Ordering::Release);
-                    if !success {
-                        FILES_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "signals" => {
-                    SIGNALS_DONE.store(true, Ordering::Release);
-                    if !success {
-                        SIGNALS_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "signals-async" => {
-                    SIGNALS_ASYNC_DONE.store(true, Ordering::Release);
-                    if !success {
-                        SIGNALS_ASYNC_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "signals-altstack" => {
-                    SIGNALS_ALTSTACK_DONE.store(true, Ordering::Release);
-                    if !success {
-                        SIGNALS_ALTSTACK_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "elfprobe" => {
-                    ELF_DONE.store(true, Ordering::Release);
-                    if !success {
-                        ELF_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "execprobe" => {
-                    // The probe's own domain holds its exec evidence, so a
-                    // sibling process exec'ing at the same time cannot replace
-                    // the numbers this report is checked against.
-                    let (_before, _after, released, balanced) =
-                        current_domain().exec_evidence();
-                    EXEC_RELEASED.store(released, Ordering::Release);
-                    EXEC_ACCOUNTED.store(balanced, Ordering::Release);
-                    EXEC_DONE.store(true, Ordering::Release);
-                    if !success {
-                        EXEC_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "rustprobe" => {
-                    RUST_DONE.store(true, Ordering::Release);
-                    if !success {
-                        RUST_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "posixprobe" => {
-                    POSIX_DONE.store(true, Ordering::Release);
-                    if !success {
-                        POSIX_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                "shell" => {
-                    SHELL_DONE.store(true, Ordering::Release);
-                    if !success {
-                        SHELL_FAILED.store(true, Ordering::Release);
-                    }
-                }
-                _ => {}
-            }
-            // Return to ring 0 instead of back to user. CS=0x08 makes the ISR
-            // epilogue skip the CR3 switch and `swapgs`, leaving CR3 on the
-            // full root and GS on the kernel base.
-            //
-            // The frame was pushed for a CPL3 return, so it also carries the
-            // user SS:RSP. Rewrite that pair for ring 0: whichever way the
-            // CPU resolves the privilege change, the return lands on this
-            // thread's kernel stack and never touches a user selector.
-            frame.cs = 0x08;
-            frame.rip = ring3_done_entry as *const () as usize as u64;
-            frame.rflags = 0x2; // IF=0
-            frame.rax = 0;
-            // SAFETY: a CPL3 interrupt frame extends past `rflags` with the
-            // saved RSP and SS; both slots are inside `isr_common`'s frame.
-            unsafe {
-                let raw = frame as *mut InterruptFrame as *mut u64;
-                raw.add(20).write(crate::thread::current_stack_top() as u64);
-                raw.add(21).write(0x10);
-            }
+            finish_exit(frame, frame.rdi);
         }
         _ => frame.rax = u64::MAX,
+    }
+}
+
+/// Complete an exit from either ABI.
+///
+/// The status is recorded on the process object and the frame is rewritten to
+/// return to ring 0, where the scheduler reaps the thread. Both the native
+/// `SYS_EXIT` and the Linux `exit`/`exit_group` handlers end here, so a Linux
+/// child is waited for exactly like a native one and the boot probes keep one
+/// set of completion markers.
+pub fn finish_exit(frame: &mut InterruptFrame, status: u64) {
+    RING3_OK.store(true, Ordering::Release);
+    // rdi is the exit status: zero is success. A supervised child
+    // records it on its process so a waiting parent sees it.
+    let success = status == 0;
+    crate::process::exit_current(status);
+    // SAFETY: the current thread owns its domain for its lifetime.
+    match unsafe { (*crate::thread::current_domain_ptr()).name } {
+        "init" => {
+            INIT_DONE.store(true, Ordering::Release);
+            if !success {
+                INIT_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "ipc-server" => {
+            IPC_SERVER_DONE.store(true, Ordering::Release);
+            if !success {
+                IPC_SERVER_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "ipc-client" => {
+            IPC_CLIENT_DONE.store(true, Ordering::Release);
+            if !success {
+                IPC_CLIENT_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "sysbench" => {
+            SYSBENCH_DONE.store(true, Ordering::Release);
+            if !success {
+                SYSBENCH_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "caps" => {
+            CAPS_DONE.store(true, Ordering::Release);
+            if !success {
+                CAPS_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "mmio" => {
+            MMIO_DONE.store(true, Ordering::Release);
+            if !success {
+                MMIO_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "dma" => {
+            DMA_DONE.store(true, Ordering::Release);
+            if !success {
+                DMA_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "edu" => {
+            EDU_DONE.store(true, Ordering::Release);
+            if !success {
+                EDU_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "virtio-console" => {
+            CONSOLE_DONE.store(true, Ordering::Release);
+            if !success {
+                CONSOLE_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "virtio-block" => {
+            BLOCK_DONE.store(true, Ordering::Release);
+            if !success {
+                BLOCK_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "jobs" => {
+            JOBS_DONE.store(true, Ordering::Release);
+            if !success {
+                JOBS_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "files" => {
+            FILES_DONE.store(true, Ordering::Release);
+            if !success {
+                FILES_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "signals" => {
+            SIGNALS_DONE.store(true, Ordering::Release);
+            if !success {
+                SIGNALS_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "signals-async" => {
+            SIGNALS_ASYNC_DONE.store(true, Ordering::Release);
+            if !success {
+                SIGNALS_ASYNC_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "signals-altstack" => {
+            SIGNALS_ALTSTACK_DONE.store(true, Ordering::Release);
+            if !success {
+                SIGNALS_ALTSTACK_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "elfprobe" => {
+            ELF_DONE.store(true, Ordering::Release);
+            if !success {
+                ELF_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "execprobe" => {
+            // The probe's own domain holds its exec evidence, so a
+            // sibling process exec'ing at the same time cannot replace
+            // the numbers this report is checked against.
+            let (_before, _after, released, balanced) =
+                current_domain().exec_evidence();
+            EXEC_RELEASED.store(released, Ordering::Release);
+            EXEC_ACCOUNTED.store(balanced, Ordering::Release);
+            EXEC_DONE.store(true, Ordering::Release);
+            if !success {
+                EXEC_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "rustprobe" => {
+            RUST_DONE.store(true, Ordering::Release);
+            if !success {
+                RUST_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "posixprobe" => {
+            POSIX_DONE.store(true, Ordering::Release);
+            if !success {
+                POSIX_FAILED.store(true, Ordering::Release);
+            }
+        }
+        "shell" => {
+            SHELL_DONE.store(true, Ordering::Release);
+            if !success {
+                SHELL_FAILED.store(true, Ordering::Release);
+            }
+        }
+        _ => {}
+    }
+    // Return to ring 0 instead of back to user. CS=0x08 makes the ISR
+    // epilogue skip the CR3 switch and `swapgs`, leaving CR3 on the
+    // full root and GS on the kernel base.
+    //
+    // The frame was pushed for a CPL3 return, so it also carries the
+    // user SS:RSP. Rewrite that pair for ring 0: whichever way the
+    // CPU resolves the privilege change, the return lands on this
+    // thread's kernel stack and never touches a user selector.
+    frame.cs = 0x08;
+    frame.rip = ring3_done_entry as *const () as usize as u64;
+    frame.rflags = 0x2; // IF=0
+    frame.rax = 0;
+    // SAFETY: a CPL3 interrupt frame extends past `rflags` with the
+    // saved RSP and SS; both slots are inside `isr_common`'s frame.
+    unsafe {
+        let raw = frame as *mut InterruptFrame as *mut u64;
+        raw.add(20).write(crate::thread::current_stack_top() as u64);
+        raw.add(21).write(0x10);
     }
 }
 
@@ -3257,6 +3377,14 @@ fn enter_user_regs(rip: usize, rsp: usize, rdi_arg: usize, rsi_arg: usize) -> ! 
             "mov rsp, {frame}",
             "mov rdi, {rdi_arg}",
             "mov rsi, {rsi_arg}",
+            // A fresh image starts with its scratch registers clear, so a
+            // caller that never writes `r8` passes a zero spawn/exec flag word.
+            "xor edx, edx",
+            "xor ecx, ecx",
+            "xor r8d, r8d",
+            "xor r9d, r9d",
+            "xor r10d, r10d",
+            "xor r11d, r11d",
             "iretq",
             frame = in(reg) frame,
             rdi_arg = in(reg) rdi_arg,
@@ -3741,7 +3869,7 @@ fn spawn_image_fds(
             }
         }
     }
-    if !crate::elf::write_bootstrap(&child, &child_handles, args) {
+    if crate::elf::write_bootstrap(&child, &child_handles, args).is_none() {
         parent.close_cap(handle);
         return Err(ENOMEM);
     }
@@ -3764,10 +3892,30 @@ fn spawn_image_fds(
 /// Kernel-owned arguments copied from a caller's argument block.
 type Args = alloc::vec::Vec<alloc::vec::Vec<u8>>;
 
+/// Decode the personality bit of a spawn or exec flag word.
+///
+/// Only bit 63 is defined; the remaining bits are left alone because callers
+/// that predate the flag word put ordinary values in `r8` (the spawn-with-fds
+/// probe uses `2` and `1`), and an old program must keep meaning what it
+/// meant. A fresh image starts with `r8` zero, so the bit is set only by a
+/// caller that asks for the Linux ABI.
+fn personality_from(flags: u64) -> crate::linux::Personality {
+    if flags & PERSONALITY_LINUX != 0 {
+        crate::linux::Personality::Linux
+    } else {
+        crate::linux::Personality::Native
+    }
+}
+
 /// Create a child domain from a static ELF image, install its process handle,
 /// then start it at the image's entry point in ring 3.
-fn spawn_elf(image: &[u8], job: Arc<crate::job::Job>, args: &Args) -> Result<u64, u64> {
-    spawn_elf_with(image, job, None, args, false)
+fn spawn_elf(
+    image: &[u8],
+    job: Arc<crate::job::Job>,
+    args: &Args,
+    personality: crate::linux::Personality,
+) -> Result<u64, u64> {
+    spawn_elf_with(image, job, None, args, false, personality)
 }
 
 /// Create a child from a static ELF and clone `caps` into its handle table.
@@ -3781,7 +3929,14 @@ fn spawn_elf_fds(
     caps: &[crate::cap::Cap],
     args: &Args,
 ) -> Result<u64, u64> {
-    spawn_elf_with(image, job, Some(caps), args, false)
+    spawn_elf_with(
+        image,
+        job,
+        Some(caps),
+        args,
+        false,
+        crate::linux::Personality::Native,
+    )
 }
 
 /// Like [`spawn_elf_fds`], but admitted from the kernel's reserved band.
@@ -3794,7 +3949,14 @@ fn spawn_elf_fds_reserved(
     caps: &[crate::cap::Cap],
     args: &Args,
 ) -> Result<u64, u64> {
-    spawn_elf_with(image, job, Some(caps), args, true)
+    spawn_elf_with(
+        image,
+        job,
+        Some(caps),
+        args,
+        true,
+        crate::linux::Personality::Native,
+    )
 }
 
 fn spawn_elf_with(
@@ -3803,6 +3965,7 @@ fn spawn_elf_with(
     caps: Option<&[crate::cap::Cap]>,
     args: &Args,
     reserved: bool,
+    personality: crate::linux::Personality,
 ) -> Result<u64, u64> {
     if job.killed() {
         return Err(crate::job::EKILLED);
@@ -3834,16 +3997,42 @@ fn spawn_elf_with(
         .install_cap(object, Rights::PROCESS)
         .ok_or(ENOMEM)?;
 
-    if !crate::elf::map(&child, image, &parsed) {
+    child.set_personality(personality);
+
+    // A Linux image starts from the ABI's stack layout: `argc`/`argv`/`envp` and
+    // the auxiliary vector at `rsp`. It needs the program headers where the
+    // loader put them, because a static libc reads `PT_TLS` from them before
+    // `main` runs.
+    let linux_start = if personality == crate::linux::Personality::Linux {
+        let Some(phdr) = parsed.phdr_vaddr() else {
+            parent.close_cap(handle);
+            return Err(EACCES);
+        };
+        Some(crate::linux::start::Info {
+            phdr,
+            phnum: parsed.phnum(),
+            phent: parsed.phent(),
+            entry: parsed.entry,
+        })
+    } else {
+        None
+    };
+    if !child_handles_mapped(&child, image, &parsed, personality) {
         parent.close_cap(handle);
         return Err(ENOMEM);
     }
 
-    // Every ELF child gets the same bootstrap header, even when it has no
-    // inherited handles and no arguments, so the entry layout never depends on
-    // which spawn path created it.
+    // Every native ELF child gets the same bootstrap header, even when it has
+    // no inherited handles and no arguments, so the entry layout never depends
+    // on which spawn path created it. A Linux child gets the ABI's stack
+    // instead, and its descriptor table is the kernel fd table, so inherited
+    // capability handles are not part of its ABI.
     let mut child_handles = alloc::vec::Vec::new();
     if let Some(caps) = caps {
+        if personality == crate::linux::Personality::Linux {
+            parent.close_cap(handle);
+            return Err(EINVAL);
+        }
         if child_handles.try_reserve_exact(caps.len()).is_err() {
             parent.close_cap(handle);
             return Err(ENOMEM);
@@ -3860,7 +4049,18 @@ fn spawn_elf_with(
             }
         }
     }
-    if !crate::elf::write_bootstrap(&child, &child_handles, args) {
+    if let Some(info) = &linux_start {
+        child.reset_linux_address_space(parsed.image_end());
+        let env: &[&[u8]] = &[];
+        let borrowed: alloc::vec::Vec<&[u8]> = args.iter().map(|arg| arg.as_slice()).collect();
+        match crate::linux::start::write(&child, &borrowed, env, info) {
+            Some(rsp) => child.set_initial_rsp(rsp),
+            None => {
+                parent.close_cap(handle);
+                return Err(ENOMEM);
+            }
+        }
+    } else if crate::elf::write_bootstrap(&child, &child_handles, args).is_none() {
         parent.close_cap(handle);
         return Err(ENOMEM);
     }
@@ -3889,10 +4089,25 @@ fn spawn_elf_with(
     Ok(handle)
 }
 
+/// Map an image into a child with the stack layout its personality expects.
+fn child_handles_mapped(
+    child: &Domain,
+    image: &[u8],
+    parsed: &crate::elf::Image,
+    personality: crate::linux::Personality,
+) -> bool {
+    match personality {
+        crate::linux::Personality::Native => crate::elf::map(child, image, parsed),
+        crate::linux::Personality::Linux => crate::elf::map_linux(child, image, parsed),
+    }
+}
+
 /// Entry point for an ELF process. The loader mapped the segments and the
-/// bootstrap stack before this thread was enqueued; `entry` is `e_entry`.
+/// initial stack before this thread was enqueued; `entry` is `e_entry`, and the
+/// stack pointer is the one the loader recorded on the domain.
 extern "C" fn elf_child_entry(entry: usize) -> ! {
-    enter_user(entry, crate::elf::STACK_BOOTSTRAP_BASE, 0)
+    let rsp = current_domain().initial_rsp();
+    enter_user(entry, rsp, 0)
 }
 
 /// Entry point for a spawned process. The image was copied to `CODE_VIRT` and
@@ -4458,6 +4673,55 @@ fn spawn_probes_settled() -> bool {
         && rust_finished()
         && posix_finished()
         && shell_finished()
+}
+
+/// Run a static Linux-ABI executable in a Linux-personality domain.
+///
+/// The probe itself is ring 3. This supervisor stays in the native ABI: it
+/// spawns the image with `PERSONALITY_LINUX`, waits for the process, and
+/// records the verdict, which is what proves the personality is a property of
+/// the child's domain and not of the kernel's boot path.
+pub extern "C" fn linuxprobe(_arg: usize) -> ! {
+    let job = crate::thread::current_job();
+    let args: Args = alloc::vec![b"linuxprobe".to_vec()];
+    let spawned = spawn_elf(
+        LINUX_PROBE_ELF,
+        job,
+        &args,
+        crate::linux::Personality::Linux,
+    );
+    let handle = match spawned {
+        Ok(handle) => handle,
+        Err(code) => {
+            println!("linux: FAIL (spawn refused, code {code:#x})");
+            LINUX_FAILED.store(true, Ordering::Release);
+            crate::thread::exit();
+        }
+    };
+
+    let domain = current_domain();
+    let waited = match domain.cap(handle, Rights::WAIT) {
+        Ok(cap) => match cap.object.process() {
+            Some(process) => process.wait(crate::thread::deadline_after_ms(5_000)),
+            None => Err(EBADF),
+        },
+        Err(code) => Err(code),
+    };
+    match waited {
+        Ok(0) => {
+            println!("linux: ok (static ELF, Linux ABI, stack, brk, mmap, W^X)");
+            LINUX_DONE.store(true, Ordering::Release);
+        }
+        Ok(status) => {
+            println!("linux: FAIL (probe exit status {status})");
+            LINUX_FAILED.store(true, Ordering::Release);
+        }
+        Err(code) => {
+            println!("linux: FAIL (wait, code {code:#x})");
+            LINUX_FAILED.store(true, Ordering::Release);
+        }
+    }
+    crate::thread::exit();
 }
 
 /// Run the exec and inherited-handle probe.

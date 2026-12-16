@@ -1,5 +1,9 @@
 [workspace]
 members = ["kernel"]
+# The ABI crate is shared by the kernel workspace and the user workspace, so it
+# keeps its own empty workspace table and is excluded here instead of being a
+# member of either.
+exclude = ["abi"]
 resolver = "2"
 
 [profile.dev]

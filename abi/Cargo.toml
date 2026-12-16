@@ -1,0 +1,11 @@
+[package]
+name = "xero-abi"
+version = "0.0.1"
+edition = "2021"
+description = "The numeric Linux x86-64 ABI surface shared by the kernel and ring 3"
+
+[dependencies]
+
+# This crate is shared by the kernel workspace and the user workspace, so it owns
+# its own empty workspace: neither root may claim it, and both path-depend on it.
+[workspace]

@@ -17,7 +17,7 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::cap::{Cap, MemoryObject, Revocation, Rights, EACCES, EBADF};
 
@@ -197,6 +197,21 @@ pub struct Domain {
     exec_after: AtomicUsize,
     exec_released: AtomicUsize,
     exec_balanced: AtomicBool,
+    /// The syscall ABI this domain's threads speak.
+    ///
+    /// Fixed when the domain is created: a spawn chooses it and exec inherits
+    /// it. The dispatcher reads it before it looks at `rax`, so the two number
+    /// spaces never overlap for a running program.
+    personality: AtomicU8,
+    /// Linux-personality process state: program break and anonymous-mapping
+    /// floor. A native domain never touches it.
+    linux: SpinLock<crate::linux::State>,
+    /// The `rsp` a freshly spawned image starts with.
+    ///
+    /// Native images start at the bootstrap header; a Linux image starts at the
+    /// `argc` word the loader laid out. Exec sets the user frame directly and
+    /// never reads this, so it is only the spawn entry point's input.
+    initial_rsp: AtomicUsize,
     kernel: bool,
     /// Set while [`Domain::destroy`] owns teardown. Mappers check it before
     /// installing PTEs and again under the mappings lock, so a destroy that
@@ -238,9 +253,51 @@ impl Domain {
             exec_after: AtomicUsize::new(0),
             exec_released: AtomicUsize::new(0),
             exec_balanced: AtomicBool::new(false),
+            personality: AtomicU8::new(crate::linux::Personality::Native.as_byte()),
+            linux: SpinLock::new(crate::linux::State::new(0)),
+            initial_rsp: AtomicUsize::new(crate::elf::STACK_BOOTSTRAP_BASE),
             kernel: false,
             destroying: AtomicBool::new(false),
         }
+    }
+
+    /// The syscall ABI this domain's threads speak.
+    pub fn personality(&self) -> crate::linux::Personality {
+        crate::linux::Personality::from_byte(self.personality.load(Ordering::Acquire))
+            .unwrap_or(crate::linux::Personality::Native)
+    }
+
+    /// Choose the syscall ABI for this domain.
+    ///
+    /// Only a spawn path calls this, before the domain's first thread is
+    /// enqueued, so no thread can observe a partial switch.
+    pub fn set_personality(&self, personality: crate::linux::Personality) {
+        self.personality
+            .store(personality.as_byte(), Ordering::Release);
+    }
+
+    /// Borrow the Linux-personality state.
+    pub fn linux_state(&self) -> crate::sync::SpinLockGuard<'_, crate::linux::State> {
+        self.linux.lock()
+    }
+
+    /// The `rsp` a spawned image must start with.
+    pub fn initial_rsp(&self) -> usize {
+        self.initial_rsp.load(Ordering::Acquire)
+    }
+
+    /// Record the `rsp` a spawned image must start with.
+    pub fn set_initial_rsp(&self, rsp: usize) {
+        self.initial_rsp.store(rsp, Ordering::Release);
+    }
+
+    /// Reset the Linux address-space state for a replacement image.
+    ///
+    /// Called by `exec`, which keeps the descriptor table and everything else
+    /// a Linux program expects to survive, but replaces the image and therefore
+    /// the heap and the anonymous-mapping floor.
+    pub fn reset_linux_address_space(&self, image_end: usize) {
+        *self.linux.lock() = crate::linux::State::new(image_end);
     }
 
     /// The kernel's own domain: unlimited and never reclaimed.
@@ -268,6 +325,9 @@ impl Domain {
             exec_after: AtomicUsize::new(0),
             exec_released: AtomicUsize::new(0),
             exec_balanced: AtomicBool::new(false),
+            personality: AtomicU8::new(crate::linux::Personality::Native.as_byte()),
+            linux: SpinLock::new(crate::linux::State::new(0)),
+            initial_rsp: AtomicUsize::new(crate::elf::STACK_BOOTSTRAP_BASE),
             kernel: true,
             destroying: AtomicBool::new(false),
         }

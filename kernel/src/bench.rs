@@ -431,6 +431,21 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         );
     }
 
+    // A static ELF built for the Linux x86-64 ABI must run in its own
+    // personality, with the Linux initial stack and Linux syscall numbers.
+    let linux_start = time::ticks();
+    while !crate::sys::linux_finished() && time::ticks().wrapping_sub(linux_start) < 800 {
+        core::hint::spin_loop();
+    }
+    if crate::sys::linux_ok() {
+        println!("    linux  : ok (Linux ABI, stack, brk, mmap)");
+    } else {
+        println!(
+            "    linux  : FAIL (done={})",
+            crate::sys::linux_finished()
+        );
+    }
+
     // The POSIX-shaped layer must keep a descriptor table, resolve nested
     // paths, and prove metadata and directory iteration from ring 3.
     let posix_start = time::ticks();

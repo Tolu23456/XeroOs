@@ -116,6 +116,50 @@ impl Segment {
 pub struct Image {
     pub entry: usize,
     segments: Vec<Segment>,
+    /// File offset and count of the program header table.
+    phoff: usize,
+    phnum: usize,
+}
+
+impl Image {
+    /// Where the program headers land in the loaded image, if a `PT_LOAD`
+    /// segment carries them.
+    ///
+    /// The Linux initial stack must tell a static libc where its headers are
+    /// (`AT_PHDR`): musl reads `PT_TLS` from them before `main` runs. A normal
+    /// linker places the header table inside the first read-only segment; an
+    /// image that does not is refused, because the alternative is a libc that
+    /// starts and then faults.
+    pub fn phdr_vaddr(&self) -> Option<usize> {
+        let end = self.phoff.checked_add(self.phnum.checked_mul(PHDR_SIZE)?)?;
+        self.segments
+            .iter()
+            .find(|segment| {
+                self.phoff >= segment.offset && end <= segment.offset + segment.filesz
+            })
+            .map(|segment| segment.vaddr + (self.phoff - segment.offset))
+    }
+
+    /// End of the highest byte the image occupies, page-rounded up.
+    ///
+    /// The Linux heap starts on the next page.
+    pub fn image_end(&self) -> usize {
+        self.segments
+            .iter()
+            .map(|segment| segment.end)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Number of program headers, for `AT_PHNUM`.
+    pub fn phnum(&self) -> usize {
+        self.phnum
+    }
+
+    /// Size of one program header, for `AT_PHENT`.
+    pub fn phent(&self) -> usize {
+        PHDR_SIZE
+    }
 }
 
 fn read_u16(image: &[u8], at: usize) -> Option<u16> {
@@ -278,7 +322,12 @@ pub fn parse(image: &[u8]) -> Result<Image, u64> {
         return Err(EINVAL);
     }
 
-    Ok(Image { entry, segments })
+    Ok(Image {
+        entry,
+        segments,
+        phoff,
+        phnum,
+    })
 }
 
 /// Map a parsed image into `domain` with a fresh stack.
@@ -286,16 +335,23 @@ pub fn parse(image: &[u8]) -> Result<Image, u64> {
 /// Returns false only when a frame or page table cannot be allocated. The image
 /// was validated by `parse`, so no malformed field can reach this function.
 pub fn map(domain: &Domain, image: &[u8], parsed: &Image) -> bool {
-    map_inner(domain, image, parsed, false)
+    map_inner(domain, image, parsed, false, STACK_BASE, STACK_PAGES)
 }
 
-/// As [`map`], but keep the page tables of a partial mapping attempt allocated.
+/// Map a parsed image with the Linux personality's larger stack.
 ///
-/// The exec path uses this so a failed replacement install cannot reclaim a
-/// page table that the old image also needs, which is what keeps the rollback
-/// allocation-free.
-fn map_replacement(domain: &Domain, image: &[u8], parsed: &Image) -> bool {
-    map_inner(domain, image, parsed, true)
+/// The segments are placed exactly as the native loader places them; only the
+/// stack region differs, because a Linux program starts with an argument table
+/// and a libc that expect more room above `rsp`.
+pub fn map_linux(domain: &Domain, image: &[u8], parsed: &Image) -> bool {
+    map_inner(
+        domain,
+        image,
+        parsed,
+        false,
+        crate::linux::layout::LINUX_STACK_BASE,
+        crate::linux::layout::LINUX_STACK_PAGES,
+    )
 }
 
 /// Sentinel for "no failure armed" in [`INJECTED_MAP_FAILURE`].
@@ -330,9 +386,22 @@ fn injected_map_failure(index: usize) -> bool {
     true
 }
 
-fn map_inner(domain: &Domain, image: &[u8], parsed: &Image, keep_tables: bool) -> bool {
+fn map_inner(
+    domain: &Domain,
+    image: &[u8],
+    parsed: &Image,
+    keep_tables: bool,
+    stack_base: usize,
+    stack_pages: usize,
+) -> bool {
     for (index, segment) in parsed.segments.iter().enumerate() {
         if injected_map_failure(index) {
+            return false;
+        }
+        // The stack is mapped after the segments, and the loader does not
+        // replace an existing mapping. Refuse an image that would overlap it
+        // instead of leaving two regions on one page.
+        if segment.end > stack_base {
             return false;
         }
         let in_page = segment.vaddr & 0xFFF;
@@ -393,11 +462,11 @@ fn map_inner(domain: &Domain, image: &[u8], parsed: &Image, keep_tables: bool) -
 
     if keep_tables {
         domain
-            .map_region_keeping_tables(STACK_BASE, STACK_PAGES, WRITABLE | NX, true)
+            .map_region_keeping_tables(stack_base, stack_pages, WRITABLE | NX, true)
             .is_some()
     } else {
         domain
-            .map_region(STACK_BASE, STACK_PAGES, WRITABLE | NX, true)
+            .map_region(stack_base, stack_pages, WRITABLE | NX, true)
             .is_some()
     }
 }
@@ -425,12 +494,12 @@ pub fn write_bootstrap<A: AsRef<[u8]>>(
     domain: &Domain,
     handles: &[u64],
     args: &[A],
-) -> bool {
+) -> Option<usize> {
     if bootstrap_size(handles.len(), args).is_none() {
-        return false;
+        return None;
     }
     let Some(phys) = domain.translate(STACK_BOOTSTRAP_BASE) else {
-        return false;
+        return None;
     };
 
     let mut total = BOOTSTRAP_HANDLES_OFFSET + handles.len() * 8;
@@ -469,7 +538,7 @@ pub fn write_bootstrap<A: AsRef<[u8]>>(
         }
         argv.add(args.len()).write_unaligned(0);
     }
-    true
+    Some(STACK_BOOTSTRAP_BASE)
 }
 
 /// Internal exec result: neither the replacement nor its rollback completed.
@@ -499,6 +568,62 @@ pub fn exec<A: AsRef<[u8]>>(
     if bootstrap_size(handles.len(), args).is_none() {
         return Err(ENOMEM);
     }
+    install(domain, image, &parsed, STACK_BASE, STACK_PAGES, |domain| {
+        write_bootstrap(domain, handles, args)
+    })
+    .map(|installed| (installed.entry, installed.released))
+}
+
+/// Replace a Linux-personality process's image.
+///
+/// The same rollback contract as [`exec`], with the Linux initial stack: the
+/// return value is the entry point, the `rsp` a libc's `_start` expects, and
+/// the number of user frames the replacement released.
+pub fn exec_linux<A: AsRef<[u8]>, E: AsRef<[u8]>>(
+    domain: &Domain,
+    image: &[u8],
+    args: &[A],
+    env: &[E],
+    info: &crate::linux::start::Info,
+) -> Result<(usize, usize, usize), u64> {
+    let parsed = parse(image)?;
+    install(
+        domain,
+        image,
+        &parsed,
+        crate::linux::layout::LINUX_STACK_BASE,
+        crate::linux::layout::LINUX_STACK_PAGES,
+        |domain| crate::linux::start::write(domain, args, env, info),
+    )
+    .map(|installed| (installed.entry, installed.stack, installed.released))
+}
+
+/// What a successful image replacement installed.
+struct Installed {
+    entry: usize,
+    /// Address the new image starts with in `rsp`.
+    stack: usize,
+    released: usize,
+}
+
+/// Install a replacement image and its initial stack, rolling back on failure.
+///
+/// The old regions are detached before the new image is mapped, so a failed
+/// installation can put the old frames back. The old page tables stay allocated
+/// through the attempt, so that restore never fails for lack of memory. `write`
+/// lays out the initial stack and returns the `rsp` the image must start with,
+/// or `None` if the layout does not fit.
+fn install<F>(
+    domain: &Domain,
+    image: &[u8],
+    parsed: &Image,
+    stack_base: usize,
+    stack_pages: usize,
+    write: F,
+) -> Result<Installed, u64>
+where
+    F: FnOnce(&Domain) -> Option<usize>,
+{
     // Shared mappings and their handles survive exec, so the replacement must
     // not land on one. Refuse before detaching anything.
     for segment in &parsed.segments {
@@ -506,31 +631,38 @@ pub fn exec<A: AsRef<[u8]>>(
             return Err(EINVAL);
         }
     }
-    if domain.mapping_overlaps(STACK_BASE, STACK_PAGES) {
+    if domain.mapping_overlaps(stack_base, stack_pages) {
         return Err(EINVAL);
     }
 
     let old = domain.detach_regions();
     let old_frames: usize = old.iter().map(|region| region.frames.len()).sum();
-    let installed =
-        map_replacement(domain, image, &parsed) && write_bootstrap(domain, handles, args);
-    if !installed {
+    let stack = if map_inner(domain, image, parsed, true, stack_base, stack_pages) {
+        write(domain)
+    } else {
+        None
+    };
+    let Some(stack) = stack else {
         // Remove whatever part of the new image made it in, then rebuild the
         // old one from the frames that were never freed.
         for segment in &parsed.segments {
             domain.release_region(segment.start, segment.pages());
         }
-        domain.release_region(STACK_BASE, STACK_PAGES);
+        domain.release_region(stack_base, stack_pages);
         if !domain.restore_regions(old) {
             // The old image is incomplete. Its frames and saves are gone, so
             // the caller must not resume it.
             return Err(EROLLBACK);
         }
         return Err(ENOMEM);
-    }
+    };
 
     domain.release_detached(old);
-    Ok((parsed.entry, old_frames))
+    Ok(Installed {
+        entry: parsed.entry,
+        stack,
+        released: old_frames,
+    })
 }
 
 fn put_u16(image: &mut [u8], at: usize, value: u16) {
