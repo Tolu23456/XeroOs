@@ -2090,6 +2090,23 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             match replacement {
                 Ok((entry, rsp, released)) => {
                     domain.set_personality(personality);
+                    if personality == crate::linux::Personality::Linux {
+                        // A successful exec keeps the descriptor table except
+                        // for descriptors marked close-on-exec. Dropping each
+                        // one outside the table lock matches `close`.
+                        let mut table = domain.linux_fds();
+                        if !table.has_standard() {
+                            let _ = table.install_standard(None);
+                        }
+                        drop(table);
+                        loop {
+                            let closed = { domain.linux_fds().take_first_cloexec() };
+                            if closed.is_none() {
+                                break;
+                            }
+                            drop(closed);
+                        }
+                    }
                     domain.clear_signal_actions();
                     crate::thread::reset_signals();
                     let after = domain.charged();
@@ -3915,7 +3932,27 @@ fn spawn_elf(
     args: &Args,
     personality: crate::linux::Personality,
 ) -> Result<u64, u64> {
-    spawn_elf_with(image, job, None, args, false, personality)
+    spawn_elf_with(image, job, None, args, false, personality, None)
+}
+
+/// Create a Linux-personality child with `root` installed as its filesystem
+/// root. The root is a directory capability, not an ambient path: every
+/// absolute path the child resolves stays inside that subtree.
+fn spawn_elf_linux(
+    image: &[u8],
+    job: Arc<crate::job::Job>,
+    args: &Args,
+    root: Option<crate::cap::Cap>,
+) -> Result<u64, u64> {
+    spawn_elf_with(
+        image,
+        job,
+        None,
+        args,
+        false,
+        crate::linux::Personality::Linux,
+        root,
+    )
 }
 
 /// Create a child from a static ELF and clone `caps` into its handle table.
@@ -3936,6 +3973,7 @@ fn spawn_elf_fds(
         args,
         false,
         crate::linux::Personality::Native,
+        None,
     )
 }
 
@@ -3956,6 +3994,7 @@ fn spawn_elf_fds_reserved(
         args,
         true,
         crate::linux::Personality::Native,
+        None,
     )
 }
 
@@ -3966,6 +4005,7 @@ fn spawn_elf_with(
     args: &Args,
     reserved: bool,
     personality: crate::linux::Personality,
+    linux_root: Option<crate::cap::Cap>,
 ) -> Result<u64, u64> {
     if job.killed() {
         return Err(crate::job::EKILLED);
@@ -3998,6 +4038,10 @@ fn spawn_elf_with(
         .ok_or(ENOMEM)?;
 
     child.set_personality(personality);
+    if personality == crate::linux::Personality::Linux && !child.install_linux_fds(linux_root) {
+        parent.close_cap(handle);
+        return Err(ENOMEM);
+    }
 
     // A Linux image starts from the ABI's stack layout: `argc`/`argv`/`envp` and
     // the auxiliary vector at `rsp`. It needs the program headers where the
@@ -4671,6 +4715,7 @@ fn spawn_probes_settled() -> bool {
         && elf_finished()
         && exec_finished()
         && rust_finished()
+        && linux_finished()
         && posix_finished()
         && shell_finished()
 }
@@ -4684,12 +4729,12 @@ fn spawn_probes_settled() -> bool {
 pub extern "C" fn linuxprobe(_arg: usize) -> ! {
     let job = crate::thread::current_job();
     let args: Args = alloc::vec![b"linuxprobe".to_vec()];
-    let spawned = spawn_elf(
-        LINUX_PROBE_ELF,
-        job,
-        &args,
-        crate::linux::Personality::Linux,
-    );
+    let root_node = crate::fs::seed_root();
+    let root_dir = crate::fs::Dir::new(root_node).expect("linuxprobe: root directory");
+    let root_object = Object::try_arc(|| Object::Dir(Arc::new(root_dir)))
+        .expect("linuxprobe: root object budget");
+    let root_cap = Cap::new(root_object, Rights::DIR);
+    let spawned = spawn_elf_linux(LINUX_PROBE_ELF, job, &args, Some(root_cap));
     let handle = match spawned {
         Ok(handle) => handle,
         Err(code) => {
@@ -4709,7 +4754,7 @@ pub extern "C" fn linuxprobe(_arg: usize) -> ! {
     };
     match waited {
         Ok(0) => {
-            println!("linux: ok (static ELF, Linux ABI, stack, brk, mmap, W^X)");
+            println!("linux: ok (static ELF, Linux ABI, stack, brk, mmap, fs, W^X)");
             LINUX_DONE.store(true, Ordering::Release);
         }
         Ok(status) => {

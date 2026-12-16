@@ -1,4 +1,4 @@
-//! Linux memory syscalls: `write` to a console, `brk`, `mmap`, and `munmap`.
+//! Linux memory syscalls: `brk`, `mmap`, and `munmap`.
 //!
 //! Every page these calls add is allocated through the domain, so a Linux
 //! program lives inside exactly the same frame budget as a native one. A
@@ -13,47 +13,6 @@ use crate::memory::{NX, WRITABLE};
 
 use super::abi;
 use super::layout;
-
-/// Largest block `write` copies through the kernel's bounce buffer.
-const WRITE_CHUNK: usize = 256;
-
-/// `write(fd, buf, len)` on the console.
-///
-/// Descriptors 0, 1, and 2 all name the console in the personality's first
-/// stage: a terminal accepts writes on any of them, and a program that writes
-/// to the wrong one still prints, which is what the console is for. A
-/// descriptor the program opened as a file is handled by the file syscalls, not
-/// here.
-pub fn write(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
-    let fd = frame.rdi;
-    let ptr = frame.rsi as usize;
-    let len = frame.rdx as usize;
-    if fd > 2 {
-        return abi::errno::fail(abi::errno::EBADF) as u64;
-    }
-    if len == 0 {
-        return 0;
-    }
-    // The whole range must be readable before anything reaches the console, so
-    // a bad pointer cannot print half a message and then fail.
-    if let Err(code) = crate::user::validate_in(domain, ptr, len, false) {
-        return super::fail(code);
-    }
-
-    let mut buf = [0u8; WRITE_CHUNK];
-    let mut written = 0;
-    while written < len {
-        let chunk = (len - written).min(WRITE_CHUNK);
-        match crate::user::copy_from_user(ptr + written, chunk, &mut buf[..chunk]) {
-            Ok(n) => {
-                crate::console::write_bytes(&buf[..n]);
-                written += n;
-            }
-            Err(code) => return super::fail(code),
-        }
-    }
-    written as u64
-}
 
 /// `brk(addr)`.
 ///

@@ -438,7 +438,7 @@ pub extern "C" fn monitor(_arg: usize) -> ! {
         core::hint::spin_loop();
     }
     if crate::sys::linux_ok() {
-        println!("    linux  : ok (Linux ABI, stack, brk, mmap)");
+        println!("    linux  : ok (Linux ABI, stack, brk, mmap, fs)");
     } else {
         println!(
             "    linux  : FAIL (done={})",

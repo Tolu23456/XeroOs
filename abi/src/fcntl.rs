@@ -12,7 +12,12 @@ pub const O_APPEND: u64 = 0o2000;
 pub const O_NONBLOCK: u64 = 0o4000;
 pub const O_DIRECTORY: u64 = 0o200000;
 pub const O_NOFOLLOW: u64 = 0o400000;
+pub const O_DSYNC: u64 = 0o10000;
+pub const O_DIRECT: u64 = 0o40000;
+pub const O_LARGEFILE: u64 = 0o100000;
 pub const O_CLOEXEC: u64 = 0o2000000;
+pub const O_SYNC: u64 = 0o4010000;
+pub const O_NOATIME: u64 = 0o1000000;
 pub const O_PATH: u64 = 0o10000000;
 
 /// `openat` resolves a relative path against the process working directory
@@ -31,3 +36,8 @@ pub const F_SETFL: u64 = 4;
 pub const F_DUPFD_CLOEXEC: u64 = 1030;
 
 pub const FD_CLOEXEC: u64 = 1;
+
+/// `lseek` whence values, from `include/uapi/linux/fs.h`.
+pub const SEEK_SET: u64 = 0;
+pub const SEEK_CUR: u64 = 1;
+pub const SEEK_END: u64 = 2;

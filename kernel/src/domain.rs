@@ -206,6 +206,9 @@ pub struct Domain {
     /// Linux-personality process state: program break and anonymous-mapping
     /// floor. A native domain never touches it.
     linux: SpinLock<crate::linux::State>,
+    /// Linux-personality descriptor table and root directory. Empty until a
+    /// domain is given the Linux personality, so native domains pay nothing.
+    linux_fds: SpinLock<crate::linux::fd::Table>,
     /// The `rsp` a freshly spawned image starts with.
     ///
     /// Native images start at the bootstrap header; a Linux image starts at the
@@ -255,6 +258,7 @@ impl Domain {
             exec_balanced: AtomicBool::new(false),
             personality: AtomicU8::new(crate::linux::Personality::Native.as_byte()),
             linux: SpinLock::new(crate::linux::State::new(0)),
+            linux_fds: SpinLock::new(crate::linux::fd::Table::new()),
             initial_rsp: AtomicUsize::new(crate::elf::STACK_BOOTSTRAP_BASE),
             kernel: false,
             destroying: AtomicBool::new(false),
@@ -279,6 +283,17 @@ impl Domain {
     /// Borrow the Linux-personality state.
     pub fn linux_state(&self) -> crate::sync::SpinLockGuard<'_, crate::linux::State> {
         self.linux.lock()
+    }
+
+    /// Borrow the Linux descriptor table and root directory.
+    pub fn linux_fds(&self) -> crate::sync::SpinLockGuard<'_, crate::linux::fd::Table> {
+        self.linux_fds.lock()
+    }
+
+    /// Install the standard descriptors and root for a freshly spawned Linux
+    /// image. Returns false when the small table allocation fails.
+    pub fn install_linux_fds(&self, root: Option<Cap>) -> bool {
+        self.linux_fds.lock().install_standard(root)
     }
 
     /// The `rsp` a spawned image must start with.
@@ -327,6 +342,7 @@ impl Domain {
             exec_balanced: AtomicBool::new(false),
             personality: AtomicU8::new(crate::linux::Personality::Native.as_byte()),
             linux: SpinLock::new(crate::linux::State::new(0)),
+            linux_fds: SpinLock::new(crate::linux::fd::Table::new()),
             initial_rsp: AtomicUsize::new(crate::elf::STACK_BOOTSTRAP_BASE),
             kernel: true,
             destroying: AtomicBool::new(false),
@@ -1520,6 +1536,15 @@ impl Domain {
             let mut handles = self.handles.lock();
             core::mem::take(&mut *handles)
         };
+
+        // Descriptors and the root capability are also domain authority. Drop
+        // them here so teardown releases pipe ends and file descriptions at
+        // the same point the handle table is released.
+        let linux_fds = {
+            let mut table = self.linux_fds.lock();
+            core::mem::take(&mut *table)
+        };
+        drop(linux_fds);
 
         let mut freed = 0;
         // Shared mappings are only page-table entries; the memory object owns

@@ -878,6 +878,26 @@ impl File {
         Ok(input.len())
     }
 
+    /// Discard all bytes of this file.
+    ///
+    /// Used by the Linux personality's `O_TRUNC`. The data charge is returned
+    /// to the mount and the owning job's share, matching what `Drop` would
+    /// release once the bytes are gone. A read-only node refuses with `EACCES`.
+    pub fn truncate(&self) -> Result<(), u64> {
+        if !self.node.writable() {
+            return Err(EACCES);
+        }
+        let Some(data) = self.node.data() else {
+            return Err(EINVAL);
+        };
+        let mut data = data.lock();
+        let old = data.len();
+        data.clear();
+        uncharge(&self.node.quota, old);
+        self.offset.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Write at an absolute offset without moving this description's cursor.
     ///
     /// `SYS_MMAP` `MAP_SHARED` writeback uses this so copying a mapping back
@@ -995,9 +1015,17 @@ pub fn seed() -> (Arc<Node>, Arc<Node>) {
     seed_with(current_quota())
 }
 
-/// Build a demo tree charged to `quota`. The quota self-test uses this to
-/// simulate two competing jobs without spawning them.
-fn seed_with(quota: Arc<FsQuota>) -> (Arc<Node>, Arc<Node>) {
+/// Build the demo tree and return its root.
+///
+/// The Linux personality resolves absolute paths and `AT_FDCWD` relative paths
+/// against this root, so its supervisor receives the whole tree as one
+/// directory capability. The contents are the same demo tree the native probes
+/// use: `/base/hello`, `/base/docs/readme`, and `/tmp`.
+pub fn seed_root() -> Arc<Node> {
+    seed_tree(current_quota())
+}
+
+fn seed_tree(quota: Arc<FsQuota>) -> Arc<Node> {
     let root = Node::dir(b"xero", quota, NEXT_TMPFS_MOUNT.fetch_add(1, Ordering::Relaxed));
     let base = root.add_dir(b"base");
     base.add_file(b"hello", b"hello from tmpfs\n", false);
@@ -1005,6 +1033,15 @@ fn seed_with(quota: Arc<FsQuota>) -> (Arc<Node>, Arc<Node>) {
     docs.add_file(b"readme", b"xero tmpfs\n", false);
     let tmp = root.add_dir(b"tmp");
     tmp.add_dir(b"keep");
+    root
+}
+
+/// Build a demo tree charged to `quota`. The quota self-test uses this to
+/// simulate two competing jobs without spawning them.
+fn seed_with(quota: Arc<FsQuota>) -> (Arc<Node>, Arc<Node>) {
+    let root = seed_tree(quota);
+    let base = root.child(b"base").expect("fs: seed base");
+    let tmp = root.child(b"tmp").expect("fs: seed tmp");
     (base, tmp)
 }
 

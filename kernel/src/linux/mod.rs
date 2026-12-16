@@ -25,8 +25,11 @@ use crate::arch::x86_64::interrupts::InterruptFrame;
 /// The numeric surface the personality and its programs share.
 pub use xero_abi as abi;
 
+pub mod fd;
+pub mod fs;
 pub mod layout;
 pub mod mem;
+pub mod pipe;
 pub mod proc;
 pub mod start;
 
@@ -100,19 +103,19 @@ impl State {
     }
 }
 
-/// Translate a kernel error code into the Linux value reported in `rax`.
+/// Translate a kernel error code into a positive Linux errno value.
 ///
 /// The kernel numbers its errors from `-1`; Linux also uses `-1`, for `EPERM`,
 /// so the two must never be confused. Every kernel code a syscall can return
 /// has an entry here; anything else becomes `EIO` rather than leaking a
 /// kernel-internal number into a program's `errno`.
-pub fn to_linux(code: u64) -> u64 {
+pub fn errno(code: u64) -> u64 {
     use crate::cap::{EACCES, EBADF, ENOMEM, ENOENT, ESTALE, ETIMEDOUT};
     use crate::fsproxy::EIO;
     use crate::fs::{EEXIST, EXDEV};
     use crate::user::{EFAULT, EINVAL};
 
-    let value = if code == EFAULT {
+    if code == EFAULT {
         abi::errno::EFAULT
     } else if code == EINVAL {
         abi::errno::EINVAL
@@ -136,13 +139,12 @@ pub fn to_linux(code: u64) -> u64 {
         abi::errno::EXDEV
     } else {
         abi::errno::EIO
-    };
-    abi::errno::fail(value) as u64
+    }
 }
 
-/// Report `code` (a kernel errno) as a negated Linux errno.
-pub fn fail(code: u64) -> u64 {
-    to_linux(code)
+/// Translate a kernel error code into the negative value reported in `rax`.
+pub fn to_linux(code: u64) -> u64 {
+    abi::errno::fail(errno(code)) as u64
 }
 
 /// Dispatch one Linux syscall and store its result in the frame.
@@ -157,12 +159,39 @@ pub fn dispatch(frame: &mut InterruptFrame) {
     let domain = unsafe { &*domain };
 
     frame.rax = match frame.rax {
-        abi::syscall::WRITE => mem::write(frame, domain),
+        abi::syscall::READ => fs::read(frame, domain),
+        abi::syscall::WRITE => fs::write(frame, domain),
+        abi::syscall::OPEN => fs::open(frame, domain),
+        abi::syscall::CLOSE => fs::close(frame, domain),
+        abi::syscall::STAT => fs::stat(frame, domain),
+        abi::syscall::FSTAT => fs::fstat(frame, domain),
+        abi::syscall::LSTAT => fs::lstat(frame, domain),
+        abi::syscall::LSEEK => fs::lseek(frame, domain),
+        abi::syscall::PIPE => fs::pipe(frame, domain),
+        abi::syscall::DUP => fs::dup(frame, domain),
+        abi::syscall::DUP2 => fs::dup2(frame, domain),
         abi::syscall::EXIT => proc::exit(frame, domain),
         abi::syscall::EXIT_GROUP => proc::exit(frame, domain),
+        abi::syscall::FCNTL => fs::fcntl(frame, domain),
+        abi::syscall::GETCWD => fs::getcwd(frame, domain),
+        abi::syscall::RENAME => fs::rename(frame, domain),
+        abi::syscall::MKDIR => fs::mkdir(frame, domain),
+        abi::syscall::RMDIR => fs::rmdir(frame, domain),
+        abi::syscall::UNLINK => fs::unlink(frame, domain),
+        abi::syscall::READLINK => fs::readlink(frame, domain),
+        abi::syscall::GETDENTS64 => fs::getdents64(frame, domain),
+        abi::syscall::OPENAT => fs::openat(frame, domain),
+        abi::syscall::MKDIRAT => fs::mkdirat(frame, domain),
+        abi::syscall::NEWFSTATAT => fs::newfstatat(frame, domain),
+        abi::syscall::UNLINKAT => fs::unlinkat(frame, domain),
+        abi::syscall::RENAMEAT => fs::renameat(frame, domain),
+        abi::syscall::READLINKAT => fs::readlinkat(frame, domain),
+        abi::syscall::RENAMEAT2 => fs::renameat2(frame, domain),
         abi::syscall::BRK => mem::brk(frame, domain),
         abi::syscall::MMAP => mem::mmap(frame, domain),
         abi::syscall::MUNMAP => mem::munmap(frame, domain),
+        abi::syscall::DUP3 => fs::dup3(frame, domain),
+        abi::syscall::PIPE2 => fs::pipe2(frame, domain),
         _ => abi::errno::fail(abi::errno::ENOSYS) as u64,
     };
 }
@@ -207,5 +236,6 @@ pub fn self_test() {
     assert_eq!(Personality::from_byte(0), Some(Personality::Native));
     assert_eq!(Personality::from_byte(1), Some(Personality::Linux));
     assert_eq!(Personality::from_byte(2), None);
+    pipe::self_test();
     println!("    linux  : ok (errno and personality translation)");
 }

@@ -1237,23 +1237,19 @@ fn deadline() -> u64 {
     crate::thread::deadline_after_ms(RPC_TIMEOUT_MS)
 }
 
-/// Open `path` under a proxy directory and install the resulting handle.
-pub fn open(
-    domain: &crate::domain::Domain,
+/// Open `path` under a proxy directory and return the resulting capability.
+pub fn open_cap(
     dir: &Arc<Dir>,
     proxy: &ServerProxy,
     path: &[u8],
     read: bool,
     write: bool,
     parent_rights: Rights,
-) -> Result<u64, u64> {
+) -> Result<Cap, u64> {
     if !read && !write {
         return Err(EINVAL);
     }
     let attachment = check_proxy(proxy, dir.authority())?;
-    if !domain.has_free_handle() {
-        return Err(ENOMEM);
-    }
     let flags = (read as u64) | ((write as u64) << 1);
     let reply = rpc(
         &attachment,
@@ -1279,8 +1275,7 @@ pub fn open(
         let proxy = ServerProxy::new(proxy.mount.clone(), proxy.epoch, token, Some(attachment));
         let object = Object::try_arc(|| Object::Dir(Arc::new(Dir::server_proxy_with(proxy, child))))
             .ok_or(ENOMEM)?;
-        let rights = Rights::DIR.intersection(parent_rights);
-        domain.install_cap(object, rights).ok_or(ENOMEM)
+        Ok(Cap::new(object, Rights::DIR.intersection(parent_rights)))
     } else {
         let mut rights = Rights::GRANT | Rights::CONTROL;
         if read {
@@ -1292,8 +1287,25 @@ pub fn open(
         let proxy = ServerProxy::new(proxy.mount.clone(), proxy.epoch, token, Some(attachment));
         let object = Object::try_arc(|| Object::File(Arc::new(File::server_proxy(proxy, Some(child)))))
             .ok_or(ENOMEM)?;
-        domain.install_cap(object, rights).ok_or(ENOMEM)
+        Ok(Cap::new(object, rights))
     }
+}
+
+/// Open `path` under a proxy directory and install the resulting handle.
+pub fn open(
+    domain: &crate::domain::Domain,
+    dir: &Arc<Dir>,
+    proxy: &ServerProxy,
+    path: &[u8],
+    read: bool,
+    write: bool,
+    parent_rights: Rights,
+) -> Result<u64, u64> {
+    if !domain.has_free_handle() {
+        return Err(ENOMEM);
+    }
+    let cap = open_cap(dir, proxy, path, read, write, parent_rights)?;
+    domain.install(cap).ok_or(ENOMEM)
 }
 
 /// Read from a proxy file straight into a validated user destination. The
@@ -1517,20 +1529,16 @@ pub fn seek(file: &File, proxy: &ServerProxy, offset: i64, whence: u8) -> Result
     Ok(reply.arg0)
 }
 
-/// Create a file in a proxy directory and install a read-write handle.
-pub fn create(
-    domain: &crate::domain::Domain,
+/// Create a file in a proxy directory and return its capability.
+pub fn create_cap(
     dir: &Arc<Dir>,
     proxy: &ServerProxy,
     name: &[u8],
-) -> Result<u64, u64> {
+) -> Result<Cap, u64> {
     if name.is_empty() || name.len() > NAME_MAX {
         return Err(EINVAL);
     }
     let attachment = check_proxy(proxy, dir.authority())?;
-    if !domain.has_free_handle() {
-        return Err(ENOMEM);
-    }
     let reply = rpc(
         &attachment,
         proxy.epoch,
@@ -1556,12 +1564,24 @@ pub fn create(
     let proxy = ServerProxy::new(proxy.mount.clone(), proxy.epoch, reply.arg0, Some(attachment));
     let object = Object::try_arc(|| Object::File(Arc::new(File::server_proxy(proxy, Some(child)))))
         .ok_or(ENOMEM)?;
-    domain
-        .install_cap(
-            object,
-            Rights::GRANT | Rights::CONTROL | Rights::READ | Rights::WRITE,
-        )
-        .ok_or(ENOMEM)
+    Ok(Cap::new(
+        object,
+        Rights::GRANT | Rights::CONTROL | Rights::READ | Rights::WRITE,
+    ))
+}
+
+/// Create a file in a proxy directory and install a read-write handle.
+pub fn create(
+    domain: &crate::domain::Domain,
+    dir: &Arc<Dir>,
+    proxy: &ServerProxy,
+    name: &[u8],
+) -> Result<u64, u64> {
+    if !domain.has_free_handle() {
+        return Err(ENOMEM);
+    }
+    let cap = create_cap(dir, proxy, name)?;
+    domain.install(cap).ok_or(ENOMEM)
 }
 
 /// Remove a file name from a proxy directory.
@@ -1590,21 +1610,17 @@ pub fn unlink(dir: &Arc<Dir>, proxy: &ServerProxy, name: &[u8]) -> Result<(), u6
     Ok(())
 }
 
-/// Create a directory in a proxy parent and install a directory handle.
-pub fn create_dir(
-    domain: &crate::domain::Domain,
+/// Create a directory in a proxy parent and return its capability.
+pub fn create_dir_cap(
     dir: &Arc<Dir>,
     proxy: &ServerProxy,
     name: &[u8],
     parent_rights: Rights,
-) -> Result<u64, u64> {
+) -> Result<Cap, u64> {
     if name.is_empty() || name.len() > NAME_MAX {
         return Err(EINVAL);
     }
     let attachment = check_proxy(proxy, dir.authority())?;
-    if !domain.has_free_handle() {
-        return Err(ENOMEM);
-    }
     let reply = rpc(
         &attachment,
         proxy.epoch,
@@ -1634,8 +1650,22 @@ pub fn create_dir(
     // A child directory is the same subtree authority narrowed to what the
     // parent handle actually held; otherwise creating a name could mint a
     // handle with MORE rights than the parent (for example, GRANT or CONTROL).
-    let rights = Rights::DIR.intersection(parent_rights);
-    domain.install_cap(object, rights).ok_or(ENOMEM)
+    Ok(Cap::new(object, Rights::DIR.intersection(parent_rights)))
+}
+
+/// Create a directory in a proxy parent and install a directory handle.
+pub fn create_dir(
+    domain: &crate::domain::Domain,
+    dir: &Arc<Dir>,
+    proxy: &ServerProxy,
+    name: &[u8],
+    parent_rights: Rights,
+) -> Result<u64, u64> {
+    if !domain.has_free_handle() {
+        return Err(ENOMEM);
+    }
+    let cap = create_dir_cap(dir, proxy, name, parent_rights)?;
+    domain.install(cap).ok_or(ENOMEM)
 }
 
 /// Remove an empty directory name from a proxy parent.
