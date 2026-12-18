@@ -22,10 +22,17 @@ use crate::user::{copy_to_user, USER_TOP};
 pub const SIGILL: u64 = 4;
 pub const SIGBUS: u64 = 7;
 pub const SIGFPE: u64 = 8;
+/// Unconditional termination. Cannot be caught, blocked, or ignored, so it is
+/// the one signal a sender may always post and the one delivery never defers.
+pub const SIGKILL: u64 = 9;
 pub const SIGUSR1: u64 = 10;
 pub const SIGSEGV: u64 = 11;
 pub const SIGUSR2: u64 = 12;
 pub const SIGTERM: u64 = 15;
+/// Child stopped or terminated. The default action is to ignore it, which is
+/// why it must never reach the terminating default path: a parent that has not
+/// installed a handler still has to survive a child's exit.
+pub const SIGCHLD: u64 = 17;
 
 /// Exit status recorded when an uncaught asynchronous signal terminates a
 /// process. The low bits carry the signal number.
@@ -36,6 +43,14 @@ pub const EINTR: u64 = u64::MAX - 10;
 
 /// Signals a sender may post. Fault signals are synchronous only.
 const ASYNC_MASK: u64 = (1 << SIGUSR1) | (1 << SIGUSR2) | (1 << SIGTERM);
+
+/// Signals a return-to-user boundary acts on without asking the domain.
+///
+/// [`ASYNC_MASK`] plus `SIGKILL`, which no disposition can catch: a delivered
+/// `SIGKILL` takes the default path even when the process installed handlers
+/// for everything else. `SIGCHLD` is deliberately absent — its default action
+/// is to be ignored, so posting it must never wake or terminate anyone.
+const DELIVERABLE_MASK: u64 = ASYNC_MASK | (1 << SIGKILL);
 
 /// Handler flag: run on the thread's alternate stack when one is registered
 /// and the thread is not already executing on it.
@@ -88,6 +103,16 @@ pub fn supported(signal: u64) -> bool {
 /// Whether `signal` may be posted asynchronously.
 pub fn catchable(signal: u64) -> bool {
     signal < 64 && ASYNC_MASK & (1 << signal) != 0
+}
+
+/// Whether a sender may name `signal` at all.
+///
+/// [`catchable`] plus the two signals that exist without a disposition:
+/// `SIGKILL`, which no mask can block, and `SIGCHLD`, whose default action is
+/// to be ignored. `kill` accepts both and reports success; only the first one
+/// can actually end a process.
+pub fn postable(signal: u64) -> bool {
+    signal < 64 && (ASYNC_MASK & (1 << signal) != 0 || signal == SIGKILL || signal == SIGCHLD)
 }
 
 /// Whether every bit in `mask` names a signal the kernel understands.
@@ -173,8 +198,12 @@ impl SignalState {
     }
 
     /// Record `signal` as pending. Repeated posts coalesce.
+    ///
+    /// `SIGKILL` is accepted alongside the catchable set: it cannot be blocked
+    /// or ignored, so a sender never has to ask the target's disposition
+    /// whether the post will take effect.
     pub fn post(&self, signal: u64) -> bool {
-        if !catchable(signal) {
+        if !catchable(signal) && signal != SIGKILL {
             return false;
         }
         self.pending.fetch_or(1 << signal, Ordering::SeqCst);
@@ -183,13 +212,13 @@ impl SignalState {
 
     /// Pending asynchronous bits that the thread is willing to receive now.
     pub fn ready(&self) -> u64 {
-        self.pending.load(Ordering::Acquire) & !self.blocked.load(Ordering::Acquire) & ASYNC_MASK
+        self.pending.load(Ordering::Acquire) & !self.blocked.load(Ordering::Acquire) & DELIVERABLE_MASK
     }
 
     /// As [`ready`](Self::ready), but with the stronger ordering that pairs
     /// with the post-then-wake race in `thread::block_until`.
     pub fn ready_seqcst(&self) -> u64 {
-        self.pending.load(Ordering::SeqCst) & !self.blocked.load(Ordering::SeqCst) & ASYNC_MASK
+        self.pending.load(Ordering::SeqCst) & !self.blocked.load(Ordering::SeqCst) & DELIVERABLE_MASK
     }
 
     fn blocked(&self) -> u64 {
@@ -410,6 +439,17 @@ pub fn deliver_pending(frame: &mut InterruptFrame) {
         return;
     }
     let signal = ready.trailing_zeros() as u64;
+    // `SIGKILL` is not catchable and not deferrable: handler depth, a
+    // disposition, or a blocked mask cannot postpone it, so it ends the
+    // process here instead of waiting for the slots below to free up.
+    if signal == SIGKILL {
+        thread
+            .signals
+            .pending
+            .fetch_and(!(1 << SIGKILL), Ordering::AcqRel);
+        crate::process::exit_current(SIGNAL_STATUS_BASE + SIGKILL);
+        crate::thread::exit();
+    }
     // Leave the bit pending when no more handler frames fit; a later boundary
     // will deliver it after the deepest handler returns.
     if thread.signals.depth >= MAX_HANDLER_DEPTH {

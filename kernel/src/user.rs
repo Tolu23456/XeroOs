@@ -24,6 +24,10 @@ pub const USER_TOP: usize = 0x0000_8000_0000_0000;
 pub const EFAULT: u64 = u64::MAX;
 /// The request is malformed (for example, larger than the kernel buffer).
 pub const EINVAL: u64 = u64::MAX - 1;
+/// The operation is not permitted for this caller or this address space, even
+/// though the request itself is well formed. `fork` reports it for an address
+/// space it cannot duplicate (a device BAR has no metadata to copy).
+pub const EPERM: u64 = u64::MAX - 14;
 
 /// Check that `[ptr, ptr + len)` is a user range in `domain` with the requested
 /// access. A zero-length request is always valid.

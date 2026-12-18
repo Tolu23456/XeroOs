@@ -13,6 +13,7 @@
 //! public entry points turn those into `-errno` in `rax`.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use crate::arch::x86_64::interrupts::InterruptFrame;
@@ -50,13 +51,13 @@ fn finish(r: LResult<u64>) -> u64 {
 }
 
 /// A bounded NUL-terminated path copied out of user memory.
-struct Path {
+pub(super) struct Path {
     bytes: [u8; crate::fs::PATH_MAX],
     len: usize,
 }
 
 impl Path {
-    fn slice(&self) -> &[u8] {
+    pub(super) fn slice(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
 }
@@ -66,7 +67,10 @@ impl Path {
 /// Each chunk stays inside one user page and inside the fixed buffer; a NUL
 /// ends the string. No byte past `PATH_MAX` is read, and a missing terminator
 /// is `ENAMETOOLONG`.
-fn copy_path(ptr: usize) -> LResult<Path> {
+///
+/// `execve` reads the program's own path through this, so the bounds are the
+/// personality's rather than a syscall's.
+pub(super) fn copy_path(ptr: usize) -> LResult<Path> {
     let mut path = Path {
         bytes: [0; crate::fs::PATH_MAX],
         len: 0,
@@ -1591,5 +1595,78 @@ fn open_proxy(
         }
     }
     installed
+}
+
+/// Read a whole file through the domain's root, bounded by `max` bytes.
+///
+/// `execve` uses this instead of opening a descriptor: an image must not cost
+/// an fd slot, and the bound is applied while reading so a file larger than
+/// the ceiling is `E2BIG` rather than an allocation the kernel has to survive.
+/// The bytes come back in kernel memory, so the program cannot change the
+/// image between the read and the parse.
+pub(super) fn read_file_at(domain: &Domain, path: &[u8], max: usize) -> LResult<Vec<u8>> {
+    if path.is_empty() {
+        return Err(abi::errno::ENOENT);
+    }
+    let absolute = path[0] == b'/';
+    let cap = base_cap(domain, abi::fcntl::AT_FDCWD, absolute)?;
+    if !cap.allows(Rights::NONE) {
+        return Err(abi::errno::EACCES);
+    }
+    if !cap.rights.contains(Rights::LOOKUP) {
+        return Err(abi::errno::EACCES);
+    }
+    let dir = cap.object.dir().cloned().ok_or(abi::errno::ENOTDIR)?;
+
+    let file = if let Some(proxy) = dir.server_proxy() {
+        let opened = lerr(crate::fsproxy::open_cap(
+            &dir,
+            proxy,
+            path,
+            true,
+            false,
+            cap.rights,
+        ))?;
+        opened.object.file().cloned().ok_or(abi::errno::EISDIR)?
+    } else {
+        let node = lerr(dir.resolve(path))?;
+        if node.is_dir() {
+            return Err(abi::errno::EISDIR);
+        }
+        Arc::new(lerr(File::open(node, false))?)
+    };
+
+    let mut out: Vec<u8> = Vec::new();
+    if out.try_reserve_exact(file.stat().size as usize).is_err() {
+        return Err(abi::errno::ENOMEM);
+    }
+    let mut chunk = [0u8; IO_CHUNK];
+    let mut offset = 0u64;
+    loop {
+        let want = (max - offset as usize).min(IO_CHUNK);
+        if want == 0 {
+            // Exactly `max` bytes have been read: the file is at the ceiling
+            // or past it. One more byte distinguishes the two, so a file of
+            // exactly the maximum size is still a valid image.
+            let mut extra = [0u8; 1];
+            let more = lerr(file.read_at(offset, &mut extra))?;
+            return if more == 0 {
+                Ok(out)
+            } else {
+                Err(abi::errno::E2BIG)
+            };
+        }
+        let read = lerr(file.read_at(offset, &mut chunk[..want]))?;
+        if read == 0 {
+            return Ok(out);
+        }
+        // Reserve before extending: the loop must not panic on a full heap,
+        // and the earlier reservation only covers what `stat` promised.
+        if out.try_reserve_exact(read).is_err() {
+            return Err(abi::errno::ENOMEM);
+        }
+        out.extend_from_slice(&chunk[..read]);
+        offset += read as u64;
+    }
 }
 

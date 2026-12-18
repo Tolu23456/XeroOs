@@ -265,8 +265,13 @@ const MAX_MEMORY_PAGES: usize = 1024;
 /// only the file-size headroom a service image needs.
 pub(crate) const MAX_IMAGE_BYTES: usize = 96 * 1024;
 /// Frames a spawned service may hold before it must free something.
-const CHILD_SOFT_FRAMES: usize = 64;
-const CHILD_HARD_FRAMES: usize = 256;
+///
+/// A forked child starts with the same budget as the service it was copied
+/// from: the copy cannot be larger than the original, so a child that could
+/// not hold its own address space would fail at the first frame rather than
+/// run somewhere else's limits.
+pub(crate) const CHILD_SOFT_FRAMES: usize = 64;
+pub(crate) const CHILD_HARD_FRAMES: usize = 256;
 /// Largest single file read or write, in bytes. A proxy transfer carries the
 /// whole inline slot and copies once between the ring and user memory; the
 /// tmpfs path still uses a bounded kernel buffer for the same bound.
@@ -3411,6 +3416,109 @@ fn enter_user_regs(rip: usize, rsp: usize, rdi_arg: usize, rsi_arg: usize) -> ! 
     }
 }
 
+/// Enter ring 3 with a complete saved register frame, as a forked child does.
+///
+/// The frame is the parent's own syscall frame with `rax` cleared, so the
+/// child resumes at the instruction after its parent's `syscall`, on a
+/// byte-identical copy of the parent's stack, carrying the return value that
+/// says "I am the child". The layout mirrors `syscall_entry`'s: the fifteen
+/// general registers are popped in the order the normal return path uses, the
+/// skipped vector/error pair keeps that path's `add rsp, 16`, and the iretq
+/// frame carries the selectors the parent ran under rather than the
+/// fresh-image ones, because a fork resumes a program instead of starting one.
+///
+/// `saved` is the 22-qword interrupt frame: `r15..rax`, vector, error, `rip`,
+/// `cs`, `rflags`, `rsp`, `ss`.
+fn enter_user_frame(saved: [u64; 22]) -> ! {
+    let cpu = crate::cpu::current().id.load(Ordering::Relaxed) as usize;
+    let top = crate::thread::current_stack_top();
+    assert!(top != 0, "fork: no kernel stack");
+    crate::arch::x86_64::gdt::set_rsp0(cpu, top as u64);
+
+    let domain = crate::thread::current_domain_ptr();
+    // SAFETY: the current thread owns this domain for its whole lifetime.
+    let user_root = unsafe { (*domain).user_root() };
+    assert!(
+        user_root != crate::memory::pml4_phys(),
+        "fork: thread is not running in its own domain"
+    );
+
+    // Interrupts stay off from here: the register block is written below the
+    // live stack, and an interrupt would push its own frame into the same
+    // space. The top of the stack holds this function's return address and the
+    // copy of the saved frame it is reading, so nothing may be written there.
+    crate::arch::x86_64::disable_interrupts();
+
+    // Fifteen register slots, then the vector/error pair the return path
+    // skips, then the five-word iretq frame: 176 bytes below the current
+    // stack pointer, where nothing is live and nothing will be again.
+    let mut rsp: usize;
+    // SAFETY: reading the stack pointer touches no memory, and the absent
+    // `nomem` keeps every write below ordered after this point.
+    unsafe { asm!("mov {0}, rsp", out(reg) rsp) };
+    let regs = ((rsp & !15) - 256) as *mut u64;
+    let frame = unsafe { regs.add(17) };
+    // SAFETY: 256 bytes below a stack pointer inside a 16 KiB kernel stack is
+    // inside that stack and below every live frame; the registers are copied
+    // from the frame `fork` saved for this child.
+    unsafe {
+        for (slot, &value) in saved[..15].iter().enumerate() {
+            regs.add(slot).write(value);
+        }
+        regs.add(15).write(0); // vector, never read
+        regs.add(16).write(0); // error code, never read
+        frame.add(0).write(saved[17]); // rip
+        frame.add(1).write(saved[18]); // the parent's code selector
+        frame.add(2).write(saved[19]); // rflags
+        frame.add(3).write(saved[20]); // user rsp
+        frame.add(4).write(saved[21]); // the parent's data selector
+    }
+
+    // SAFETY: the KPTI root maps the kernel image (this code and stack) and
+    // the child's user pages, which `fork` copied before this thread was
+    // spawned. This never returns.
+    unsafe {
+        crate::arch::x86_64::write_cr3(user_root as u64);
+        asm!(
+            "swapgs",
+            "mov rsp, {regs}",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop r11",
+            "pop r10",
+            "pop r9",
+            "pop r8",
+            "pop rbp",
+            "pop rdi",
+            "pop rsi",
+            "pop rdx",
+            "pop rcx",
+            "pop rbx",
+            "pop rax",
+            "add rsp, 16",
+            "iretq",
+            regs = in(reg) regs,
+            options(noreturn)
+        );
+    }
+}
+
+/// Start a forked child in ring 3 with the frame `fork` saved for it.
+///
+/// `arg` is a heap box holding the parent's syscall frame. Only this thread
+/// can reach it and it is unboxed before the first user instruction runs, so a
+/// child that never returns from anything still leaks nothing.
+pub extern "C" fn fork_child_entry(arg: usize) -> ! {
+    // SAFETY: `fork` passed this pointer as the entry argument of exactly one
+    // spawn, and this is that thread.
+    let saved = unsafe { alloc::boxed::Box::from_raw(arg as *mut [u64; 22]) };
+    let frame = *saved;
+    drop(saved);
+    enter_user_frame(frame)
+}
+
 /// Enter ring 3 in this thread's domain and run a nine-byte program that calls
 /// SYS_EXIT. Never returns.
 pub extern "C" fn ring3_test(_arg: usize) -> ! {
@@ -4730,6 +4838,13 @@ pub extern "C" fn linuxprobe(_arg: usize) -> ! {
     let job = crate::thread::current_job();
     let args: Args = alloc::vec![b"linuxprobe".to_vec()];
     let root_node = crate::fs::seed_root();
+    // The execve stage replaces the probe with its own image, so the name the
+    // child names has to resolve in this tree without colliding with the file
+    // the probe creates for its filesystem stages: the file is this same ELF,
+    // and the replacement recognises itself by the argv its parent built.
+    if let Some(tmp) = root_node.child(b"tmp") {
+        tmp.add_file(b"exec.elf", LINUX_PROBE_ELF, false);
+    }
     let root_dir = crate::fs::Dir::new(root_node).expect("linuxprobe: root directory");
     let root_object = Object::try_arc(|| Object::Dir(Arc::new(root_dir)))
         .expect("linuxprobe: root object budget");
@@ -4754,7 +4869,7 @@ pub extern "C" fn linuxprobe(_arg: usize) -> ! {
     };
     match waited {
         Ok(0) => {
-            println!("linux: ok (static ELF, Linux ABI, stack, brk, mmap, fs, W^X)");
+            println!("linux: ok (static ELF, Linux ABI, stack, brk, mmap, fs, W^X, procs)");
             LINUX_DONE.store(true, Ordering::Release);
         }
         Ok(status) => {

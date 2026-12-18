@@ -125,6 +125,32 @@ pub struct Rlimit {
     pub max: u64,
 }
 
+/// `struct rusage` from `include/uapi/linux/resource.h`.
+///
+/// `wait4` fills this with zeroes: the kernel does not yet account per-process
+/// resource use, but the structure must be the right size and shape or a libc
+/// that reads it would walk off the end of what the kernel wrote.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Rusage {
+    pub utime: Timeval,
+    pub stime: Timeval,
+    pub maxrss: i64,
+    pub ixrss: i64,
+    pub idrss: i64,
+    pub isrss: i64,
+    pub minflt: i64,
+    pub majflt: i64,
+    pub nswap: i64,
+    pub inblock: i64,
+    pub oublock: i64,
+    pub msgsnd: i64,
+    pub msgrcv: i64,
+    pub nsignals: i64,
+    pub nvcsw: i64,
+    pub nivcsw: i64,
+}
+
 const _: () = assert!(core::mem::size_of::<Timespec>() == 16);
 const _: () = assert!(core::mem::size_of::<Timeval>() == 16);
 const _: () = assert!(core::mem::size_of::<Iovec>() == 16);
@@ -135,3 +161,5 @@ const _: () = assert!(core::mem::size_of::<Stat>() == 144);
 // 8-byte alignment the following name already requires.
 const _: () = assert!(core::mem::size_of::<Dirent64>() == 24);
 const _: () = assert!(core::mem::size_of::<Rlimit>() == 16);
+// Two timevals (32) plus fourteen machine words (112).
+const _: () = assert!(core::mem::size_of::<Rusage>() == 144);

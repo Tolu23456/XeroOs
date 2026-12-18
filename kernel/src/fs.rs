@@ -292,7 +292,7 @@ impl Node {
         matches!(self.kind, Kind::File { writable: true, .. })
     }
 
-    fn child(&self, name: &[u8]) -> Option<Arc<Node>> {
+    pub(crate) fn child(&self, name: &[u8]) -> Option<Arc<Node>> {
         let entries = self.entries()?;
         let entries = entries.lock();
         entries.iter().find(|node| node.has_name(name)).cloned()

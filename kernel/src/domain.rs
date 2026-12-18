@@ -37,6 +37,7 @@ use crate::memory::{
 use crate::sync::SpinLock;
 
 /// A run of frames owned by a domain.
+#[derive(Clone)]
 pub struct Region {
     /// Physical frames in the run, in order.
     pub frames: Vec<usize>,
@@ -50,16 +51,22 @@ pub struct Region {
     pub flags: u64,
 }
 
-/// A shared `MemoryObject` mapped into this domain.
+/// A shared `MemoryObject` mapped into this domain, or a device BAR.
 ///
 /// The object owns the frames, so teardown only clears the page-table entries;
 /// it never frees them here. The object frees them when its last handle goes
 /// away.
+///
 /// What keeps a user mapping valid.
 ///
 /// A shared memory mapping pins its `MemoryObject` so the frames outlive the
 /// PTEs. A device mapping pins the grant for the same reason: the description
 /// of the BAR must not disappear while a driver still has it mapped.
+///
+/// `Clone` is what lets a fork re-install a shared mapping in the child: the
+/// clone takes another pin on the same object, so both address spaces keep the
+/// frames alive for as long as either maps them.
+#[derive(Clone)]
 enum MappingOwner {
     Memory {
         object: Arc<MemoryObject>,
@@ -90,6 +97,7 @@ impl MappingOwner {
 /// back through the same open description at `SYS_UNMAP`. The file handle is
 /// held for the mapping's lifetime, which is also why no capability needs to
 /// stay in the caller's table.
+#[derive(Clone)]
 pub struct FileWriteback {
     file: Arc<crate::fs::File>,
     offset: u64,
@@ -102,10 +110,17 @@ impl FileWriteback {
     }
 }
 
+#[derive(Clone)]
 struct Mapping {
     virt: usize,
     pages: usize,
     _owner: MappingOwner,
+    /// Page-table flags the mapping was installed with.
+    ///
+    /// They are the record a fork needs to re-install the mapping with the
+    /// same rights: `WRITABLE` says whether it may be written and the absence
+    /// of `NX` says whether it may be executed.
+    flags: u64,
     /// Present for a `MAP_SHARED` file mapping; absent for private and device
     /// mappings.
     writeback: Option<FileWriteback>,
@@ -787,6 +802,7 @@ impl Domain {
                 object: object.clone(),
                 lineage,
             },
+            flags,
             writeback,
             quarantined: false,
             quarantine_generation: 0,
@@ -890,6 +906,7 @@ impl Domain {
                     _grant: grant.clone(),
                     lineage,
                 },
+                flags,
                 writeback: None,
                 quarantined: false,
                 quarantine_generation: 0,
@@ -1273,6 +1290,124 @@ impl Domain {
         self.map_region_inner(virt, pages, flags, pinned, true)
     }
 
+    /// Duplicate this address space into `child`, for a Linux `fork`.
+    ///
+    /// Every private region is copied page by page into a fresh frame at the
+    /// same virtual address with the same flags, pinning, focus, and contents,
+    /// so the child resumes on byte-identical memory. A shared mapping is
+    /// re-installed against the same `MemoryObject`, which is what makes it
+    /// shared: both halves map the same frames.
+    ///
+    /// Nothing the child could not safely inherit is copied. A revoked or
+    /// quarantined mapping, or a device BAR that has no metadata to duplicate,
+    /// fails the call before a frame is allocated; a failure part way through
+    /// releases everything already copied, so `child` is left either a complete
+    /// copy or empty.
+    ///
+    /// The descriptor table, the program break, the personality, and the signal
+    /// dispositions are process state rather than address-space state, and are
+    /// copied here too: a fork without them would be a different process.
+    pub fn fork_into(&self, child: &Arc<Domain>) -> Result<(), u64> {
+        // Refuse first. Checking under the mappings lock means a revoke that
+        // lands during the copy is the only race left, and each mapping is
+        // re-checked against its own lineage as it is installed.
+        {
+            let mappings = self.mappings.lock();
+            for mapping in mappings.iter() {
+                if mapping.quarantined {
+                    return Err(crate::cap::ESTALE);
+                }
+                if mapping._owner.is_revoked() {
+                    return Err(crate::cap::EACCES);
+                }
+                if matches!(mapping._owner, MappingOwner::Device { .. }) {
+                    return Err(crate::user::EPERM);
+                }
+            }
+        }
+
+        // The parent's regions are snapshotted under their lock so a frame is
+        // never read after this domain could reclaim it. Nothing else runs on
+        // this domain while `fork` holds the CPU, so the snapshot is stable
+        // from here on.
+        let regions = self.regions.lock().clone();
+        let mut copied: Vec<(usize, usize)> = Vec::new();
+        for region in regions.iter() {
+            let Some(virt) = region.virt else {
+                // A detached region has no mapping to duplicate: its frames
+                // belong to an exec in flight, not to the address space a
+                // running program sees.
+                continue;
+            };
+            match fork_region(child, region, virt) {
+                Ok(entry) => copied.push(entry),
+                Err(code) => {
+                    fork_rollback(child, &copied, &[]);
+                    return Err(code);
+                }
+            }
+        }
+
+        let mappings = self.mappings.lock().clone();
+        let mut shared: Vec<(usize, usize)> = Vec::new();
+        for mapping in mappings.iter() {
+            let MappingOwner::Memory { object, lineage } = &mapping._owner else {
+                continue; // a device mapping was refused above
+            };
+            if mapping.quarantined || lineage.as_ref().is_some_and(|lineage| lineage.is_revoked()) {
+                fork_rollback(child, &copied, &shared);
+                return Err(crate::cap::ESTALE);
+            }
+            let writable = mapping.flags & WRITABLE != 0;
+            let executable = mapping.flags & NX == 0;
+            if !child.map_object_backed(
+                object,
+                mapping.virt,
+                writable,
+                executable,
+                lineage.clone(),
+                mapping.writeback.clone(),
+            ) {
+                fork_rollback(child, &copied, &shared);
+                return Err(crate::cap::ENOMEM);
+            }
+            shared.push((mapping.virt, mapping.pages));
+        }
+
+        // Focus stamps order reclamation. The child keeps the parent's, and
+        // its own counter moves past them so a later allocation in the child
+        // is not mistaken for the coldest region in the address space.
+        child.focus_seq.fetch_max(self.focus_seq.load(Ordering::Relaxed), Ordering::Relaxed);
+
+        child.set_personality(self.personality());
+        let state = self.linux.lock().clone();
+        *child.linux.lock() = state;
+        {
+            let parent_fds = self.linux_fds.lock();
+            let mut child_fds = child.linux_fds.lock();
+            child_fds.root = parent_fds.root.clone();
+            child_fds.fds = parent_fds.fds.clone();
+        }
+        // Dispositions are per domain, so the child inherits every handler the
+        // parent installed. The per-thread half (pending bits, blocked mask,
+        // handler depth) stays with the thread and starts fresh.
+        for slot in 0..crate::signal::SIGNAL_SLOTS {
+            child.signal_handlers[slot].store(
+                self.signal_handlers[slot].load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            child.signal_restorers[slot].store(
+                self.signal_restorers[slot].load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            child.signal_flags[slot].store(
+                self.signal_flags[slot].load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        }
+        Ok(())
+    }
+
     fn map_region_inner(
         &self,
         virt: usize,
@@ -1649,6 +1784,77 @@ fn reclaim_tlb_quarantine(generation: u64) {
         domain.reclaim_quarantined_mappings(generation);
     }
     quarantine.retain(|domain| domain.has_quarantined_mappings());
+}
+
+/// Copy one private region of a parent into `child` at the same address.
+///
+/// Returns the `(virt, pages)` entry the caller records for rollback, or the
+/// kernel error that stopped the copy. Every frame this allocates is either
+/// mapped and recorded in the child's region list or released before the error
+/// is returned, so a failed copy never leaves a charged frame behind.
+fn fork_region(child: &Arc<Domain>, region: &Region, virt: usize) -> Result<(usize, usize), u64> {
+    let pages = region.frames.len();
+    let mut frames: Vec<usize> = Vec::new();
+    if frames.try_reserve_exact(pages).is_err() {
+        return Err(crate::cap::ENOMEM);
+    }
+    // Deliberately not `ensure_capacity`: reclaiming the child's own regions
+    // while they are being copied would free frames this loop is about to read
+    // from, and the soft share is a fairness target, not a fork ceiling.
+    for _ in 0..pages {
+        match child.alloc_frame() {
+            Some(frame) => frames.push(frame),
+            None => {
+                for &frame in &frames {
+                    child.free_frame(frame);
+                }
+                return Err(crate::cap::ENOMEM);
+            }
+        }
+    }
+    for (index, &frame) in frames.iter().enumerate() {
+        if !child.map_user_page(virt + index * 0x1000, frame, region.flags) {
+            for &frame in &frames {
+                child.free_frame(frame);
+            }
+            return Err(crate::cap::ENOMEM);
+        }
+    }
+    for (index, &frame) in frames.iter().enumerate() {
+        // SAFETY: both frames are allocated and page-aligned, each belongs to
+        // the domain that maps it, and the direct map covers physical memory
+        // in ring 0. The ranges are exactly one page and cannot overlap.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                crate::memory::phys_to_virt(region.frames[index]) as *const u8,
+                crate::memory::phys_to_virt(frame) as *mut u8,
+                0x1000,
+            );
+        }
+    }
+    child.regions.lock().push(Region {
+        frames,
+        focus: region.focus,
+        pinned: region.pinned,
+        virt: Some(virt),
+        flags: region.flags,
+    });
+    Ok((virt, pages))
+}
+
+/// Undo a partial `fork_into`: release the private regions and unmap the
+/// shared mappings the child already received.
+///
+/// The caller drops the child domain after this, so nothing here has to be
+/// exhaustive about the page tables; it only has to return every frame that
+/// was charged for the copy.
+fn fork_rollback(child: &Domain, regions: &[(usize, usize)], shared: &[(usize, usize)]) {
+    for &(virt, pages) in regions {
+        child.release_region(virt, pages);
+    }
+    for &(virt, pages) in shared {
+        let _ = child.unmap_object(virt, pages);
+    }
 }
 
 static DOMAINS: SpinLock<Vec<Weak<Domain>>> = SpinLock::new(Vec::new());

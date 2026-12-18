@@ -20,9 +20,17 @@
  *      lseek/fstat/newfstatat/stat, getdents64, mkdir/unlink/rmdir/rename and
  *      their *at forms, dup/dup2/dup3/fcntl, pipe/pipe2, and the errno values
  *      for containment, type, and undefined-descriptor refusals.
+ *   4. The process lifecycle works: `fork` and the process form of `clone`
+ *      copy the address space and resume the child at the instruction after
+ *      the syscall, `wait4` reports the child's exit status, `execve`
+ *      replaces an image in place while keeping its descriptors (a pid
+ *      crosses the boundary through an inherited pipe), `kill` reaches a pid
+ *      and ends this process with SIGKILL, and `getpid` is stable. The image
+ *      that `execve` starts recognises itself and reports back, so the same
+ *      bytes run once as the parent and once as the replacement.
  *
  * On failure the probe exits with the stage number; the supervisor prints it.
- * On success it prints two markers and exits 0.
+ * On success it prints three markers and exits 0.
  */
 
 .intel_syntax noprefix
@@ -33,6 +41,48 @@ _start:
     /* rsp points at argc. Keep it in rbp: nothing here calls. */
     mov rbp, rsp
 
+    /* An image reached through `execve` recognises itself from the argv its
+       parent built: the original image was started with a single argument,
+       and only the replacement carries the tag. What it then owes its parent
+       it reports through registers `execve` preserved, because Linux writes
+       only `rip`, `rsp`, and the selectors on the way in. */
+    cld
+    mov rsi, [rbp + 16]             /* argv[1] */
+    test rsi, rsi
+    jz .Lnot_exec
+    lea rdi, [rip + exec_tag]
+    mov ecx, 11                     /* "exec-child" plus its terminator */
+    repe cmpsb
+    jne .Lnot_exec
+    mov rdi, [rbp + 8]              /* argv[0]: the path it was started from */
+    xor esi, esi                    /* O_RDONLY */
+    xor edx, edx
+    mov eax, 2                      /* open */
+    syscall
+    test rax, rax
+    js .Lnot_exec
+    mov edi, eax
+    mov eax, 3                      /* close: the open itself was the proof */
+    syscall
+    mov edi, 1                      /* stdout */
+    lea rsi, [rip + exec_hello]
+    mov edx, exec_hello_end - exec_hello
+    mov eax, 1                      /* write */
+    syscall
+    mov eax, 39                     /* getpid */
+    syscall
+    mov dword ptr [rsp - 4], eax    /* below the fresh stack pointer */
+    mov edi, r14d                   /* the inherited pipe write end */
+    lea rsi, [rsp - 4]
+    mov edx, 4
+    mov eax, 1                      /* write */
+    syscall
+    xor edi, edi
+    mov eax, 60                     /* exit(0) */
+    syscall
+    ud2
+
+.Lnot_exec:
     mov r12, [rbp]                  /* argc */
     cmp r12, 1
     jb stage1                       /* no argv[0] */
@@ -1449,10 +1499,251 @@ scan17_done:
     test rax, rax
     jne stage26
 
+    /* ------------------------------------------------------------------
+       Process lifecycle: fork, clone, execve, wait4, kill, getpid. Every
+       argument array lives in the scratch region below `rbp`, whose 16-byte
+       alignment the parent still holds, because `execve` reads argv and envp
+       back from exactly these addresses.
+       ------------------------------------------------------------------ */
+
+    /* 27. `fork` returns 0 in the child and the child's pid in the parent,
+          and the parent's `wait4` reports the status the child exited with. */
+    mov eax, 57                     /* fork */
+    syscall
+    test rax, rax
+    js stage27
+    jz .Lchild27
+    mov r12, rax                    /* the child's pid */
+    mov rdi, r12
+    lea rsi, [rsp + 8]              /* status */
+    xor edx, edx                    /* no options: block until it exits */
+    xor r10, r10                    /* no rusage */
+    xor r8, r8
+    mov eax, 61                     /* wait4 */
+    syscall
+    cmp rax, r12
+    jne stage27
+    cmp dword ptr [rsp + 8], 0      /* the child exited cleanly */
+    jne stage27
+    jmp .Lafter27
+
+.Lchild27:
+    xor edi, edi
+    mov eax, 60                     /* exit(0) */
+    syscall
+    ud2
+
+.Lafter27:
+    /* 28. `clone` with no sharing flags is `fork`, and its child goes
+          through the same `wait4`. */
+    xor edi, edi                    /* flags: no CLONE_* bits, exit signal 0 */
+    xor esi, esi                    /* child_stack: its own copy of the stack */
+    xor edx, edx
+    xor r10, r10
+    xor r8, r8
+    xor r9, r9
+    mov eax, 56                     /* clone */
+    syscall
+    test rax, rax
+    js stage28
+    jz .Lchild28
+    mov r12, rax
+    mov rdi, r12
+    lea rsi, [rsp + 8]              /* status */
+    xor edx, edx                    /* no options */
+    xor r10, r10                    /* no rusage */
+    xor r8, r8
+    mov eax, 61                     /* wait4 */
+    syscall
+    cmp rax, r12
+    jne stage28
+    cmp dword ptr [rsp + 8], 0
+    jne stage28
+    jmp .Lafter28
+
+.Lchild28:
+    xor edi, edi
+    mov eax, 60                     /* exit(0) */
+    syscall
+    ud2
+
+.Lafter28:
+    /* 29. A `clone` that asks to share the address space is refused: this
+          kernel builds processes, not threads. */
+    mov edi, 0x100                  /* CLONE_VM */
+    xor esi, esi
+    mov eax, 56
+    syscall
+    cmp rax, -22
+    jne stage29
+
+    /* argv = {path, tag, NULL} and envp = {NULL}: the vectors `execve` reads
+       back for the three attempts below. The tag is what lets the replacement
+       tell itself apart from the image it replaced. */
+    lea rax, [rip + path_exec]
+    mov qword ptr [rsp + 128], rax
+    lea rax, [rip + exec_tag]
+    mov qword ptr [rsp + 136], rax
+    mov qword ptr [rsp + 144], 0
+    mov qword ptr [rsp + 256], 0
+
+    /* 30. `execve` of a name that is not there is ENOENT, and the calling
+          image keeps running when it fails. */
+    lea rdi, [rip + path_missing_abs]
+    lea rsi, [rsp + 128]
+    lea rdx, [rsp + 256]
+    mov eax, 59
+    syscall
+    cmp rax, -2
+    jne stage30
+
+    /* 31. A file that is not an ELF image is ENOEXEC, not a crash. */
+    lea rdi, [rip + path_hello]
+    lea rsi, [rsp + 128]
+    lea rdx, [rsp + 256]
+    mov eax, 59
+    syscall
+    cmp rax, -8
+    jne stage31
+
+    /* 32. `kill` on a pid that does not exist is ESRCH. */
+    mov edi, 0x7ffff000
+    xor esi, esi
+    mov eax, 62
+    syscall
+    cmp rax, -3
+    jne stage32
+
+    /* 33. `getpid` is stable and positive. */
+    mov eax, 39
+    syscall
+    test rax, rax
+    jle stage33
+
+    /* 34. A descriptor survives `execve`: the child's pid crosses the
+          boundary through a pipe the parent handed it before the fork. */
+    lea rdi, [rsp + 32]             /* [read, write] */
+    mov eax, 22                     /* pipe */
+    syscall
+    test rax, rax
+    js stage34
+    mov r13d, dword ptr [rsp + 32]  /* the read end */
+    mov r14d, dword ptr [rsp + 36]  /* the write end */
+    mov eax, 57                     /* fork */
+    syscall
+    test rax, rax
+    js stage34
+    jz .Lchild34
+    mov r12, rax
+    mov edi, r14d                   /* the parent keeps the read end alone:
+                                       the write end dies with the child */
+    mov eax, 3                      /* close */
+    syscall
+    test rax, rax
+    jne stage34
+    mov rdi, r12
+    lea rsi, [rsp + 8]              /* status */
+    xor edx, edx                    /* no options */
+    xor r10, r10                    /* no rusage */
+    xor r8, r8
+    mov eax, 61                     /* wait4 */
+    syscall
+    cmp rax, r12
+    jne stage34
+    cmp dword ptr [rsp + 8], 0
+    jne stage34
+    mov edi, r13d                   /* the pid the exec'd image wrote */
+    lea rsi, [rsp + 64]
+    mov edx, 4
+    xor eax, eax                    /* read */
+    syscall
+    cmp rax, 4
+    jne stage34
+    mov eax, dword ptr [rsp + 64]
+    cmp rax, r12
+    jne stage34
+    mov edi, r13d
+    mov eax, 3                      /* close */
+    syscall
+    test rax, rax
+    jne stage34
+    jmp .Lafter34
+
+.Lchild34:
+    mov edi, r13d                   /* the read end must not outlive the fork:
+                                       the exec'd image closes the pipe by
+                                       holding the write end alone, in `r14` */
+    mov eax, 3
+    syscall
+    lea rdi, [rip + path_exec]
+    lea rsi, [rsp + 128]
+    lea rdx, [rsp + 256]
+    mov eax, 59                     /* execve */
+    syscall
+    cmp rax, -2
+    jne stage34
+    ud2                             /* execve returned: nothing was replaced */
+
+.Lafter34:
+    /* 35. `kill` with SIGKILL ends the target at the next delivery boundary:
+          the child never returns from the syscall, and the parent's `wait4`
+          reports the signal rather than an exit code. */
+    mov eax, 57                     /* fork */
+    syscall
+    test rax, rax
+    js stage35
+    jz .Lchild35
+    mov r12, rax
+    mov rdi, r12
+    lea rsi, [rsp + 8]              /* status */
+    xor edx, edx                    /* no options */
+    xor r10, r10                    /* no rusage */
+    xor r8, r8
+    mov eax, 61                     /* wait4 */
+    syscall
+    cmp rax, r12
+    jne stage35
+    mov eax, dword ptr [rsp + 8]
+    cmp eax, 9                      /* SIGKILL, not an exit code */
+    je .Lafter35
+    cmp eax, 4                      /* SIGILL: `kill` returned, nothing delivered */
+    mov edi, 36
+    je fail
+    cmp eax, 0x2b00                 /* the child's `kill` said ESRCH (43 << 8) */
+    mov edi, 37
+    je fail
+    cmp eax, 0x2a00                 /* the child's `kill` said EPERM (42 << 8) */
+    mov edi, 38
+    je fail
+    jmp stage35
+
+.Lchild35:
+    mov eax, 39                     /* getpid */
+    syscall
+    mov edi, eax
+    mov esi, 9                      /* SIGKILL */
+    mov eax, 62
+    syscall
+    /* A delivered SIGKILL does not come back. A value that does come back
+       is a failed `kill`, and the child reports its errno as an exit code
+       the parent can tell apart from the trap a surviving image hits. */
+    neg eax
+    add eax, 40                     /* 43 = ESRCH, 42 = EPERM, 44 = EINVAL */
+    mov edi, eax
+    mov eax, 60
+    syscall
+    ud2
+
+.Lafter35:
     add rsp, 1024
     mov edi, 1
     lea rsi, [rip + files_done]
     mov edx, files_done_end - files_done
+    mov eax, 1
+    syscall
+    mov edi, 1
+    lea rsi, [rip + procs_done]
+    mov edx, procs_done_end - procs_done
     mov eax, 1
     syscall
     mov edi, 1
@@ -1517,6 +1808,24 @@ stage24: mov edi, 24
 stage25: mov edi, 25
          jmp fail
 stage26: mov edi, 26
+         jmp fail
+stage27: mov edi, 27
+         jmp fail
+stage28: mov edi, 28
+         jmp fail
+stage29: mov edi, 29
+         jmp fail
+stage30: mov edi, 30
+         jmp fail
+stage31: mov edi, 31
+         jmp fail
+stage32: mov edi, 32
+         jmp fail
+stage33: mov edi, 33
+         jmp fail
+stage34: mov edi, 34
+         jmp fail
+stage35: mov edi, 35
 fail:
     mov eax, 60
     syscall
@@ -1529,6 +1838,14 @@ hello_end:
 files_done:
     .ascii "linux-abi: files ok (open, openat, read, write, stat, getdents64, pipe)\n"
 files_done_end:
+procs_done:
+    .ascii "linux-abi: procs ok (fork, clone, execve, wait4, kill, getpid)\n"
+procs_done_end:
+exec_hello:
+    .ascii "linux-abi: exec-child\n"
+exec_hello_end:
+exec_tag:
+    .asciz "exec-child"
 done:
     .ascii "linux-abi: syscalls ok (stack, write, brk, mmap, munmap, W^X)\n"
 done_end:
@@ -1564,6 +1881,8 @@ path_tmp:
     .asciz "/tmp"
 path_probe:
     .asciz "/tmp/probe.txt"
+path_exec:
+    .asciz "/tmp/exec.elf"
 path_dir1:
     .asciz "/tmp/dir1"
 path_dir1_sub:

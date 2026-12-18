@@ -237,6 +237,13 @@ fn create_capped(
     });
 
     let thread = Box::into_raw(thread);
+    // SAFETY: the record is live and freshly built. The reverse link is only
+    // read under the process lock, and `reap` clears it under that same lock
+    // before the record is freed.
+    let attached = unsafe { &(*thread).process }.lock().clone();
+    if let Some(process) = attached {
+        process.attach_thread(thread);
+    }
     job.budget().attach_thread(thread as usize);
     Some(thread)
 }
@@ -248,6 +255,15 @@ fn create_capped(
 unsafe fn reap(thread: *mut Thread) {
     if thread.is_null() {
         return;
+    }
+    // Detach the process link first, under that process's lock. A signal
+    // sender reads the pointer while holding the same lock, so clearing it
+    // here is what makes the window between "thread is dead" and "record is
+    // freed" invisible to `kill`.
+    // SAFETY: `thread` is dead but not yet freed, so the record is readable.
+    let process = unsafe { (*thread).process.lock().clone() };
+    if let Some(process) = process {
+        process.detach_thread(thread);
     }
     // SAFETY: the caller guarantees the thread is dead and unreferenced.
     unsafe {

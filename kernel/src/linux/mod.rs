@@ -68,6 +68,10 @@ impl Personality {
 /// belong to the process, so they live on the domain and survive exec. All of
 /// them are bounded: the descriptor table has a fixed ceiling and every page
 /// the break or a mapping adds is charged to the domain like any other frame.
+/// They are process state rather than address-space state, so `fork` copies
+/// them: a child that resumed with a fresh break would see an empty heap where
+/// its parent had one.
+#[derive(Clone)]
 pub struct State {
     /// The program break, as `brk` reports it. Equals `brk_base` until the
     /// program asks for heap.
@@ -113,7 +117,8 @@ pub fn errno(code: u64) -> u64 {
     use crate::cap::{EACCES, EBADF, ENOMEM, ENOENT, ESTALE, ETIMEDOUT};
     use crate::fsproxy::EIO;
     use crate::fs::{EEXIST, EXDEV};
-    use crate::user::{EFAULT, EINVAL};
+    use crate::process::{ECHILD, ESRCH};
+    use crate::user::{EFAULT, EPERM, EINVAL};
 
     if code == EFAULT {
         abi::errno::EFAULT
@@ -137,6 +142,12 @@ pub fn errno(code: u64) -> u64 {
         abi::errno::ESTALE
     } else if code == EXDEV {
         abi::errno::EXDEV
+    } else if code == ECHILD {
+        abi::errno::ECHILD
+    } else if code == ESRCH {
+        abi::errno::ESRCH
+    } else if code == EPERM {
+        abi::errno::EPERM
     } else {
         abi::errno::EIO
     }
@@ -192,6 +203,13 @@ pub fn dispatch(frame: &mut InterruptFrame) {
         abi::syscall::MUNMAP => mem::munmap(frame, domain),
         abi::syscall::DUP3 => fs::dup3(frame, domain),
         abi::syscall::PIPE2 => fs::pipe2(frame, domain),
+        abi::syscall::GETPID => proc::getpid(frame, domain),
+        abi::syscall::FORK => proc::fork(frame, domain),
+        abi::syscall::VFORK => proc::vfork(frame, domain),
+        abi::syscall::CLONE => proc::clone(frame, domain),
+        abi::syscall::EXECVE => proc::execve(frame, domain),
+        abi::syscall::WAIT4 => proc::wait4(frame, domain),
+        abi::syscall::KILL => proc::kill(frame, domain),
         _ => abi::errno::fail(abi::errno::ENOSYS) as u64,
     };
 }
@@ -219,6 +237,9 @@ pub fn self_test() {
         (EEXIST, 17, "EEXIST"),
         (ESTALE, 116, "ESTALE"),
         (EXDEV, 18, "EXDEV"),
+        (crate::process::ECHILD, 10, "ECHILD"),
+        (crate::process::ESRCH, 3, "ESRCH"),
+        (crate::user::EPERM, 1, "EPERM"),
     ];
     for (kernel, linux, name) in cases {
         assert_eq!(
