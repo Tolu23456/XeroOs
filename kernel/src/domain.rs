@@ -409,6 +409,24 @@ impl Domain {
         Ok(())
     }
 
+    /// Record `signal` as ignored: a posted request for it is dropped at the
+    /// next boundary instead of being delivered or treated as fatal.
+    ///
+    /// Linux spells this `SIG_IGN` (`1`), which is not a handler address, so
+    /// the slot keeps the conventional value and `deliver_pending` checks it
+    /// before the handler lookup. A fault signal stored this way still takes
+    /// the fault path's rule that a fault cannot be ignored: the fault path
+    /// reads the pair, finds no restorer, and kills.
+    pub fn set_signal_ignored(&self, signal: u64) -> Result<(), u64> {
+        if !crate::signal::supported(signal) {
+            return Err(crate::user::EINVAL);
+        }
+        self.signal_restorers[signal as usize].store(0, Ordering::Release);
+        self.signal_flags[signal as usize].store(0, Ordering::Release);
+        self.signal_handlers[signal as usize].store(1, Ordering::Release);
+        Ok(())
+    }
+
     /// The installed handler for `signal`, or zero for the default action.
     pub fn signal_handler(&self, signal: u64) -> u64 {
         self.signal_handlers[signal as usize].load(Ordering::Acquire)

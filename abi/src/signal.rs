@@ -40,3 +40,25 @@ pub const SIGTERM: u64 = 15;
 /// why it must never be routed through the terminating default path: a parent
 /// that has not installed a handler still has to survive a child's exit.
 pub const SIGCHLD: u64 = 17;
+
+/// `sa_handler` value: take the default action.
+pub const SIG_DFL: u64 = 0;
+/// `sa_handler` value: drop the request instead of delivering it.
+pub const SIG_IGN: u64 = 1;
+
+/// `sa_flags`, from `include/uapi/asm-generic/signal.h`. Not every flag is a
+/// disposition this kernel implements; the ones it does not implement are
+/// rejected by `rt_sigaction` rather than accepted and silently dropped.
+pub const SA_NOCLDSTOP: u64 = 0x0000_0001;
+pub const SA_NOCLDWAIT: u64 = 0x0000_0002;
+pub const SA_SIGINFO: u64 = 0x0000_0004;
+/// x86-64 only: `sa_restorer` holds the return trampoline.
+pub const SA_RESTORER: u64 = 0x0400_0000;
+/// Run the handler on the alternate stack when one is registered.
+pub const SA_ONSTACK: u64 = 0x0800_0000;
+/// Restart interruptible syscalls instead of failing them with `EINTR`.
+pub const SA_RESTART: u64 = 0x1000_0000;
+/// Do not block the signal while its handler runs.
+pub const SA_NODEFER: u64 = 0x4000_0000;
+/// Reset the disposition to the default action on entry to the handler.
+pub const SA_RESETHAND: u64 = 0x8000_0000;

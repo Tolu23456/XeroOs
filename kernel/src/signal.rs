@@ -450,6 +450,17 @@ pub fn deliver_pending(frame: &mut InterruptFrame) {
         crate::process::exit_current(SIGNAL_STATUS_BASE + SIGKILL);
         crate::thread::exit();
     }
+    // A disposition of `SIG_IGN` (`1`) drops the request: the bit clears and
+    // nothing is entered. Only the Linux personality's `rt_sigaction` can
+    // store the value; a fault signal is not affected, because the fault path
+    // reads the pair and finds no restorer.
+    if thread.domain.signal_handler(signal) == 1 {
+        thread
+            .signals
+            .pending
+            .fetch_and(!(1 << signal), Ordering::AcqRel);
+        return;
+    }
     // Leave the bit pending when no more handler frames fit; a later boundary
     // will deliver it after the deepest handler returns.
     if thread.signals.depth >= MAX_HANDLER_DEPTH {

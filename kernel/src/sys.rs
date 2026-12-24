@@ -3507,15 +3507,36 @@ fn enter_user_frame(saved: [u64; 22]) -> ! {
 
 /// Start a forked child in ring 3 with the frame `fork` saved for it.
 ///
-/// `arg` is a heap box holding the parent's syscall frame. Only this thread
-/// can reach it and it is unboxed before the first user instruction runs, so a
-/// child that never returns from anything still leaks nothing.
+/// What a forked child needs to resume: the parent's syscall frame and the
+/// `FS` base its thread-local storage lives at.
+///
+/// The frame is a heap box because it is larger than a spawn argument and
+/// must outlive the parent's stack; the base rides along for the same reason
+/// the registers do — the child's copy of the address space is where the
+/// parent's TLS block was, and the scheduler can only install a value the
+/// record already holds.
+pub struct ForkEntry {
+    pub frame: [u64; 22],
+    pub fs_base: u64,
+}
+
+/// `arg` is a heap box holding the parent's syscall frame and FS base. Only
+/// this thread can reach it and it is unboxed before the first user
+/// instruction runs, so a child that never returns from anything still leaks
+/// nothing.
 pub extern "C" fn fork_child_entry(arg: usize) -> ! {
     // SAFETY: `fork` passed this pointer as the entry argument of exactly one
     // spawn, and this is that thread.
-    let saved = unsafe { alloc::boxed::Box::from_raw(arg as *mut [u64; 22]) };
-    let frame = *saved;
-    drop(saved);
+    let entry = unsafe { alloc::boxed::Box::from_raw(arg as *mut ForkEntry) };
+    let frame = entry.frame;
+    let fs_base = entry.fs_base;
+    drop(entry);
+    // The record starts at zero and the scheduler installs whatever the
+    // record holds, so the parent's base has to be stored before the first
+    // user instruction. Writing it here — on the child's own thread, before
+    // anything can preempt it into user mode — is the earliest point the
+    // child's TLS is known.
+    crate::thread::set_fs_base(fs_base);
     enter_user_frame(frame)
 }
 

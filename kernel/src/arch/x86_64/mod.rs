@@ -29,6 +29,13 @@ const IA32_LSTAR: u32 = 0xC000_0082;
 /// `IA32_FMASK`: RFLAGS bits cleared on `syscall` entry.
 const IA32_FMASK: u32 = 0xC000_0084;
 
+/// `IA32_FS_BASE`: the base `%fs` addresses from in ring 3.
+///
+/// The kernel reads no `FS`-relative state, so the register belongs entirely
+/// to user code: the scheduler installs the running thread's value on every
+/// switch, and the Linux personality's `arch_prctl` writes it.
+pub const IA32_FS_BASE: u32 = 0xC000_0100;
+
 /// RFLAGS cleared by `IA32_FMASK`: TF, IF, DF, IOPL, NT, and AC.
 pub const SYSCALL_FMASK: u64 = 0x0000_0000_0004_7700;
 

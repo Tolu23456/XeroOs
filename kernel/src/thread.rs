@@ -114,6 +114,10 @@ pub struct Thread {
     pub job: Arc<crate::job::Job>,
     /// Fault-signal context. Only the owning CPU touches this.
     pub signals: crate::signal::SignalState,
+    /// `IA32_FS_BASE` for this thread's ring-3 code, written by the Linux
+    /// personality's `arch_prctl(ARCH_SET_FS)` and installed by the scheduler
+    /// on every switch. The kernel itself never reads `FS`.
+    pub fs_base: AtomicU64,
 }
 
 // SAFETY: a `Thread` is owned by exactly one CPU at a time. The scheduler
@@ -234,6 +238,7 @@ fn create_capped(
         woken_by_kill: AtomicBool::new(false),
         process: SpinLock::new(process),
         signals: crate::signal::SignalState::new(),
+        fs_base: AtomicU64::new(0),
     });
 
     let thread = Box::into_raw(thread);
@@ -412,6 +417,7 @@ pub fn init() {
         woken_by_kill: AtomicBool::new(false),
         process: SpinLock::new(None),
         signals: crate::signal::SignalState::new(),
+        fs_base: AtomicU64::new(0),
     });
     LIVE.fetch_add(1, Ordering::Relaxed);
     // The boot thread is reaped like any other, so it must be charged and
@@ -621,6 +627,37 @@ pub unsafe fn post_signal(thread: *mut Thread, signal: u64) {
 pub fn signal_pending() -> bool {
     let current = self::current();
     !current.is_null() && unsafe { (*current).signals.ready() != 0 }
+}
+
+/// Install `addr` as the calling thread's `IA32_FS_BASE`.
+///
+/// The record is written before the MSR so that a preemption between the two
+/// installs the same value on the way back in: the scheduler reads only the
+/// record.
+pub fn set_fs_base(addr: u64) {
+    let current = self::current();
+    if current.is_null() {
+        return;
+    }
+    // SAFETY: the caller is the thread itself, running on its own CPU, so no
+    // other CPU can be reading this record's `fs_base`.
+    unsafe { (*current).fs_base.store(addr, Ordering::Release) };
+    // SAFETY: `IA32_FS_BASE` is architecturally defined on every x86-64, and
+    // the kernel reads no `FS`-relative state, so the user value cannot
+    // affect ring 0.
+    unsafe {
+        crate::arch::x86_64::wrmsr(crate::arch::x86_64::IA32_FS_BASE, addr);
+    }
+}
+
+/// The calling thread's `IA32_FS_BASE`, as `arch_prctl` reports it.
+pub fn fs_base() -> u64 {
+    let current = self::current();
+    if current.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller is the thread itself, running on its own CPU.
+    unsafe { (*current).fs_base.load(Ordering::Acquire) }
 }
 
 /// Threads parked in a blocking IPC call, across all CPUs.
@@ -1196,6 +1233,14 @@ pub fn schedule() {
             cpu.syscall_rsp.store(0, Ordering::Relaxed);
         }
 
+        // The MSR belongs to the ring-3 thread that runs next. The kernel
+        // reads no `FS` state, so installing the user value here cannot
+        // affect ring 0, and doing it before the switch means the thread
+        // finds its base installed the moment it runs.
+        crate::arch::x86_64::wrmsr(
+            crate::arch::x86_64::IA32_FS_BASE,
+            (*next).fs_base.load(Ordering::Relaxed),
+        );
         (*next).state.store(State::Running as u8, Ordering::Relaxed);
         (*next).switches.fetch_add(1, Ordering::Relaxed);
         (*prev).switches.fetch_add(1, Ordering::Relaxed);
@@ -1235,8 +1280,11 @@ pub fn start_cpu() -> ! {
     cpu.current.store(idle, Ordering::Relaxed);
 
     let mut boot = Context::zeroed();
-    // SAFETY: switching to a brand-new context; the old one is discarded.
+    // SAFETY: switching to a brand-new context; the old one is discarded. The
+    // idle thread's `FS` base is zero, and installing it here keeps the rule
+    // that every context switch installs the incoming thread's base.
     unsafe {
+        crate::arch::x86_64::wrmsr(crate::arch::x86_64::IA32_FS_BASE, 0);
         switch_context(
             &mut boot as *mut Context,
             core::ptr::addr_of!((*idle).context),

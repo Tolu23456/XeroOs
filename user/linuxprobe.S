@@ -1705,7 +1705,7 @@ scan17_done:
     jne stage35
     mov eax, dword ptr [rsp + 8]
     cmp eax, 9                      /* SIGKILL, not an exit code */
-    je .Lafter35
+    je .Lstage36
     cmp eax, 4                      /* SIGILL: `kill` returned, nothing delivered */
     mov edi, 36
     je fail
@@ -1734,6 +1734,189 @@ scan17_done:
     syscall
     ud2
 
+.Lstage36:
+    /* 36. `arch_prctl` gives this thread an FS base it can address through:
+          ARCH_SET_FS installs it, `fs:` reads reach the memory it names,
+          ARCH_GET_FS reads the same value back, and a base outside user
+          space is refused with EPERM. */
+    mov rax, 0x1234567890abcdef
+    mov qword ptr [rsp + 128], rax
+    lea rsi, [rsp + 128]
+    mov rdi, 0x1002                    /* ARCH_SET_FS */
+    mov eax, 158
+    syscall
+    test rax, rax
+    jnz stage36
+    mov rax, qword ptr fs:[0]
+    mov rdx, 0x1234567890abcdef
+    cmp rax, rdx
+    jne stage36
+    lea rsi, [rsp + 136]
+    mov rdi, 0x1003                    /* ARCH_GET_FS */
+    mov eax, 158
+    syscall
+    test rax, rax
+    jnz stage36
+    lea rax, [rsp + 128]
+    cmp qword ptr [rsp + 136], rax
+    jne stage36
+    mov rdi, 0x1002
+    mov rsi, 0x0000800000000000        /* USER_TOP: refused with EPERM */
+    mov eax, 158
+    syscall
+    cmp rax, -1
+    jne stage36
+
+.Lstage37:
+    /* 37. `rt_sigaction` installs a handler with its restorer; `kill`
+          delivers it at the return-to-user boundary; the handler observes
+          the signal number; `rt_sigreturn` resumes the interrupted kill
+          with every other register — and the FS base — intact. `SIG_IGN`
+          then drops a request without entering anything. */
+    mov qword ptr [rip + sig_hits], 0
+    lea rax, [rip + .Lsig_handler]
+    mov qword ptr [rsp + 160], rax        /* sa_handler */
+    mov qword ptr [rsp + 168], 0x04000000 /* SA_RESTORER */
+    lea rax, [rip + .Lsig_restorer]
+    mov qword ptr [rsp + 176], rax        /* sa_restorer */
+    mov qword ptr [rsp + 184], 0          /* sa_mask */
+    mov rdi, 10                           /* SIGUSR1 */
+    lea rsi, [rsp + 160]
+    xor edx, edx                          /* no oldact */
+    mov r10, 8                            /* sizeof(sigset_t) */
+    mov eax, 13                           /* rt_sigaction */
+    syscall
+    test rax, rax
+    jnz stage37
+    /* Read the disposition back through the same call. */
+    mov rdi, 10
+    xor esi, esi                          /* act = NULL */
+    lea rdx, [rsp + 192]
+    mov r10, 8
+    mov eax, 13
+    syscall
+    test rax, rax
+    jnz stage37
+    lea rax, [rip + .Lsig_handler]
+    cmp qword ptr [rsp + 192], rax
+    jne stage37
+    test qword ptr [rsp + 200], 0x04000000 /* SA_RESTORER reported back */
+    jz stage37
+    lea rax, [rip + .Lsig_restorer]
+    cmp qword ptr [rsp + 208], rax
+    jne stage37
+    /* Deliver it to ourselves. */
+    mov r12, 0x1122334455667788           /* must survive the round trip */
+    mov eax, 39                           /* getpid */
+    syscall
+    mov rdi, rax
+    mov esi, 10                           /* SIGUSR1 */
+    mov eax, 62                           /* kill */
+    syscall
+    test rax, rax
+    jnz stage37
+    cmp qword ptr [rip + sig_hits], 10
+    jne stage37b
+    mov rax, 0x1122334455667788
+    cmp r12, rax
+    jne stage37c
+    mov rax, qword ptr fs:[0]
+    mov rdx, 0x1234567890abcdef
+    cmp rax, rdx
+    jne stage37c
+    /* SIG_IGN: the request is dropped at the boundary, nothing is entered. */
+    mov qword ptr [rip + sig_hits], 0
+    mov qword ptr [rsp + 160], 1          /* SIG_IGN */
+    mov qword ptr [rsp + 168], 0
+    mov qword ptr [rsp + 176], 0
+    mov qword ptr [rsp + 184], 0
+    mov rdi, 12                           /* SIGUSR2 */
+    lea rsi, [rsp + 160]
+    xor edx, edx
+    mov r10, 8
+    mov eax, 13
+    syscall
+    test rax, rax
+    jnz stage37d
+    mov eax, 39
+    syscall
+    mov rdi, rax
+    mov esi, 12
+    mov eax, 62
+    syscall
+    test rax, rax
+    jnz stage37d
+    cmp qword ptr [rip + sig_hits], 0
+    jne stage37d
+
+.Lstage38:
+    /* 38. The forked child inherits this thread's FS base — carried in the
+          spawn entry and installed before its first user instruction — and
+          the signal dispositions copied with the address space. */
+    mov eax, 57                         /* fork */
+    syscall
+    test rax, rax
+    js stage38
+    jz .Lchild38
+    mov r12, rax
+    mov rdi, r12
+    lea rsi, [rsp + 8]                  /* status */
+    xor edx, edx                        /* no options */
+    xor r10, r10                        /* no rusage */
+    xor r8, r8
+    mov eax, 61                         /* wait4 */
+    syscall
+    cmp rax, r12
+    jne stage38
+    mov eax, dword ptr [rsp + 8]
+    test eax, eax
+    jz .Lafter35                        /* child exited 0: all inherited */
+    shr eax, 8                          /* otherwise its exit code names it */
+    test eax, eax
+    jz stage38x                         /* signal death: no exit code */
+    mov edi, eax
+    jmp fail
+
+.Lchild38:
+    lea rsi, [rsp + 136]
+    mov rdi, 0x1003                    /* ARCH_GET_FS */
+    mov eax, 158
+    syscall
+    test rax, rax
+    jnz .Lchild38fs
+    lea rax, [rsp + 128]               /* the address the parent set */
+    cmp qword ptr [rsp + 136], rax
+    jne .Lchild38fs
+    mov rax, qword ptr fs:[0]          /* and the block it points at */
+    mov rdx, 0x1234567890abcdef
+    cmp rax, rdx
+    jne .Lchild38fs
+    mov rdi, 10                        /* the disposition came along too */
+    xor esi, esi
+    lea rdx, [rsp + 192]
+    mov r10, 8
+    mov eax, 13
+    syscall
+    test rax, rax
+    jnz .Lchild38sig
+    lea rax, [rip + .Lsig_handler]
+    cmp qword ptr [rsp + 192], rax
+    jne .Lchild38sig
+    xor edi, edi
+    mov eax, 60                        /* exit(0) */
+    syscall
+    ud2
+.Lchild38fs:
+    mov edi, 46
+    mov eax, 60
+    syscall
+    ud2
+.Lchild38sig:
+    mov edi, 47
+    mov eax, 60
+    syscall
+    ud2
+
 .Lafter35:
     add rsp, 1024
     mov edi, 1
@@ -1744,6 +1927,11 @@ scan17_done:
     mov edi, 1
     lea rsi, [rip + procs_done]
     mov edx, procs_done_end - procs_done
+    mov eax, 1
+    syscall
+    mov edi, 1
+    lea rsi, [rip + sig_done]
+    mov edx, sig_done_end - sig_done
     mov eax, 1
     syscall
     mov edi, 1
@@ -1831,6 +2019,34 @@ fail:
     syscall
     ud2
 
+/* Fail codes for stages 36-38. Codes 1-38 are taken: 36-38 are stage 35's
+   kill diagnostics, so the new stages start at 39. */
+stage36: mov edi, 39
+         jmp fail
+stage37: mov edi, 40
+         jmp fail
+stage37b: mov edi, 41
+          jmp fail
+stage37c: mov edi, 42
+          jmp fail
+stage37d: mov edi, 43
+          jmp fail
+stage38: mov edi, 44
+         jmp fail
+stage38x: mov edi, 45
+          jmp fail
+
+/* The handler pair. The kernel pushes the restorer as the handler's return
+   address, so a plain `ret` reaches it, and `rt_sigreturn` takes the
+   interrupted context back off the kernel. `rdi` carries the signal number. */
+.Lsig_handler:
+    mov qword ptr [rip + sig_hits], rdi
+    ret
+.Lsig_restorer:
+    mov eax, 15                        /* rt_sigreturn */
+    syscall
+    ud2
+
 .section .rodata
 hello:
     .ascii "linux-abi: hello from ring 3\n"
@@ -1841,6 +2057,9 @@ files_done_end:
 procs_done:
     .ascii "linux-abi: procs ok (fork, clone, execve, wait4, kill, getpid)\n"
 procs_done_end:
+sig_done:
+    .ascii "linux-abi: sig ok (arch_prctl, rt_sigaction, rt_sigreturn)\n"
+sig_done_end:
 exec_hello:
     .ascii "linux-abi: exec-child\n"
 exec_hello_end:
@@ -1909,3 +2128,12 @@ name_a:
     .asciz "a"
 name_b:
     .asciz "b"
+
+/* The handler's observation slot: the handler stores the signal number it
+   was entered with, and the stage checks it after the round trip. Lives in
+   a writable segment because every other slot the probe uses is on the
+   stack, and the handler's stack frame is below the interrupted one. */
+.section .data
+.align 8
+sig_hits:
+    .quad 0

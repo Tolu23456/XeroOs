@@ -91,6 +91,136 @@ pub fn kill(frame: &mut InterruptFrame, _domain: &Domain) -> u64 {
     }
 }
 
+/// One little-endian machine word out of a structure copied from user memory.
+fn word(bytes: &[u8]) -> u64 {
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(bytes);
+    u64::from_le_bytes(raw)
+}
+
+/// `rt_sigaction(sig, act, old, sigsetsize)` — read or replace a disposition.
+///
+/// The structure is the kernel's own `struct sigaction`, the layout a libc
+/// passes. Everything behind it is the personality's existing signal
+/// machinery: this translates Linux spellings into it and nothing else. The
+/// flags that machinery does not implement (`SA_SIGINFO`, `SA_NODEFER`,
+/// `SA_RESETHAND`, and the rest) are rejected rather than accepted and
+/// dropped, so a program can tell what it did not get. `sa_mask` is not
+/// stored: delivery blocks the signal it delivers and has no per-action
+/// mask.
+pub fn rt_sigaction(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
+    if frame.r10 != core::mem::size_of::<abi::types::SigSet>() as u64 {
+        return abi::errno::fail(abi::errno::EINVAL) as u64;
+    }
+    let signal = frame.rdi;
+    // `supported` bounds the slot index and rejects 0, `SIGKILL`, and
+    // `SIGSTOP` — signals no disposition can be installed for, which Linux
+    // refuses as well.
+    if !crate::signal::supported(signal) {
+        return abi::errno::fail(abi::errno::EINVAL) as u64;
+    }
+
+    if frame.rsi != 0 {
+        let mut raw = [0u8; 32];
+        if let Err(code) = crate::user::copy_from_user(frame.rsi as usize, 32, &mut raw) {
+            return abi::errno::fail(super::errno(code)) as u64;
+        }
+        let handler = word(&raw[0..8]);
+        let flags = word(&raw[8..16]);
+        let restorer = word(&raw[16..24]);
+        // Bytes 24..32 are `sa_mask`, read only to have read them.
+        const KNOWN: u64 =
+            abi::signal::SA_RESTORER | abi::signal::SA_RESTART | abi::signal::SA_ONSTACK;
+        if flags & !KNOWN != 0 {
+            return abi::errno::fail(abi::errno::EINVAL) as u64;
+        }
+        let stored = if handler == abi::signal::SIG_IGN {
+            domain.set_signal_ignored(signal)
+        } else if handler == abi::signal::SIG_DFL {
+            domain.set_signal_action(signal, 0, 0, 0)
+        } else if flags & abi::signal::SA_RESTORER == 0 {
+            // This kernel has no vdso trampoline: without the restorer the
+            // handler could not return, so the request is refused.
+            Err(crate::user::EINVAL)
+        } else {
+            let kernel_flags = if flags & abi::signal::SA_ONSTACK != 0 {
+                crate::signal::SIG_ONSTACK
+            } else {
+                0
+            };
+            domain.set_signal_action(signal, handler, restorer, kernel_flags)
+        };
+        if let Err(code) = stored {
+            return abi::errno::fail(super::errno(code)) as u64;
+        }
+    }
+
+    if frame.rdx != 0 {
+        // The read-out reports what is stored — including a disposition the
+        // program set before this call — not what this call was passed.
+        let handler = domain.signal_handler(signal);
+        let (restorer, kernel_flags) = match domain.signal_action(signal) {
+            Some((_, restorer, flags)) => (restorer, flags),
+            None => (0, 0),
+        };
+        let mut flags = 0u64;
+        if restorer != 0 {
+            flags |= abi::signal::SA_RESTORER;
+        }
+        if kernel_flags & crate::signal::SIG_ONSTACK != 0 {
+            flags |= abi::signal::SA_ONSTACK;
+        }
+        let mut raw = [0u8; 32];
+        raw[0..8].copy_from_slice(&handler.to_le_bytes());
+        raw[8..16].copy_from_slice(&flags.to_le_bytes());
+        raw[16..24].copy_from_slice(&restorer.to_le_bytes());
+        if let Err(code) = crate::user::copy_to_user(frame.rdx as usize, &raw) {
+            return abi::errno::fail(super::errno(code)) as u64;
+        }
+    }
+    0
+}
+
+/// `rt_sigreturn()` — resume the context the handler interrupted.
+///
+/// The frame is rewritten in place by the personality's own `sigreturn`, so
+/// the value this returns must be the restored frame's `rax`: the dispatcher
+/// stores the handler's result over the frame after it runs.
+pub fn rt_sigreturn(frame: &mut InterruptFrame, _domain: &Domain) -> u64 {
+    match crate::signal::sigreturn(frame) {
+        Ok(()) => frame.rax,
+        Err(code) => abi::errno::fail(super::errno(code)) as u64,
+    }
+}
+
+/// `arch_prctl(code, addr)` — the calling thread's `FS` base.
+///
+/// The base is what `%fs`-relative accesses resolve against: a libc places
+/// its TLS block there at startup and every `__thread` variable is reached
+/// through it. The value is the thread's own and the kernel reads no `FS`
+/// state, so a program gains nothing but its own addressing mode; the
+/// scheduler reinstalls the recorded value on every switch, which is what
+/// makes it survive preemption and migration to another CPU.
+pub fn arch_prctl(frame: &mut InterruptFrame, _domain: &Domain) -> u64 {
+    match frame.rdi {
+        abi::syscall::ARCH_SET_FS => {
+            if frame.rsi >= crate::user::USER_TOP as u64 {
+                return abi::errno::fail(abi::errno::EPERM) as u64;
+            }
+            thread::set_fs_base(frame.rsi);
+            0
+        }
+        abi::syscall::ARCH_GET_FS => {
+            let raw = thread::fs_base().to_le_bytes();
+            match crate::user::copy_to_user(frame.rsi as usize, &raw) {
+                Ok(()) => 0,
+                Err(code) => abi::errno::fail(super::errno(code)) as u64,
+            }
+        }
+        _ => abi::errno::fail(abi::errno::EINVAL) as u64,
+    }
+}
+
 /// `fork()` — copy this process and return the child's pid in the parent.
 pub fn fork(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
     finish(clone_process(frame, domain))
@@ -157,10 +287,15 @@ fn clone_process(frame: &mut InterruptFrame, domain: &Domain) -> LResult<u64> {
     // space a spawn argument can be and it must outlive this stack. The one
     // word that differs from the parent's is `rax`, which is what tells the
     // two branches apart; a child that came back with the syscall number
-    // would take the parent's path and fork again.
+    // would take the parent's path and fork again. The parent's `FS` base
+    // comes along because the child's copy of the address space holds the
+    // same TLS block at the same address.
     let mut saved = save_frame(frame);
     saved[14] = 0;
-    let arg = Box::into_raw(Box::new(saved)) as usize;
+    let arg = Box::into_raw(Box::new(crate::sys::ForkEntry {
+        frame: saved,
+        fs_base: thread::fs_base(),
+    })) as usize;
     let spawned = thread::try_spawn_in_process(
         child_domain,
         "linux-fork",
@@ -171,7 +306,7 @@ fn clone_process(frame: &mut InterruptFrame, domain: &Domain) -> LResult<u64> {
     if spawned.is_none() {
         // SAFETY: the pointer came from `Box::into_raw` above, and no thread
         // was created to receive it, so nothing else can be holding it.
-        unsafe { drop(Box::from_raw(arg as *mut [u64; 22])) };
+        unsafe { drop(Box::from_raw(arg as *mut crate::sys::ForkEntry)) };
         parent_process.abandon_child(&child_process);
         return Err(abi::errno::EAGAIN);
     }
@@ -379,6 +514,10 @@ fn prepare(frame: &mut InterruptFrame, domain: &Domain) -> LResult<()> {
     }
     domain.clear_signal_actions();
     crate::thread::reset_signals();
+    // The old image's TLS block is gone with its address space. The new image
+    // establishes its own with `arch_prctl(ARCH_SET_FS)`, so the base starts
+    // at zero rather than pointing at whatever the replaced program left.
+    thread::set_fs_base(0);
     let after = domain.charged();
     domain.record_exec_evidence(
         before,

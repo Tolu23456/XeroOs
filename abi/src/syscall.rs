@@ -77,6 +77,10 @@ pub const PIPE2: u64 = 293;
 pub const GETRANDOM: u64 = 318;
 pub const STATX: u64 = 332;
 pub const ARCH_PRCTL: u64 = 158;
+/// `arch_prctl` code: set the thread's `FS` base to the argument.
+pub const ARCH_SET_FS: u64 = 0x1002;
+/// `arch_prctl` code: write the thread's `FS` base to the argument pointer.
+pub const ARCH_GET_FS: u64 = 0x1003;
 pub const FUTEX: u64 = 202;
 pub const SCHED_GETAFFINITY: u64 = 204;
 pub const CLOCK_GETRES: u64 = 229;

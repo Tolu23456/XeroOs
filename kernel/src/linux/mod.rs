@@ -210,6 +210,9 @@ pub fn dispatch(frame: &mut InterruptFrame) {
         abi::syscall::EXECVE => proc::execve(frame, domain),
         abi::syscall::WAIT4 => proc::wait4(frame, domain),
         abi::syscall::KILL => proc::kill(frame, domain),
+        abi::syscall::RT_SIGACTION => proc::rt_sigaction(frame, domain),
+        abi::syscall::RT_SIGRETURN => proc::rt_sigreturn(frame, domain),
+        abi::syscall::ARCH_PRCTL => proc::arch_prctl(frame, domain),
         _ => abi::errno::fail(abi::errno::ENOSYS) as u64,
     };
 }
