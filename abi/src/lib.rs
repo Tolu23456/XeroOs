@@ -27,6 +27,7 @@
 pub mod errno;
 pub mod fcntl;
 pub mod mmap;
+pub mod resource;
 pub mod signal;
 pub mod syscall;
 pub mod types;

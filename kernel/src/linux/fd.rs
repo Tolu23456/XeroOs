@@ -3,8 +3,8 @@
 //! A native domain names authority by handle: a 64-bit value minted by its
 //! capability table. A Linux program names authority by a small integer fd
 //! and expects 0, 1, and 2 to be the console. This table is the translation:
-//! each slot holds either the console, a capability on an open file or
-//! directory, or one end of a pipe.
+//! each slot holds either the console, `/dev/null`, a capability on an open
+//! file or directory, or one end of a pipe.
 //!
 //! The table is deliberately bounded ([`MAX_FDS`]) and allocated only for a
 //! Linux domain. A native domain never pays for it. Every capability in a
@@ -56,6 +56,8 @@ impl OpenDir {
 pub enum FdObject {
     /// Standard input/output/error: the console.
     Console,
+    /// `/dev/null`: reads report end-of-file, writes are discarded.
+    Null,
     /// An open file capability with whatever rights the open flags requested.
     File(Cap),
     /// An open directory and its shared enumeration cursor.
@@ -124,6 +126,11 @@ impl Fd {
 pub struct Table {
     /// Directory an absolute path resolves against.
     pub root: Option<Cap>,
+    /// Most descriptors the table will hand out, the Linux `RLIMIT_NOFILE`
+    /// soft limit in effect. [`MAX_FDS`] is the ceiling it can never exceed;
+    /// a program may lower it, and every open and dup then stops at the
+    /// lowered number.
+    pub nofile: usize,
     /// Slot index is the descriptor; absent slots are free.
     pub fds: Vec<Option<Fd>>,
 }
@@ -132,6 +139,7 @@ impl Table {
     pub const fn new() -> Self {
         Self {
             root: None,
+            nofile: MAX_FDS,
             fds: Vec::new(),
         }
     }
@@ -146,6 +154,7 @@ impl Table {
             return false;
         }
         self.root = root;
+        self.nofile = MAX_FDS;
         self.fds.clear();
         for _ in 0..3 {
             self.fds.push(Some(Fd::console()));
@@ -163,12 +172,13 @@ impl Table {
         self.fds.get(fd).and_then(|slot| slot.clone())
     }
 
-    /// Lowest free descriptor at or above `from`.
+    /// Lowest free descriptor at or above `from`, below the `RLIMIT_NOFILE`
+    /// ceiling in effect.
     pub fn find_free(&self, from: usize) -> Option<usize> {
-        if from >= MAX_FDS {
+        if from >= self.nofile {
             return None;
         }
-        for fd in from..MAX_FDS {
+        for fd in from..self.nofile {
             if self.fds.get(fd).and_then(|slot| slot.as_ref()).is_none() {
                 return Some(fd);
             }
@@ -179,9 +189,11 @@ impl Table {
     /// Install `value` at `fd`, returning the descriptor it replaced.
     ///
     /// The caller drops the returned descriptor outside the table lock: its
-    /// drop may release a pipe end or a capability.
+    /// drop may release a pipe end or a capability. A slot at or beyond the
+    /// `RLIMIT_NOFILE` ceiling is refused, which is what makes a lowered
+    /// limit real instead of advisory.
     pub fn install(&mut self, fd: usize, value: Fd) -> Result<Option<Fd>, Fd> {
-        if fd >= MAX_FDS {
+        if fd >= self.nofile {
             return Err(value);
         }
         if self.fds.len() <= fd {
@@ -204,6 +216,14 @@ impl Table {
     /// Copy the installed root capability.
     pub fn root_cap(&self) -> Option<Cap> {
         self.root.clone()
+    }
+
+    /// Apply an `RLIMIT_NOFILE` soft limit, clamped to the hard ceiling.
+    ///
+    /// Returns the value now in effect, which is what a read-back reports.
+    pub fn set_nofile(&mut self, requested: usize) -> usize {
+        self.nofile = requested.min(MAX_FDS);
+        self.nofile
     }
 
     /// Remove one close-on-exec descriptor, if any.

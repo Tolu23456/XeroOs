@@ -31,7 +31,7 @@ pub fn next_id() -> u64 {
 }
 use crate::memory::{
     alloc_frame, copy_entry, create_root, free_frame, map_kernel_trampoline, map_page_in,
-    pml4_phys, prune_empty_tables_in_domain, translate_in, unmap_page_in,
+    pml4_phys, protect_pages_in, prune_empty_tables_in_domain, translate_in, unmap_page_in,
     unmap_page_in_domain, NX, PCD, PWT, USER, WRITABLE,
 };
 use crate::sync::SpinLock;
@@ -1306,6 +1306,73 @@ impl Domain {
         pinned: bool,
     ) -> Option<Vec<usize>> {
         self.map_region_inner(virt, pages, flags, pinned, true)
+    }
+
+    /// Replace the permissions of every mapped page in `virt..virt + pages`.
+    ///
+    /// Returns `ENOMEM` when any page of the range is not mapped: a hole in
+    /// the middle of a run is refused rather than skipped, because a program
+    /// that asked for one permission across a run must not silently get two.
+    ///
+    /// The local CPU drops its cached translations inside the paging lock, and
+    /// the other CPUs are asked to reload `CR3` afterwards — outside that
+    /// lock, so a remote CPU waiting for the lock cannot delay the
+    /// acknowledgement. The shootdown is retried because a concurrent
+    /// initiator holds the gate closed only for as long as its own request.
+    pub fn protect_region(&self, virt: usize, pages: usize, flags: u64) -> Result<(), u64> {
+        if pages == 0 {
+            return Ok(());
+        }
+        let Some(end) = virt.checked_add(pages * 0x1000) else {
+            return Err(crate::cap::ENOMEM);
+        };
+        if end > crate::user::USER_TOP {
+            return Err(crate::cap::ENOMEM);
+        }
+        if !protect_pages_in(self.root(), virt, pages, flags | USER) {
+            return Err(crate::cap::ENOMEM);
+        }
+        self.record_protected_flags(virt, pages, flags | USER);
+        for _ in 0..3 {
+            if crate::smp::tlb_shootdown().is_some() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record the new page-table flags for the runs a permission change
+    /// covers completely.
+    ///
+    /// A region is a whole run of frames and `brk` and `munmap` match on an
+    /// exact `(virt, pages)` pair, so a run that is only partly covered keeps
+    /// its record: splitting one would break that matching, and a run that
+    /// could no longer be named exactly could never be released. The page
+    /// tables are already right for every page in the range; what the partial
+    /// case loses is that a later `fork` re-installs the uncovered pages of
+    /// that run with the run's original flags.
+    fn record_protected_flags(&self, virt: usize, pages: usize, flags: u64) {
+        let start = virt;
+        let end = virt + pages * 0x1000;
+        {
+            let mut regions = self.regions.lock();
+            for region in regions.iter_mut() {
+                let Some(base) = region.virt else {
+                    continue;
+                };
+                let len = region.frames.len() * 0x1000;
+                if base >= start && base + len <= end {
+                    region.flags = flags;
+                }
+            }
+        }
+        let mut mappings = self.mappings.lock();
+        for mapping in mappings.iter_mut() {
+            let len = mapping.pages * 0x1000;
+            if mapping.virt >= start && mapping.virt + len <= end {
+                mapping.flags = flags;
+            }
+        }
     }
 
     /// Duplicate this address space into `child`, for a Linux `fork`.

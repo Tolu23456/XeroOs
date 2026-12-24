@@ -219,13 +219,14 @@ pub fn write<A: AsRef<[u8]>, E: AsRef<[u8]>>(
     Some(rsp)
 }
 
-/// Sixteen pseudorandom bytes derived from the timer and the caller's address
-/// space.
+/// Sixteen pseudorandom bytes derived from the timer, the caller's address
+/// space, and `seed`.
 ///
 /// There is no entropy pool yet, and nothing here is a security boundary: the
-/// bytes exist so a libc's canary differs between processes and between boots.
-/// They are cheap to compute and never leave the machine.
-fn random_word(seed: u64) -> [u8; RANDOM_BYTES] {
+/// bytes exist so a libc's canary differs between processes and between boots,
+/// and so `getrandom` has something to hand out before one exists. They are
+/// cheap to compute and never leave the machine.
+pub(crate) fn random_word(seed: u64) -> [u8; RANDOM_BYTES] {
     let mut state = seed ^ crate::time::ticks().rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
     let mut out = [0u8; RANDOM_BYTES];
     for chunk in out.chunks_mut(8) {

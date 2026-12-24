@@ -278,6 +278,16 @@ fn write_impl(frame: &mut InterruptFrame, domain: &Domain) -> LResult<u64> {
             }
             Ok(len as u64)
         }
+        FdObject::Null => {
+            if entry.access as u64 == abi::fcntl::O_RDONLY {
+                return Err(abi::errno::EBADF);
+            }
+            // The bytes are discarded, but the range is still validated: a
+            // program that passes a bad buffer gets `EFAULT` here just as it
+            // would from any other descriptor.
+            crate::user::validate_in(domain, ptr, len, false).map_err(super::errno)?;
+            Ok(len as u64)
+        }
         FdObject::File(cap) => {
             if !cap.allows(Rights::WRITE) {
                 return Err(abi::errno::EBADF);
@@ -369,6 +379,15 @@ fn read_impl(frame: &mut InterruptFrame, domain: &Domain) -> LResult<u64> {
             crate::user::validate_in(domain, ptr, len, true).map_err(super::errno)?;
             Ok(0)
         }
+        FdObject::Null => {
+            if entry.access as u64 == abi::fcntl::O_WRONLY {
+                return Err(abi::errno::EBADF);
+            }
+            // End of file. Nothing is written to the buffer, so — as on Linux,
+            // where the null device copies nothing — an invalid pointer is not
+            // an error: no byte of it is ever touched.
+            Ok(0)
+        }
         FdObject::File(cap) => {
             if !cap.allows(Rights::READ) {
                 return Err(abi::errno::EBADF);
@@ -409,6 +428,71 @@ fn read_impl(frame: &mut InterruptFrame, domain: &Domain) -> LResult<u64> {
             Ok(count as u64)
         }
         FdObject::PipeWrite(_) => Err(abi::errno::EBADF),
+    }
+}
+
+/// `pread64(fd, buf, count, offset)` — read at `offset` without moving the
+/// descriptor's position.
+///
+/// The position stays where it is because the read names its own offset, so
+/// two readers of one descriptor cannot disturb each other. A negative offset
+/// is `EINVAL`, as Linux reports it; a directory is `EISDIR` and a pipe
+/// `ESPIPE`, since neither has an offset to read at.
+pub fn pread64(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
+    finish(pread_impl(
+        domain,
+        frame.rdi,
+        frame.rsi as usize,
+        frame.rdx as usize,
+        frame.r10,
+    ))
+}
+
+fn pread_impl(domain: &Domain, fd: u64, ptr: usize, len: usize, offset: u64) -> LResult<u64> {
+    if len == 0 {
+        return Ok(0);
+    }
+    if (offset as i64) < 0 {
+        return Err(abi::errno::EINVAL);
+    }
+    let entry = get_fd(domain, fd)?;
+    match entry.object {
+        FdObject::File(cap) => {
+            if !cap.allows(Rights::READ) {
+                return Err(abi::errno::EBADF);
+            }
+            let file = cap.object.file().ok_or(abi::errno::EBADF)?;
+            crate::user::validate_in(domain, ptr, len, true).map_err(super::errno)?;
+            let mut done = 0usize;
+            let mut buf = [0u8; IO_CHUNK];
+            while done < len {
+                let chunk = (len - done).min(IO_CHUNK);
+                let count = lerr(file.read_at(offset + done as u64, &mut buf[..chunk]))?;
+                if count != 0 {
+                    crate::user::copy_to_user(ptr + done, &buf[..count]).map_err(super::errno)?;
+                }
+                done += count;
+                if count < chunk {
+                    break;
+                }
+            }
+            Ok(done as u64)
+        }
+        FdObject::Dir(_) => Err(abi::errno::EISDIR),
+        FdObject::PipeRead(_) | FdObject::PipeWrite(_) => Err(abi::errno::ESPIPE),
+        // Neither device has bytes to read at an offset, so both report end
+        // of file; the null device still checks the access mode it was
+        // opened with.
+        FdObject::Console => {
+            crate::user::validate_in(domain, ptr, len, true).map_err(super::errno)?;
+            Ok(0)
+        }
+        FdObject::Null => {
+            if entry.access as u64 == abi::fcntl::O_WRONLY {
+                return Err(abi::errno::EBADF);
+            }
+            Ok(0)
+        }
     }
 }
 
@@ -463,7 +547,9 @@ fn dup_impl(frame: &mut InterruptFrame, domain: &Domain) -> LResult<u64> {
 fn dup_to(domain: &Domain, oldfd: u64, newfd: u64, cloexec: bool, dup3: bool) -> LResult<u64> {
     let old = get_fd(domain, oldfd)?;
     let new = usize::try_from(newfd).map_err(|_| abi::errno::EBADF)?;
-    if new >= super::fd::MAX_FDS {
+    // Beyond the `RLIMIT_NOFILE` in effect — which includes the table's own
+    // hard ceiling — is `EBADF`, as Linux reports it.
+    if new >= domain.linux_fds().nofile {
         return Err(abi::errno::EBADF);
     }
     if oldfd == newfd {
@@ -668,6 +754,15 @@ pub fn lseek(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
                 Ok(offset)
             }
             FdObject::Dir(_) => Err(abi::errno::EISDIR),
+            // `/dev/null` holds no bytes: reads report EOF and writes are
+            // discarded, so its position never moves and every seek lands on
+            // the offset the caller named.
+            FdObject::Null => {
+                if offset < 0 {
+                    return Err(abi::errno::EINVAL);
+                }
+                Ok(offset as u64)
+            }
             FdObject::Console | FdObject::PipeRead(_) | FdObject::PipeWrite(_) => {
                 Err(abi::errno::ESPIPE)
             }
@@ -742,6 +837,19 @@ fn stat_fd(domain: &Domain, fd: u64) -> LResult<abi::types::Stat> {
             },
             MetaKind::Char,
             1,
+        )),
+        // `/dev/null`, reported as the character device it is: size zero,
+        // writable, and its own inode number so a program can tell it apart
+        // from the console.
+        FdObject::Null => Ok(make_stat(
+            &FsStat {
+                size: 0,
+                is_dir: false,
+                writable: true,
+                children: 0,
+            },
+            MetaKind::Char,
+            3,
         )),
         FdObject::File(cap) => {
             if !cap.allows(Rights::NONE) {
@@ -1326,6 +1434,74 @@ fn allowed_open_flags() -> u64 {
         | abi::fcntl::O_PATH
 }
 
+/// The descriptor object for a device path this personality provides.
+///
+/// Only the two exact absolute names match. `/dev/tty` is the console the
+/// image was spawned with: there is one terminal, no session to attach it to,
+/// and no `ctty` to check, so opening it succeeds wherever the process could
+/// already write its output.
+fn device(path: &[u8]) -> Option<FdObject> {
+    match path {
+        b"/dev/null" => Some(FdObject::Null),
+        b"/dev/tty" => Some(FdObject::Console),
+        _ => None,
+    }
+}
+
+/// `access(path, mode)` — test whether a path could be opened as `mode` asks.
+///
+/// The test runs against the same capability an `open` would run against, so
+/// it answers "would this domain reach the path", not "would this user id be
+/// allowed": every Linux process here is the same user, and the authority is
+/// the capability. Existence is proved by resolving, `W_OK` consults the
+/// node's own writability bit — the same test the open makes — and `R_OK` and
+/// `X_OK` are satisfied by a path that resolves, because this filesystem
+/// keeps no read or execute bit. Being permissive here is the safe direction:
+/// a check cannot grant anything the open it predicts would not grant.
+pub fn access(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
+    // `access(pathname, mode)`: the path travels in `rdi` and the mode in
+    // `rsi`, with no descriptor of its own — the lookup starts at the working
+    // directory exactly as an absolute path does.
+    finish(access_impl(
+        domain,
+        abi::fcntl::AT_FDCWD,
+        frame.rdi as usize,
+        frame.rsi,
+    ))
+}
+
+fn access_impl(domain: &Domain, dirfd: i64, path_ptr: usize, mode: u64) -> LResult<u64> {
+    const MODES: u64 =
+        abi::fcntl::F_OK | abi::fcntl::X_OK | abi::fcntl::W_OK | abi::fcntl::R_OK;
+    if mode & !MODES != 0 {
+        return Err(abi::errno::EINVAL);
+    }
+    let owned = copy_path(path_ptr)?;
+    let path = owned.slice();
+    if path.is_empty() {
+        return Err(abi::errno::ENOENT);
+    }
+    let absolute = path[0] == b'/';
+    let base = base_loc(domain, dirfd, absolute)?;
+    if !base.rights.contains(Rights::LOOKUP) {
+        return Err(abi::errno::EACCES);
+    }
+    // The devices an `open` would find without consulting the directory.
+    if device(path).is_some() {
+        return Ok(0);
+    }
+    let meta = if let Some(proxy) = base.dir.server_proxy() {
+        lerr(crate::fsproxy::stat(&base.dir, proxy, path))?
+    } else {
+        let node = lerr(base.dir.resolve(path))?;
+        node.stat()
+    };
+    if mode & abi::fcntl::W_OK != 0 && !meta.writable {
+        return Err(abi::errno::EACCES);
+    }
+    Ok(0)
+}
+
 /// `openat(dirfd, path, flags, mode)`.
 pub fn openat(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
     finish(openat_impl(
@@ -1369,6 +1545,22 @@ fn open_path(domain: &Domain, dirfd: i64, path: &[u8], flags: u64) -> LResult<u6
     let cap = base_cap(domain, dirfd, absolute)?;
     if !cap.allows(Rights::NONE) {
         return Err(abi::errno::EACCES);
+    }
+    // The two device nodes this personality provides. There is no `dev`
+    // directory in the root to resolve through — a device would have to name
+    // a descriptor object rather than an inode — so the exact absolute paths
+    // are matched here, and everything else under `/dev` falls through to
+    // ordinary resolution and reports `ENOENT`. The root capability is asked
+    // for first, so a domain with no filesystem authority finds no devices
+    // either.
+    if let Some(object) = device(path) {
+        if flags & abi::fcntl::O_DIRECTORY != 0 {
+            return Err(abi::errno::ENOTDIR);
+        }
+        let mut fd = Fd::new(object, access);
+        fd.nonblock = flags & abi::fcntl::O_NONBLOCK != 0;
+        fd.cloexec = flags & abi::fcntl::O_CLOEXEC != 0;
+        return install_fd(domain, fd);
     }
     let dir = cap.object.dir().cloned().ok_or(abi::errno::ENOTDIR)?;
     let base = Loc {

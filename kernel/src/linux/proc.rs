@@ -221,6 +221,230 @@ pub fn arch_prctl(frame: &mut InterruptFrame, _domain: &Domain) -> u64 {
     }
 }
 
+/// `getuid()` — the real user id of the calling process.
+///
+/// Every Linux process here runs as the same unprivileged user: there is no
+/// user namespace to distinguish, and the kernel grants no authority through
+/// an id, only through capabilities. Inventing per-process ids would imply a
+/// distinction nothing enforces, so the answer is always 0.
+pub fn getuid(_frame: &mut InterruptFrame, _domain: &Domain) -> u64 {
+    0
+}
+
+/// `getgid()` — the real group id. See [`getuid`].
+pub fn getgid(_frame: &mut InterruptFrame, _domain: &Domain) -> u64 {
+    0
+}
+
+/// `geteuid()` — the effective user id. See [`getuid`].
+pub fn geteuid(_frame: &mut InterruptFrame, _domain: &Domain) -> u64 {
+    0
+}
+
+/// `getegid()` — the effective group id. See [`getuid`].
+pub fn getegid(_frame: &mut InterruptFrame, _domain: &Domain) -> u64 {
+    0
+}
+
+/// `getppid()` — the pid of the process this one was forked from.
+///
+/// The parent link is weak, so a parent that exited and was reaped first
+/// leaves nothing to report and the answer is 0. This kernel has no init
+/// process to reparent orphans to, which is the one behaviour a Linux program
+/// could notice: it sees 0 where Linux names pid 1.
+pub fn getppid(_frame: &mut InterruptFrame, _domain: &Domain) -> u64 {
+    match crate::process::current_process() {
+        Some(process) => process.parent_id(),
+        None => 0,
+    }
+}
+
+/// `rt_sigprocmask(how, set, oldset, sigsetsize)` — change the blocked mask.
+///
+/// The mask belongs to the calling thread, as Linux has it: a signal blocked
+/// here stays pending until something unblocks it, and a signal already
+/// deliverable is not slept through. `sigsetsize` must be the kernel's 8-byte
+/// word and `how` one of the three operations; the two signals no mask may
+/// hold are stripped rather than refused, because Linux drops them too and a
+/// libc that asks to block everything must not be told it failed.
+pub fn rt_sigprocmask(frame: &mut InterruptFrame, _domain: &Domain) -> u64 {
+    let result = (|| -> LResult<u64> {
+        if frame.r10 != core::mem::size_of::<abi::types::SigSet>() as u64 {
+            return Err(abi::errno::EINVAL);
+        }
+        let how = frame.rdi;
+        if how > abi::signal::SIG_SETMASK {
+            return Err(abi::errno::EINVAL);
+        }
+        let old = crate::signal::mask().map_err(super::errno)?;
+        let mut next = old;
+        if frame.rsi != 0 {
+            let mut raw = [0u8; 8];
+            crate::user::copy_from_user(frame.rsi as usize, 8, &mut raw).map_err(super::errno)?;
+            let set = word(&raw);
+            next = match how {
+                abi::signal::SIG_BLOCK => old | set,
+                abi::signal::SIG_UNBLOCK => old & !set,
+                _ => set,
+            };
+            next &= !((1u64 << abi::signal::SIGKILL) | (1u64 << abi::signal::SIGSTOP));
+        }
+        // The old mask goes out before the new one goes in, so a program that
+        // passes the same buffer for both still reads what it asked about.
+        if frame.rdx != 0 {
+            crate::user::copy_to_user(frame.rdx as usize, &old.to_le_bytes())
+                .map_err(super::errno)?;
+        }
+        if next != old {
+            crate::signal::replace_mask(next).map_err(super::errno)?;
+        }
+        Ok(0)
+    })();
+    finish(result)
+}
+
+/// `set_tid_address(tidptr)` — where this thread's exit should be reported.
+///
+/// A libc passes the address of its own tid word so a thread-group exit can
+/// clear it and wake anyone waiting there. This kernel has no such wakeup:
+/// `wait4` is the only way a parent learns of an exit, so the address is not
+/// stored. The call returns the tid itself, which is what the caller reads
+/// back, and musl's startup check succeeds.
+pub fn set_tid_address(frame: &mut InterruptFrame, _domain: &Domain) -> u64 {
+    let _ = frame.rdi;
+    let current = thread::current();
+    if current.is_null() {
+        return 0;
+    }
+    // SAFETY: the current thread owns this CPU and outlives the call.
+    unsafe { (*current).id }
+}
+
+/// `set_robust_list(head, len)` — register the futex robust list.
+///
+/// The list exists so a kernel can release futexes a thread held when it
+/// died. This kernel has no futexes, so there is nothing to release and no
+/// state to remember: the request succeeds, and cleanup stays the caller's
+/// own business.
+pub fn set_robust_list(_frame: &mut InterruptFrame, _domain: &Domain) -> u64 {
+    0
+}
+
+/// `rseq(rseq, flags, sig, rseq_len)` — register a restartable sequence.
+///
+/// A restartable sequence is a userspace critical section the kernel restarts
+/// when it preempts in the middle. The feature is outside this milestone, so
+/// the call reports `ENOSYS`: musl probes it at startup, treats the error as
+/// "not available", and continues, which is exactly what the code is for.
+pub fn rseq(_frame: &mut InterruptFrame, _domain: &Domain) -> u64 {
+    abi::errno::fail(abi::errno::ENOSYS) as u64
+}
+
+/// `prlimit64(pid, resource, new_limit, old_limit)` — read and set a limit.
+///
+/// Only the calling process's own limits exist here: `pid` 0 or its own pid,
+/// anything else is `ESRCH`. One resource is real — `RLIMIT_NOFILE` is the
+/// descriptor table's ceiling, so lowering it stops `open` and `dup` at the
+/// new number — and every other resource reports `RLIM_INFINITY`, because the
+/// kernel charges no CPU time, address space, or file size and a limit nothing
+/// enforces would be a number a program could read and trust for nothing.
+pub fn prlimit64(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
+    let result = (|| -> LResult<u64> {
+        let own = crate::process::current_process()
+            .map(|process| process.id())
+            .unwrap_or(0);
+        if frame.rdi != 0 && frame.rdi != own {
+            return Err(abi::errno::ESRCH);
+        }
+        let resource = frame.rsi;
+        if resource > abi::resource::RLIMIT_RTTIME {
+            return Err(abi::errno::EINVAL);
+        }
+        let nofile = resource == abi::resource::RLIMIT_NOFILE;
+        let (current, ceiling) = {
+            let table = domain.linux_fds();
+            (
+                table.nofile as u64,
+                super::fd::MAX_FDS as u64,
+            )
+        };
+        let (old_cur, old_max) = if nofile {
+            (current, ceiling)
+        } else {
+            (abi::resource::RLIM_INFINITY, abi::resource::RLIM_INFINITY)
+        };
+        if frame.rdx != 0 {
+            let mut raw = [0u8; 16];
+            crate::user::copy_from_user(frame.rdx as usize, 16, &mut raw).map_err(super::errno)?;
+            if nofile {
+                let requested = word(&raw[0..8]);
+                // `RLIM_INFINITY` clamps to the hard ceiling, so a program
+                // that lifts the limit gets the most the table allows.
+                domain.linux_fds().set_nofile(requested as usize);
+            }
+        }
+        // The fourth argument of the `syscall` instruction arrives in `r10`,
+        // not `rcx`: `rcx` is clobbered by `syscall` itself and holds the
+        // return RIP by the time the handler runs.
+        if frame.r10 != 0 {
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&old_cur.to_le_bytes());
+            raw[8..16].copy_from_slice(&old_max.to_le_bytes());
+            crate::user::copy_to_user(frame.r10 as usize, &raw).map_err(super::errno)?;
+        }
+        Ok(0)
+    })();
+    finish(result)
+}
+
+/// `getrandom(buf, len, flags)` — fill a buffer with random bytes.
+///
+/// There is no entropy pool in this kernel yet, so the bytes come from the
+/// same timer-and-address derivation the auxiliary vector's `AT_RANDOM`
+/// uses: they differ between processes and between boots, but they are not a
+/// secret from anything running on the machine. `GRND_NONBLOCK` therefore
+/// never reports `EAGAIN`, `GRND_RANDOM` has no effect — as Linux documents
+/// it — and `len` is bounded like every other copy out of the kernel.
+pub fn getrandom(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
+    /// `GRND_NONBLOCK`: return `EAGAIN` instead of blocking for entropy.
+    const GRND_NONBLOCK: u64 = 0x0001;
+    /// `GRND_RANDOM`: read from the entropy pool rather than the stream.
+    const GRND_RANDOM: u64 = 0x0002;
+    /// Most bytes one call will produce, so a large `len` cannot spin the
+    /// kernel for an unbounded time.
+    const MAX_LEN: usize = 1 << 20;
+
+    let result = (|| -> LResult<u64> {
+        if frame.rdx & !(GRND_NONBLOCK | GRND_RANDOM) != 0 {
+            return Err(abi::errno::EINVAL);
+        }
+        let len = usize::try_from(frame.rsi).map_err(|_| abi::errno::EINVAL)?;
+        if len > MAX_LEN {
+            return Err(abi::errno::EINVAL);
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        let ptr = frame.rdi as usize;
+        crate::user::validate_in(domain, ptr, len, true).map_err(super::errno)?;
+        let mut done = 0usize;
+        while done < len {
+            let chunk = (len - done).min(core::mem::size_of::<u64>() * 2);
+            // Reseed per chunk from the destination, the clock, and a
+            // counter, so two calls into the same buffer do not repeat.
+            let seed = (ptr as u64)
+                .wrapping_add(done as u64)
+                ^ crate::time::ticks().rotate_left(11)
+                ^ (done as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let bytes = super::start::random_word(seed);
+            crate::user::copy_to_user(ptr + done, &bytes[..chunk]).map_err(super::errno)?;
+            done += chunk;
+        }
+        Ok(len as u64)
+    })();
+    finish(result)
+}
+
 /// `fork()` — copy this process and return the child's pid in the parent.
 pub fn fork(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
     finish(clone_process(frame, domain))

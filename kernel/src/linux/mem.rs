@@ -1,4 +1,4 @@
-//! Linux memory syscalls: `brk`, `mmap`, and `munmap`.
+//! Linux memory syscalls: `brk`, `mmap`, `munmap`, and `mprotect`.
 //!
 //! Every page these calls add is allocated through the domain, so a Linux
 //! program lives inside exactly the same frame budget as a native one. A
@@ -148,6 +148,56 @@ pub fn mmap(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
         state.mmap_top = base;
     }
     base as u64
+}
+
+/// `mprotect(addr, len, prot)`.
+///
+/// The range must be page-aligned, non-empty, and entirely mapped: a hole is
+/// `ENOMEM`, as Linux reports it, because leaving part of a run at its old
+/// permission would make what a program may do with a buffer depend on where
+/// the run happened to start. `W^X` is enforced here exactly as in `mmap`: a
+/// request for write and execute together is `EACCES`, never a page that is
+/// both.
+///
+/// One permission cannot be taken away on this hardware: a user page is
+/// always readable, because there is no read-disable bit below supervisor
+/// level. `PROT_READ` therefore changes nothing, and `PROT_NONE` yields a
+/// read-only, non-executable page rather than an inaccessible one — the same
+/// thing this kernel's `mmap(PROT_NONE)` already yields. A program that uses
+/// `PROT_NONE` as a guard still faults on a write to it.
+pub fn mprotect(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
+    let addr = frame.rdi as usize;
+    let length = frame.rsi as usize;
+    let prot = frame.rdx;
+
+    if addr & 0xFFF != 0 || length == 0 {
+        return abi::errno::fail(abi::errno::EINVAL) as u64;
+    }
+    const PROT_MASK: u64 =
+        abi::mmap::PROT_READ | abi::mmap::PROT_WRITE | abi::mmap::PROT_EXEC;
+    if prot & !PROT_MASK != 0 {
+        return abi::errno::fail(abi::errno::EINVAL) as u64;
+    }
+    if prot & abi::mmap::PROT_WRITE != 0 && prot & abi::mmap::PROT_EXEC != 0 {
+        return abi::errno::fail(abi::errno::EACCES) as u64;
+    }
+    let pages = length / 0x1000 + usize::from(length % 0x1000 != 0);
+    if pages == 0 || pages > layout::MAX_MAP_PAGES {
+        return abi::errno::fail(abi::errno::ENOMEM) as u64;
+    }
+
+    let mut flags = 0;
+    if prot & abi::mmap::PROT_WRITE != 0 {
+        flags |= WRITABLE;
+    }
+    if prot & abi::mmap::PROT_EXEC == 0 {
+        flags |= NX;
+    }
+
+    match domain.protect_region(addr, pages, flags) {
+        Ok(()) => 0,
+        Err(code) => abi::errno::fail(super::errno(code)) as u64,
+    }
 }
 
 /// `munmap(addr, len)`.

@@ -28,6 +28,13 @@
  *      and ends this process with SIGKILL, and `getpid` is stable. The image
  *      that `execve` starts recognises itself and reports back, so the same
  *      bytes run once as the parent and once as the replacement.
+ *   5. The calls a static libc makes before `main` are implemented and behave:
+ *      the identity and resource queries, `/dev/null` and `/dev/tty`,
+ *      `pread64` reading at an offset without moving the position,
+ *      `mprotect` changing what a page is really mapped with — including the
+ *      `W^X` refusal `mmap` makes — and `rt_sigprocmask`, where a signal
+ *      blocked across a `kill` stays pending and is delivered at the boundary
+ *      that unblocks it.
  *
  * On failure the probe exits with the stage number; the supervisor prints it.
  * On success it prints three markers and exits 0.
@@ -1870,7 +1877,7 @@ scan17_done:
     jne stage38
     mov eax, dword ptr [rsp + 8]
     test eax, eax
-    jz .Lafter35                        /* child exited 0: all inherited */
+    jz .Lstage39                        /* child exited 0: all inherited */
     shr eax, 8                          /* otherwise its exit code names it */
     test eax, eax
     jz stage38x                         /* signal death: no exit code */
@@ -1917,6 +1924,348 @@ scan17_done:
     syscall
     ud2
 
+    /* ------------------------------------------------------------------
+       M11e: the calls a static libc makes before `main`, the two devices
+       this personality provides, a positional read, a permission change,
+       and the thread's signal mask. Each stage falls through to the next,
+       so the success markers below are printed only when all of them
+       passed.
+       ------------------------------------------------------------------ */
+.Lstage39:
+    /* 39. Identity and startup: every user and group id is 0, `getppid`
+           answers a pid rather than `-ENOSYS`, the thread names its tid,
+           the robust list is accepted, `rseq` reports the one error a libc
+           reads as "not available", `prlimit64` reads and lowers the
+           descriptor ceiling, and `getrandom` fills a buffer. */
+    mov eax, 102                        /* getuid */
+    syscall
+    test rax, rax
+    jnz stage39
+    mov eax, 104                        /* getgid */
+    syscall
+    test rax, rax
+    jnz stage39
+    mov eax, 107                        /* geteuid */
+    syscall
+    test rax, rax
+    jnz stage39
+    mov eax, 108                        /* getegid */
+    syscall
+    test rax, rax
+    jnz stage39
+    mov eax, 110                        /* getppid: a pid, never negative */
+    syscall
+    test rax, rax
+    js stage39b
+    lea rdi, [rsp + 512]                /* where a tid would be reported */
+    mov eax, 218                        /* set_tid_address */
+    syscall
+    test rax, rax
+    jle stage39c                        /* a tid is positive; an errno is not */
+    lea rdi, [rsp + 512]
+    mov esi, 24                         /* sizeof(struct robust_list_head) */
+    mov eax, 273                        /* set_robust_list */
+    syscall
+    test rax, rax
+    jnz stage39c
+    lea rdi, [rsp + 512]
+    mov esi, 0x20                       /* sizeof(struct rseq) */
+    xor edx, edx
+    xor r10, r10
+    mov eax, 334                        /* rseq */
+    syscall
+    cmp rax, -38                        /* ENOSYS: no restartable sequences */
+    jne stage39c
+    /* `prlimit64`: read the ceiling, lower it, read the new value back, and
+       put it back before anything opens a descriptor. The fourth argument
+       travels in `r10`, like every other syscall's fourth argument. */
+    mov qword ptr [rsp + 512], 16
+    mov qword ptr [rsp + 520], 64
+    xor edi, edi                        /* pid 0: this process */
+    mov esi, 7                          /* RLIMIT_NOFILE */
+    lea rdx, [rsp + 512]                /* new limit */
+    lea r10, [rsp + 528]                /* old limit */
+    mov eax, 302                        /* prlimit64 */
+    syscall
+    test rax, rax
+    jnz stage39d
+    cmp qword ptr [rsp + 528], 64       /* the soft limit was the ceiling */
+    jne stage39d
+    xor edx, edx                        /* read only: no new limit */
+    lea r10, [rsp + 528]
+    xor edi, edi
+    mov esi, 7
+    mov eax, 302
+    syscall
+    test rax, rax
+    jnz stage39d
+    cmp qword ptr [rsp + 528], 16       /* the lowered value took effect */
+    jne stage39d
+    mov qword ptr [rsp + 512], 64
+    mov qword ptr [rsp + 520], 64
+    xor edi, edi
+    mov esi, 7
+    lea rdx, [rsp + 512]
+    xor r10, r10
+    mov eax, 302
+    syscall
+    test rax, rax
+    jnz stage39d
+    lea rdi, [rsp + 544]
+    mov esi, 16
+    xor edx, edx
+    mov eax, 318                        /* getrandom */
+    syscall
+    cmp rax, 16
+    jne stage39e
+
+.Lstage40:
+    /* 40. `/dev/null` is the sink it claims to be: `access` finds it and
+           misses a path that is not there, a write to it accepts every byte
+           and a read reports end of file, and `pread64` reads at an offset
+           without moving the descriptor's own position. The file it reads
+           is removed again, so the directory the earlier stages inspected
+           is left as they left it. */
+    lea rdi, [rip + path_dev_null]
+    xor esi, esi                        /* F_OK */
+    mov eax, 21                         /* access */
+    syscall
+    test rax, rax
+    jnz stage40
+    lea rdi, [rip + path_dev_tty]
+    xor esi, esi
+    mov eax, 21
+    syscall
+    test rax, rax
+    jnz stage40
+    lea rdi, [rip + path_missing_abs]
+    xor esi, esi
+    mov eax, 21
+    syscall
+    cmp rax, -2                         /* ENOENT, not success and not EACCES */
+    jne stage40b
+    lea rdi, [rip + path_dev_null]
+    mov esi, 2                          /* O_RDWR */
+    xor edx, edx
+    mov eax, 2                          /* open */
+    syscall
+    test rax, rax
+    js stage40c
+    mov r15, rax
+    mov rdi, r15
+    lea rsi, [rip + text_alpha]
+    mov edx, 5
+    mov eax, 1                          /* write: every byte is accepted */
+    syscall
+    cmp rax, 5
+    jne stage40c
+    mov rdi, r15
+    lea rsi, [rsp + 512]
+    mov edx, 16
+    xor eax, eax                        /* read: end of file, no byte touched */
+    syscall
+    test rax, rax
+    jne stage40c
+    mov rdi, r15
+    mov eax, 3                          /* close */
+    syscall
+    test rax, rax
+    jne stage40c
+    /* A file to read at an offset. */
+    lea rdi, [rip + path_pread]
+    mov esi, 0x42                       /* O_CREAT|O_RDWR */
+    mov edx, 0x1a4                      /* 0644 */
+    mov eax, 2
+    syscall
+    test rax, rax
+    js stage40d
+    mov r15, rax
+    mov rdi, r15
+    lea rsi, [rip + text_digits]
+    mov edx, 10
+    mov eax, 1
+    syscall
+    cmp rax, 10
+    jne stage40d
+    mov dword ptr [rsp + 512], 0        /* so the fourth byte is known */
+    mov rdi, r15
+    lea rsi, [rsp + 512]
+    mov edx, 3
+    mov r10, 5                          /* offset, not position */
+    mov eax, 17                         /* pread64 */
+    syscall
+    cmp rax, 3
+    jne stage40d
+    cmp dword ptr [rsp + 512], 0x373635 /* "567" */
+    jne stage40d
+    /* The position never moved: reading now starts where the write ended. */
+    mov rdi, r15
+    lea rsi, [rsp + 512]
+    mov edx, 4
+    xor eax, eax
+    syscall
+    test rax, rax
+    jne stage40d
+    /* And offset zero still sees the whole file. */
+    mov rdi, r15
+    lea rsi, [rsp + 512]
+    mov edx, 10
+    xor r10, r10
+    mov eax, 17
+    syscall
+    cmp rax, 10
+    jne stage40d
+    mov rdx, 0x3736353433323130        /* "0123456789" little-endian */
+    cmp qword ptr [rsp + 512], rdx
+    jne stage40d
+    mov rdi, r15
+    mov eax, 3
+    syscall
+    test rax, rax
+    jne stage40d
+    lea rdi, [rip + path_pread]
+    mov eax, 87                         /* unlink: leave the tree as it was */
+    syscall
+    test rax, rax
+    jne stage40e
+
+.Lstage41:
+    /* 41. `mprotect` changes the permissions a page is really mapped with:
+           a writable page becomes read-only and writable again with its
+           contents intact, write and execute together is refused with
+           `EACCES` exactly as `mmap` refuses it, an unaligned start is
+           `EINVAL`, and a range with a hole in it is `ENOMEM`. */
+    xor edi, edi
+    mov esi, 0x1000
+    mov edx, 3                          /* PROT_READ|PROT_WRITE */
+    mov r10d, 0x22                      /* MAP_PRIVATE|MAP_ANONYMOUS */
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9                          /* mmap */
+    syscall
+    cmp rax, -4095
+    ja stage41
+    test rax, rax
+    jz stage41
+    mov r15, rax
+    mov rax, 0x1122334455667788
+    mov qword ptr [r15], rax
+    mov rdi, r15
+    mov esi, 0x1000
+    mov edx, 1                          /* PROT_READ: no longer writable */
+    mov eax, 10                         /* mprotect */
+    syscall
+    test rax, rax
+    jnz stage41
+    mov rax, qword ptr [r15]            /* still readable, contents intact */
+    mov rdx, 0x1122334455667788
+    cmp rax, rdx
+    jne stage41b
+    mov rdi, r15
+    mov esi, 0x1000
+    mov edx, 3                          /* writable again */
+    mov eax, 10
+    syscall
+    test rax, rax
+    jnz stage41b
+    mov rax, 0x5566778811223344
+    mov qword ptr [r15], rax
+    mov rax, qword ptr [r15]
+    mov rdx, 0x5566778811223344
+    cmp rax, rdx
+    jne stage41b
+    mov rdi, r15
+    mov esi, 0x1000
+    mov edx, 6                          /* PROT_WRITE|PROT_EXEC */
+    mov eax, 10
+    syscall
+    cmp rax, -13                        /* EACCES: W^X holds here too */
+    jne stage41c
+    lea rdi, [r15 + 1]                  /* an unaligned start */
+    mov esi, 0x1000
+    mov edx, 1
+    mov eax, 10
+    syscall
+    cmp rax, -22                        /* EINVAL */
+    jne stage41c
+    mov rdi, r15
+    mov esi, 0x2000                     /* the second page was never mapped */
+    mov edx, 1
+    mov eax, 10
+    syscall
+    cmp rax, -12                        /* ENOMEM: no hole to skip */
+    jne stage41c
+    mov rdi, r15
+    mov esi, 0x1000
+    mov eax, 11                         /* munmap */
+    syscall
+    test rax, rax
+    jne stage41c
+
+.Lstage42:
+    /* 42. `rt_sigprocmask` is the thread's own mask: the old value comes
+           back, a signal blocked across a `kill` stays pending instead of
+           entering the handler, and unblocking delivers it at the
+           return-to-user boundary of the call that unblocked it. The
+           mask refuses the two signals no mask may hold. */
+    mov qword ptr [rip + sig_hits], 0
+    mov qword ptr [rsp + 512], 0x400    /* SIGUSR1 = 1 << 10 */
+    lea rsi, [rsp + 512]
+    lea rdx, [rsp + 520]                /* old mask */
+    mov r10, 8
+    xor edi, edi                        /* SIG_BLOCK */
+    mov eax, 14                         /* rt_sigprocmask */
+    syscall
+    test rax, rax
+    jnz stage42
+    cmp qword ptr [rsp + 520], 0        /* nothing was blocked before */
+    jne stage42b
+    /* Asking to block everything still cannot hold SIGKILL or SIGSTOP. */
+    mov rax, 0x80600                    /* SIGKILL | SIGSTOP | SIGUSR1 */
+    mov qword ptr [rsp + 512], rax
+    lea rsi, [rsp + 512]
+    lea rdx, [rsp + 520]
+    mov r10, 8
+    mov edi, 2                          /* SIG_SETMASK */
+    mov eax, 14
+    syscall
+    test rax, rax
+    jnz stage42b
+    mov qword ptr [rsp + 512], 0
+    lea rsi, [rsp + 512]
+    lea rdx, [rsp + 520]
+    mov r10, 8
+    xor edi, edi                        /* SIG_BLOCK with an empty set: query */
+    mov eax, 14
+    syscall
+    test rax, rax
+    jnz stage42b
+    cmp qword ptr [rsp + 520], 0x400    /* only SIGUSR1 survived the strip */
+    jne stage42b
+    /* A request for a blocked signal is accepted and stays pending. */
+    mov eax, 39                         /* getpid */
+    syscall
+    mov rdi, rax
+    mov esi, 10                         /* SIGUSR1 */
+    mov eax, 62                         /* kill */
+    syscall
+    test rax, rax
+    jnz stage42c
+    cmp qword ptr [rip + sig_hits], 0   /* blocked: the handler was not entered */
+    jne stage42c
+    /* Unblocking delivers it before the instruction after this syscall. */
+    mov qword ptr [rsp + 512], 0x400
+    lea rsi, [rsp + 512]
+    lea rdx, [rsp + 520]
+    mov r10, 8
+    mov edi, 1                          /* SIG_UNBLOCK */
+    mov eax, 14
+    syscall
+    test rax, rax
+    jnz stage42c
+    cmp qword ptr [rip + sig_hits], 10  /* delivered at the boundary */
+    jne stage42c
+
 .Lafter35:
     add rsp, 1024
     mov edi, 1
@@ -1932,6 +2281,11 @@ scan17_done:
     mov edi, 1
     lea rsi, [rip + sig_done]
     mov edx, sig_done_end - sig_done
+    mov eax, 1
+    syscall
+    mov edi, 1
+    lea rsi, [rip + misc_done]
+    mov edx, misc_done_end - misc_done
     mov eax, 1
     syscall
     mov edi, 1
@@ -2036,6 +2390,44 @@ stage38: mov edi, 44
 stage38x: mov edi, 45
           jmp fail
 
+/* Fail codes for stages 39-42. Codes 1-47 are taken: 1-35 are the stage
+   numbers themselves, 36-38 are stage 35's kill diagnostics under the codes
+   39-45, and 46-47 are the child of stage 38 reporting which inheritance
+   failed. The new stages therefore start at 48, and each diagnostic inside
+   one takes the next code. */
+stage39:  mov edi, 48
+          jmp fail
+stage39b: mov edi, 49
+          jmp fail
+stage39c: mov edi, 50
+          jmp fail
+stage39d: mov edi, 51
+          jmp fail
+stage39e: mov edi, 52
+          jmp fail
+stage40:  mov edi, 53
+          jmp fail
+stage40b: mov edi, 54
+          jmp fail
+stage40c: mov edi, 55
+          jmp fail
+stage40d: mov edi, 56
+          jmp fail
+stage40e: mov edi, 57
+          jmp fail
+stage41:  mov edi, 58
+          jmp fail
+stage41b: mov edi, 59
+          jmp fail
+stage41c: mov edi, 60
+          jmp fail
+stage42:  mov edi, 61
+          jmp fail
+stage42b: mov edi, 62
+          jmp fail
+stage42c: mov edi, 63
+          jmp fail
+
 /* The handler pair. The kernel pushes the restorer as the handler's return
    address, so a plain `ret` reaches it, and `rt_sigreturn` takes the
    interrupted context back off the kernel. `rdi` carries the signal number. */
@@ -2060,6 +2452,9 @@ procs_done_end:
 sig_done:
     .ascii "linux-abi: sig ok (arch_prctl, rt_sigaction, rt_sigreturn)\n"
 sig_done_end:
+misc_done:
+    .ascii "linux-abi: misc ok (ids, prlimit, getrandom, dev/null, pread64, mprotect, sigprocmask)\n"
+misc_done_end:
 exec_hello:
     .ascii "linux-abi: exec-child\n"
 exec_hello_end:
@@ -2078,6 +2473,8 @@ one_byte:
     .byte 0x21
 text_alpha:
     .ascii "alpha"
+text_digits:
+    .ascii "0123456789"
 text_beta:
     .ascii "beta"
 text_bang:
@@ -2114,6 +2511,12 @@ path_escape_tmp:
     .asciz "/tmp/../base/hello"
 path_missing_abs:
     .asciz "/missing"
+path_dev_null:
+    .asciz "/dev/null"
+path_dev_tty:
+    .asciz "/dev/tty"
+path_pread:
+    .asciz "/tmp/pread.txt"
 name_keep:
     .asciz "keep"
 name_dotdot:

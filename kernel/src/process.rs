@@ -165,6 +165,17 @@ impl Process {
         self.id
     }
 
+    /// The pid of the process this one was forked from, or `0` for the
+    /// initial process, whose parent never existed.
+    ///
+    /// The parent reference is weak, so a parent that exited and was reaped
+    /// first leaves nothing to report: `getppid` then sees 0, where Linux
+    /// would name the init process this kernel does not have.
+    pub fn parent_id(&self) -> u64 {
+        let parent = self.state.lock().parent.clone();
+        parent.upgrade().map(|process| process.id()).unwrap_or(0)
+    }
+
     /// Record `thread` as the one this process runs in.
     pub fn attach_thread(&self, thread: *mut Thread) {
         self.state.lock().thread = Some(thread);

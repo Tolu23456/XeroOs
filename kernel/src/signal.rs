@@ -19,6 +19,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::x86_64::interrupts::InterruptFrame;
 use crate::user::{copy_to_user, USER_TOP};
 
+/// Interrupt. A shell installs a handler so a pipeline can be interrupted
+/// from the terminal; without one the default action terminates.
+pub const SIGINT: u64 = 2;
+/// Quit. Like [`SIGINT`], except a program that never installs a handler
+/// takes the terminating default.
+pub const SIGQUIT: u64 = 3;
 pub const SIGILL: u64 = 4;
 pub const SIGBUS: u64 = 7;
 pub const SIGFPE: u64 = 8;
@@ -42,14 +48,22 @@ pub const SIGNAL_STATUS_BASE: u64 = 0x516E_0000;
 pub const EINTR: u64 = u64::MAX - 10;
 
 /// Signals a sender may post. Fault signals are synchronous only.
-const ASYNC_MASK: u64 = (1 << SIGUSR1) | (1 << SIGUSR2) | (1 << SIGTERM);
+///
+/// `SIGINT` and `SIGQUIT` are here because a shell installs handlers for them
+/// and expects `kill` to reach those handlers; `SIGCHLD` is here for the same
+/// reason, with its default action taken by [`deliver_pending`] instead of the
+/// terminating path.
+const ASYNC_MASK: u64 =
+    (1 << SIGINT) | (1 << SIGQUIT) | (1 << SIGUSR1) | (1 << SIGUSR2) | (1 << SIGTERM) | (1 << SIGCHLD);
 
 /// Signals a return-to-user boundary acts on without asking the domain.
 ///
 /// [`ASYNC_MASK`] plus `SIGKILL`, which no disposition can catch: a delivered
 /// `SIGKILL` takes the default path even when the process installed handlers
-/// for everything else. `SIGCHLD` is deliberately absent — its default action
-/// is to be ignored, so posting it must never wake or terminate anyone.
+/// for everything else. A posted signal with no disposition still reaches
+/// `deliver_pending`, where the default action decides: termination for the
+/// signals whose default terminates, and a silent drop for `SIGCHLD`, whose
+/// default is to be ignored — so posting it never ends a process.
 const DELIVERABLE_MASK: u64 = ASYNC_MASK | (1 << SIGKILL);
 
 /// Handler flag: run on the thread's alternate stack when one is registered
@@ -61,13 +75,23 @@ pub const ALTSTACK_MIN: u64 = 4096;
 pub const ALTSTACK_MAX: u64 = 1 << 20;
 
 /// Signals `SYS_SIGNAL` may install or name in a mask.
-const SUPPORTED_MASK: u64 = (1 << SIGILL)
+const SUPPORTED_MASK: u64 = (1 << SIGINT)
+    | (1 << SIGQUIT)
+    | (1 << SIGILL)
     | (1 << SIGBUS)
     | (1 << SIGFPE)
     | (1 << SIGUSR1)
     | (1 << SIGSEGV)
     | (1 << SIGUSR2)
-    | (1 << SIGTERM);
+    | (1 << SIGTERM)
+    | (1 << SIGCHLD);
+
+/// Signals whose default action is to be ignored.
+///
+/// A posted signal with no disposition takes this path instead of the
+/// terminating default: the bit is dropped and nothing is entered, which is
+/// what Linux does for `SIGCHLD` from a parent that never installed a handler.
+const DEFAULT_IGNORE_MASK: u64 = 1 << SIGCHLD;
 
 /// Number of handler slots in a domain. Signals are small integers; indexing
 /// stays branch-free and an out-of-range bit is rejected before use.
@@ -107,12 +131,10 @@ pub fn catchable(signal: u64) -> bool {
 
 /// Whether a sender may name `signal` at all.
 ///
-/// [`catchable`] plus the two signals that exist without a disposition:
-/// `SIGKILL`, which no mask can block, and `SIGCHLD`, whose default action is
-/// to be ignored. `kill` accepts both and reports success; only the first one
-/// can actually end a process.
+/// [`catchable`] plus `SIGKILL`, which no mask can block. `kill` accepts both
+/// and reports success; only the second one can end a process unconditionally.
 pub fn postable(signal: u64) -> bool {
-    signal < 64 && (ASYNC_MASK & (1 << signal) != 0 || signal == SIGKILL || signal == SIGCHLD)
+    signal < 64 && (catchable(signal) || signal == SIGKILL)
 }
 
 /// Whether every bit in `mask` names a signal the kernel understands.
@@ -468,8 +490,19 @@ pub fn deliver_pending(frame: &mut InterruptFrame) {
     }
 
     let Some((handler, restorer, flags)) = thread.domain.signal_action(signal) else {
-        // Default action: the uncaught request ends the process. A job owner
-        // that needs an immediate, uncatchable stop still uses kill.
+        // Default action. A signal whose default is to be ignored — `SIGCHLD`,
+        // which a parent posts at a child's exit — is dropped here: the bit
+        // clears, nothing is entered, and the process survives, exactly as
+        // Linux does for an unhandled `SIGCHLD`. Every other uncaught request
+        // ends the process. A job owner that needs an immediate, uncatchable
+        // stop still uses kill.
+        if DEFAULT_IGNORE_MASK & (1 << signal) != 0 {
+            thread
+                .signals
+                .pending
+                .fetch_and(!(1 << signal), Ordering::AcqRel);
+            return;
+        }
         thread
             .signals
             .pending
@@ -506,6 +539,26 @@ pub fn set_mask(mask: u64) -> Result<(), u64> {
     if !valid_mask(mask) {
         return Err(crate::user::EINVAL);
     }
+    let current = crate::thread::current();
+    if current.is_null() {
+        return Err(crate::user::EINVAL);
+    }
+    // SAFETY: the current thread owns this CPU.
+    unsafe {
+        (*current).signals.blocked.store(mask, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// Replace the calling thread's blocked mask, accepting every signal number
+/// the program names.
+///
+/// The Linux `rt_sigprocmask` path stores the mask a libc passes, minus the
+/// two signals no mask may hold: blocking a signal this kernel never delivers
+/// costs nothing, and refusing the rest would break a libc that unblocks its
+/// internal real-time signals during startup. [`set_mask`] keeps the native
+/// personality's stricter check on the bits it understands.
+pub fn replace_mask(mask: u64) -> Result<(), u64> {
     let current = crate::thread::current();
     if current.is_null() {
         return Err(crate::user::EINVAL);

@@ -724,6 +724,87 @@ pub fn pages_have_flags(root: usize, start: usize, end: usize, required: u64) ->
     true
 }
 
+/// The leaf bits a caller may name when changing a page's permissions.
+///
+/// The frame address, the accessed and dirty bits, the cache type, and the
+/// global bit are not permissions and are never touched.
+const PERMISSION_BITS: u64 = WRITABLE | NX | USER;
+
+/// Replace the permission bits of every page in `[virt, virt + pages * 4096)`.
+///
+/// The frame, the accessed and dirty bits, and the cache type of each leaf
+/// are kept: a caller names permissions, not a replacement page. Returns
+/// false when any page of the range has no leaf, and writes nothing in that
+/// case — a run with a hole in it is refused rather than partly changed, so a
+/// program that asked for one permission across a run never silently gets two.
+///
+/// The KPTI root shares every table below the PML4 with `root`, so one write
+/// is visible to both, exactly as it is for `map_page_in`. The local CPU
+/// drops its cached translation with `invlpg`; other CPUs need a shootdown,
+/// which the caller issues after this returns and the lock is free.
+pub fn protect_pages_in(root: usize, virt: usize, pages: usize, flags: u64) -> bool {
+    assert_eq!(
+        virt & 0xFFF,
+        0,
+        "protect_pages_in: unaligned virtual address"
+    );
+    if pages == 0 {
+        return true;
+    }
+
+    let _guard = PAGING.lock();
+    // SAFETY: the lock is held, `root` is a valid PML4, and `virt` is aligned.
+    unsafe {
+        let table = phys_to_virt(root) as *mut PageTable;
+        // Refuse first, so a hole leaves every entry in the run as it was.
+        for index in 0..pages {
+            if leaf_slot(table, virt + index * 0x1000).is_none() {
+                return false;
+            }
+        }
+        for index in 0..pages {
+            let addr = virt + index * 0x1000;
+            // Checked by the loop above; the lock has not been released.
+            let slot = leaf_slot(table, addr).expect("protect_pages_in: leaf");
+            let entry = *slot;
+            *slot = (entry & !PERMISSION_BITS) | (flags & PERMISSION_BITS) | PRESENT;
+            invlpg(addr as u64);
+        }
+    }
+    true
+}
+
+/// Walk to the leaf entry slot for `virt`, or `None` when no leaf is present.
+///
+/// # Safety
+/// The paging lock must be held, `root` must be a valid PML4, and `virt` must
+/// be 4 KiB aligned. The returned pointer is valid only while the lock is held.
+unsafe fn leaf_slot(root: *mut PageTable, virt: usize) -> Option<*mut u64> {
+    // SAFETY: the caller guarantees a valid root and the lock.
+    unsafe {
+        let e4 = (*root).entries[(virt >> 39) & 0x1FF];
+        if e4 & PRESENT == 0 {
+            return None;
+        }
+        let pdpt = phys_to_virt((e4 & ADDR_MASK) as usize) as *mut PageTable;
+        let e3 = (*pdpt).entries[(virt >> 30) & 0x1FF];
+        if e3 & PRESENT == 0 || e3 & HUGE != 0 {
+            return None;
+        }
+        let pd = phys_to_virt((e3 & ADDR_MASK) as usize) as *mut PageTable;
+        let e2 = (*pd).entries[(virt >> 21) & 0x1FF];
+        if e2 & PRESENT == 0 || e2 & HUGE != 0 {
+            return None;
+        }
+        let pt = phys_to_virt((e2 & ADDR_MASK) as usize) as *mut PageTable;
+        let slot = &mut (*pt).entries[(virt >> 12) & 0x1FF];
+        if *slot & PRESENT == 0 {
+            return None;
+        }
+        Some(slot)
+    }
+}
+
 /// Run `body` while every page in `[start, end)` is mapped with `required`.
 ///
 /// The paging lock is the pin. `unmap_page_in_domain`, `prune_revoked_mappings`,

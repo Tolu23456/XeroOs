@@ -60,6 +60,7 @@ pub const GETUID: u64 = 102;
 pub const GETGID: u64 = 104;
 pub const GETEUID: u64 = 107;
 pub const GETEGID: u64 = 108;
+pub const GETPPID: u64 = 110;
 pub const SET_TID_ADDRESS: u64 = 218;
 pub const GETDENTS64: u64 = 217;
 pub const CLOCK_GETTIME: u64 = 228;
@@ -76,6 +77,7 @@ pub const DUP3: u64 = 292;
 pub const PIPE2: u64 = 293;
 pub const GETRANDOM: u64 = 318;
 pub const STATX: u64 = 332;
+pub const RSEQ: u64 = 334;
 pub const ARCH_PRCTL: u64 = 158;
 /// `arch_prctl` code: set the thread's `FS` base to the argument.
 pub const ARCH_SET_FS: u64 = 0x1002;

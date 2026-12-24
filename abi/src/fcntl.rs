@@ -20,6 +20,13 @@ pub const O_SYNC: u64 = 0o4010000;
 pub const O_NOATIME: u64 = 0o1000000;
 pub const O_PATH: u64 = 0o10000000;
 
+/// `access` modes, from `include/uapi/asm-generic/fcntl.h`: existence only,
+/// or permission to read, write, or execute.
+pub const F_OK: u64 = 0;
+pub const X_OK: u64 = 1;
+pub const W_OK: u64 = 2;
+pub const R_OK: u64 = 4;
+
 /// `openat` resolves a relative path against the process working directory
 /// when the directory fd is this value.
 pub const AT_FDCWD: i64 = -100;

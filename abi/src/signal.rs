@@ -40,6 +40,9 @@ pub const SIGTERM: u64 = 15;
 /// why it must never be routed through the terminating default path: a parent
 /// that has not installed a handler still has to survive a child's exit.
 pub const SIGCHLD: u64 = 17;
+/// Stop. Cannot be caught, blocked, or ignored, and this personality has no
+/// stopped state, so no mask may hold it: `rt_sigprocmask` drops the bit.
+pub const SIGSTOP: u64 = 19;
 
 /// `sa_handler` value: take the default action.
 pub const SIG_DFL: u64 = 0;
@@ -62,3 +65,8 @@ pub const SA_RESTART: u64 = 0x1000_0000;
 pub const SA_NODEFER: u64 = 0x4000_0000;
 /// Reset the disposition to the default action on entry to the handler.
 pub const SA_RESETHAND: u64 = 0x8000_0000;
+
+/// `rt_sigprocmask` `how` values, from `include/uapi/asm-generic/signal.h`.
+pub const SIG_BLOCK: u64 = 0;
+pub const SIG_UNBLOCK: u64 = 1;
+pub const SIG_SETMASK: u64 = 2;
