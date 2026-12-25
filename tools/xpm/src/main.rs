@@ -6,16 +6,27 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::OpenOptionsExt;
 
 const MAGIC: &[u8; 4] = b"XPM\0";
 const FORMAT_VERSION: u16 = 1;
 const MODE_FILE: u8 = 1;
 const MODE_DIR: u8 = 2;
+/// Executable regular file: a static x86-64 ELF image the xero loader accepts.
+const MODE_EXEC: u8 = 3;
+/// The kernel's image ceiling (`MAX_IMAGE_BYTES`, 192 KiB).
+const EXECUTABLE_MAX_BYTES: usize = 192 * 1024;
+const ELF_HEADER_SIZE: usize = 64;
+const ELF_PHDR_SIZE: usize = 56;
+const ELF_MAX_PHDRS: usize = 16;
+const ELF_MAX_SEGMENTS: usize = 8;
+const ELF_MAX_IMAGE_PAGES: usize = 64;
+const ELF_MMAP_FLOOR: usize = 0x20_0000;
+const ELF_USER_TOP: usize = 0x0000_8000_0000_0000;
+const ELF_STACK_TOP: usize = ELF_USER_TOP - 0x1000;
+const ELF_LINUX_STACK_BASE: usize = ELF_STACK_TOP - 16 * 0x1000;
 pub const MAX_ENTRIES: usize = 4096;
 pub const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -136,10 +147,10 @@ fn inspect_command(args: &[String]) -> Result<(), XpmError> {
     }
     println!("files:");
     for record in &bundle.records {
-        let kind = if record.mode == MODE_DIR {
-            "dir"
-        } else {
-            "file"
+        let kind = match record.mode {
+            MODE_DIR => "dir",
+            MODE_EXEC => "exec",
+            _ => "file",
         };
         println!("  {kind} {} ({})", record.path, record.data.len());
     }
@@ -356,13 +367,27 @@ fn validate_directory(path: &Path, label: &str) -> Result<(), XpmError> {
 }
 
 fn read_limited(path: &Path, limit: u64, label: &str, reject_hardlinks: bool) -> Result<Vec<u8>, XpmError> {
+    read_limited_with_metadata(path, limit, label, reject_hardlinks).map(|(bytes, _)| bytes)
+}
+
+/// Read a bounded regular file and return the descriptor's metadata too, so a
+/// caller that classifies the file (for executable mode) cannot be raced by a
+/// path swap between the metadata check and the open.
+fn read_limited_with_metadata(
+    path: &Path,
+    limit: u64,
+    label: &str,
+    reject_hardlinks: bool,
+) -> Result<(Vec<u8>, fs::Metadata), XpmError> {
     let mut file = open_regular(path, label, reject_hardlinks)?;
+    let metadata = file.metadata()?;
+    validate_regular_metadata(&metadata, path, label, reject_hardlinks)?;
     let mut bytes = Vec::new();
     (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(XpmError::new(format!("{label} exceeds size limit of {limit} bytes")));
     }
-    Ok(bytes)
+    Ok((bytes, metadata))
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, XpmError> {
@@ -476,7 +501,7 @@ fn stored_bundle(root: &Path, hash: &[u8; 32]) -> Result<Bundle, XpmError> {
     }
     verify_bundle(&bundle)?;
     for record in &bundle.records {
-        if record.mode == MODE_FILE {
+        if is_file_mode(record.mode) {
             checked_object(root, &record.hash)?;
         }
     }
@@ -491,7 +516,7 @@ fn store_import(bundle_path: &Path, root: &Path) -> Result<(), XpmError> {
     let hash = hex(&bundle.manifest.hash);
 
     for record in &bundle.records {
-        if record.mode != MODE_FILE {
+        if !is_file_mode(record.mode) {
             continue;
         }
         let path = root.join("objects").join(hex(&record.hash));
@@ -652,18 +677,34 @@ fn store_rollback(name: &str, root: &Path) -> Result<(), XpmError> {
     Ok(())
 }
 
-fn safe_export_path(root: &Path, relative: &str) -> Result<PathBuf, XpmError> {
-    validate_rel_path(relative, "record path")?;
-    let mut path = root.to_path_buf();
-    for component in relative.split('/') {
-        path.push(component);
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() {
-                return Err(XpmError::new("symlink in export path"));
-            }
-        }
+/// Ensure every component of `relative` exists under the already-opened
+/// export root, creating missing directories through bound handles. Returns
+/// the index in `dirs` of the opened directory for `relative`.
+fn ensure_export_dir(
+    dirs: &mut Vec<(String, DirHandle)>,
+    relative: &str,
+) -> Result<usize, XpmError> {
+    if relative.is_empty() {
+        return Ok(0);
     }
-    Ok(path)
+    let mut parent_index = 0usize;
+    let mut prefix = String::new();
+    for component in relative.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(component);
+        if let Some(index) = dirs.iter().position(|(path, _)| path == &prefix) {
+            parent_index = index;
+            continue;
+        }
+        let child = dirs[parent_index]
+            .1
+            .create_child(OsStr::new(component), "export subdirectory")?;
+        dirs.push((prefix.clone(), child));
+        parent_index = dirs.len() - 1;
+    }
+    Ok(parent_index)
 }
 
 fn store_export(name: &str, dest: &Path, root: &Path) -> Result<(), XpmError> {
@@ -671,27 +712,45 @@ fn store_export(name: &str, dest: &Path, root: &Path) -> Result<(), XpmError> {
     let hash = read_ptr(&root.join("active").join(name))?
         .ok_or_else(|| XpmError::new("package is not active"))?;
     let bundle = stored_bundle(root, &hash)?;
-    if dest.exists() {
-        let meta = fs::symlink_metadata(dest)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(XpmError::new("export destination is not a directory"));
-        }
-        if fs::read_dir(dest)?.next().is_some() {
-            return Err(XpmError::new("export destination is not empty"));
-        }
-    } else {
-        fs::create_dir_all(dest)?;
-    }
-    for record in &bundle.records {
-        let path = safe_export_path(dest, &record.path)?;
-        if record.mode == MODE_DIR {
-            fs::create_dir_all(&path)?;
-        } else {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+    let destination = match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(XpmError::new("export destination is not a directory"));
             }
+            DirHandle::open(dest, "export destination")?
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dest)?;
+            DirHandle::open(dest, "export destination")?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if destination.read_dir()?.next().is_some() {
+        return Err(XpmError::new("export destination is not empty"));
+    }
+    // Every record is written through directory handles opened from the bound
+    // destination handle, creating each missing directory component with
+    // `O_DIRECTORY | O_NOFOLLOW` rather than checking-and-then-writing a path.
+    let mut dirs = vec![(String::new(), destination)];
+    for record in &bundle.records {
+        validate_rel_path(&record.path, "record path")?;
+        let (parent_path, leaf) = match record.path.rsplit_once('/') {
+            Some((parent, leaf)) => (parent, leaf),
+            None => ("", record.path.as_str()),
+        };
+        let parent_index = ensure_export_dir(&mut dirs, parent_path)?;
+        if record.mode == MODE_DIR {
+            let child = dirs[parent_index]
+                .1
+                .create_child(OsStr::new(leaf), "export directory")?;
+            dirs.push((record.path.clone(), child));
+        } else {
             let data = checked_object(root, &record.hash)?;
-            atomic_write(&path, &data)?;
+            dirs[parent_index].1.create_file(
+                OsStr::new(leaf),
+                &data,
+                record.mode == MODE_EXEC,
+            )?;
         }
     }
     println!("exported {name}");
@@ -707,7 +766,7 @@ fn collect_reachable(
         let bundle = stored_bundle(root, &hash)?;
         bundles.insert(hex(&hash));
         for record in bundle.records {
-            if record.mode == MODE_FILE {
+            if is_file_mode(record.mode) {
                 checked_object(root, &record.hash)?;
                 objects.insert(hex(&record.hash));
             }
@@ -937,6 +996,37 @@ impl DirHandle {
         let path = self.path.clone();
         Ok(fs::read_dir(path)?)
     }
+
+    /// Create a child directory beneath this bound handle and open it. The
+    /// `create_dir` call and the returned handle both go through the same
+    /// bound directory, so a path swap at the parent can never redirect them.
+    fn create_child(&self, name: &OsStr, label: &str) -> Result<Self, XpmError> {
+        let path = self.child(name);
+        fs::create_dir(&path)?;
+        Self::open(&path, label)
+    }
+
+    /// Create a new regular file beneath this bound handle, refusing any
+    /// pre-existing entry and following no final-component symlink.
+    fn create_file(&self, name: &OsStr, data: &[u8], executable: bool) -> Result<(), XpmError> {
+        let path = self.child(name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(target_os = "linux")]
+        options.custom_flags(O_NOFOLLOW);
+        #[cfg(unix)]
+        options.mode(if executable { 0o755 } else { 0o644 });
+        let mut file = options.open(&path)?;
+        file.write_all(data)?;
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(if executable {
+            0o755
+        } else {
+            0o644
+        }))?;
+        file.sync_all()?;
+        Ok(())
+    }
 }
 
 fn collect_bundle(source: &Path) -> Result<Bundle, XpmError> {
@@ -966,7 +1056,7 @@ fn collect_bundle(source: &Path) -> Result<Bundle, XpmError> {
     }
     let entry = records.iter().find(|record| record.path == manifest.entry);
     match entry {
-        Some(record) if record.mode == MODE_FILE => {}
+        Some(record) if is_file_mode(record.mode) => {}
         Some(_) => return Err(XpmError::new("manifest entry must name a regular file")),
         None => {
             return Err(XpmError::new(format!(
@@ -1024,13 +1114,15 @@ fn collect_tree(
             let remaining = MAX_TOTAL_BYTES
                 .checked_sub(*total_bytes)
                 .ok_or_else(|| XpmError::new("total data size overflow"))?;
-            let data = read_limited(&path, remaining, "package file", false)?;
+            let (data, file_metadata) =
+                read_limited_with_metadata(&path, remaining, "package file", false)?;
+            let mode = package_file_mode(&file_metadata, &data, &relative)?;
             *total_bytes = (*total_bytes)
                 .checked_add(data.len() as u64)
                 .ok_or_else(|| XpmError::new("total data size overflow"))?;
             records.push(Record {
                 path: relative,
-                mode: MODE_FILE,
+                mode,
                 hash: sha256(&data),
                 data,
             });
@@ -1148,7 +1240,209 @@ fn validate_rel_path(path: &str, label: &str) -> Result<(), XpmError> {
     Ok(())
 }
 
+fn is_file_mode(mode: u8) -> bool {
+    matches!(mode, MODE_FILE | MODE_EXEC)
+}
+
+/// Classify one regular file read from a package. On Unix the execute bit is
+/// the signal: an executable package entry must be a static x86-64 ELF the
+/// kernel loader accepts, so an exported executable is never a script or a
+/// host-specific binary the xero loader would refuse. Non-executable files
+/// keep the original mode-1 encoding for compatibility.
+#[cfg(unix)]
+fn package_file_mode(
+    metadata: &fs::Metadata,
+    data: &[u8],
+    relative: &str,
+) -> Result<u8, XpmError> {
+    if metadata.permissions().mode() & 0o111 != 0 {
+        validate_executable_data(relative, data)?;
+        Ok(MODE_EXEC)
+    } else {
+        Ok(MODE_FILE)
+    }
+}
+
+#[cfg(not(unix))]
+fn package_file_mode(
+    _metadata: &fs::Metadata,
+    _data: &[u8],
+    _relative: &str,
+) -> Result<u8, XpmError> {
+    Ok(MODE_FILE)
+}
+
+fn validate_record(record: &Record) -> Result<(), XpmError> {
+    validate_rel_path(&record.path, "record path")?;
+    if !matches!(record.mode, MODE_FILE | MODE_DIR | MODE_EXEC) {
+        return Err(XpmError::new(format!("invalid record mode: {}", record.mode)));
+    }
+    validate_record_data(&record.path, record.mode, &record.data)
+}
+
+fn validate_record_data(path: &str, mode: u8, data: &[u8]) -> Result<(), XpmError> {
+    match mode {
+        MODE_FILE => Ok(()),
+        MODE_DIR => {
+            if !data.is_empty() {
+                return Err(XpmError::new(format!(
+                    "directory record has data: {path}"
+                )));
+            }
+            Ok(())
+        }
+        MODE_EXEC => validate_executable_data(path, data),
+        _ => Err(XpmError::new(format!("invalid record mode: {mode}"))),
+    }
+}
+
+fn read_elf_u16(image: &[u8], at: usize) -> Option<u16> {
+    let bytes = image.get(at..at.checked_add(2)?)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_elf_u32(image: &[u8], at: usize) -> Option<u32> {
+    let bytes = image.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_elf_u64(image: &[u8], at: usize) -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(image.get(at..at.checked_add(8)?)?);
+    Some(u64::from_le_bytes(bytes))
+}
+
+fn elf_usize(value: u64) -> Result<usize, XpmError> {
+    usize::try_from(value).map_err(|_| XpmError::new("executable ELF field exceeds host size"))
+}
+
+/// Validate the same static ET_EXEC x86-64 ELF64 shape the xero loader parses:
+/// bounded file size, bounded program headers/segments/pages, read-only or
+/// writable mappings but never W^X, page congruence, the image floor, and no
+/// overlap with the Linux stack region.
+fn validate_executable_data(path: &str, data: &[u8]) -> Result<(), XpmError> {
+    let reject = |reason: &str| {
+        XpmError::new(format!("executable record is not a valid static x86-64 ELF: {path}: {reason}"))
+    };
+    if data.len() < ELF_HEADER_SIZE || data.len() > EXECUTABLE_MAX_BYTES {
+        return Err(reject("size is outside the kernel image ceiling"));
+    }
+    if data[0..4] != [0x7F, b'E', b'L', b'F'] {
+        return Err(reject("missing ELF magic"));
+    }
+    if data[4] != 2 || data[5] != 1 || data[6] != 1 || data[7] != 0 {
+        return Err(reject("not ELF64 little-endian System V"));
+    }
+    if read_elf_u16(data, 16) != Some(2)
+        || read_elf_u16(data, 18) != Some(62)
+        || read_elf_u32(data, 20) != Some(1)
+        || read_elf_u16(data, 52) != Some(ELF_HEADER_SIZE as u16)
+        || read_elf_u16(data, 54) != Some(ELF_PHDR_SIZE as u16)
+    {
+        return Err(reject("unsupported header fields"));
+    }
+    let entry = elf_usize(read_elf_u64(data, 24).ok_or_else(|| reject("truncated entry"))?)?;
+    let phoff = elf_usize(read_elf_u64(data, 32).ok_or_else(|| reject("truncated phoff"))?)?;
+    let phnum = read_elf_u16(data, 56).ok_or_else(|| reject("truncated phnum"))? as usize;
+    if phnum == 0 || phnum > ELF_MAX_PHDRS || phoff < ELF_HEADER_SIZE {
+        return Err(reject("program header table out of bounds"));
+    }
+    let ph_end = phoff
+        .checked_add(phnum.checked_mul(ELF_PHDR_SIZE).ok_or_else(|| reject("phdr overflow"))?)
+        .ok_or_else(|| reject("phdr overflow"))?;
+    if ph_end > data.len() {
+        return Err(reject("program header table beyond file"));
+    }
+
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    let mut executable_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut mapped_pages = 0usize;
+    for index in 0..phnum {
+        let header = phoff + index * ELF_PHDR_SIZE;
+        if read_elf_u32(data, header) != Some(1) {
+            continue;
+        }
+        if segments.len() == ELF_MAX_SEGMENTS {
+            return Err(reject("too many load segments"));
+        }
+        let flags = read_elf_u32(data, header + 4).ok_or_else(|| reject("truncated segment"))?;
+        let offset = elf_usize(read_elf_u64(data, header + 8).ok_or_else(|| reject("truncated segment"))?)?;
+        let vaddr = elf_usize(read_elf_u64(data, header + 16).ok_or_else(|| reject("truncated segment"))?)?;
+        let filesz = elf_usize(read_elf_u64(data, header + 32).ok_or_else(|| reject("truncated segment"))?)?;
+        let memsz = elf_usize(read_elf_u64(data, header + 40).ok_or_else(|| reject("truncated segment"))?)?;
+        let align = elf_usize(read_elf_u64(data, header + 48).ok_or_else(|| reject("truncated segment"))?)?;
+        if flags & 4 == 0 {
+            return Err(reject("load segment is not readable"));
+        }
+        if flags & 1 != 0 && flags & 2 != 0 {
+            return Err(reject("writable and executable segment violates W^X"));
+        }
+        if memsz == 0 || filesz > memsz {
+            return Err(reject("invalid segment sizes"));
+        }
+        if align > 1 && !align.is_power_of_two() {
+            return Err(reject("segment alignment is not a power of two"));
+        }
+        if align > 1 && vaddr % align != offset % align {
+            return Err(reject("segment alignment congruence violated"));
+        }
+        if vaddr & 0xFFF != offset & 0xFFF || offset < (vaddr & 0xFFF) {
+            return Err(reject("segment file and virtual offsets disagree"));
+        }
+        if offset.checked_add(filesz).ok_or_else(|| reject("segment overflow"))? > data.len() {
+            return Err(reject("segment data beyond file"));
+        }
+        let in_page = vaddr & 0xFFF;
+        let pages = in_page
+            .checked_add(memsz)
+            .ok_or_else(|| reject("segment page overflow"))?
+            .div_ceil(0x1000);
+        if pages > ELF_MAX_IMAGE_PAGES {
+            return Err(reject("segment exceeds image page cap"));
+        }
+        let start = vaddr & !0xFFF;
+        let end = start
+            .checked_add(pages.checked_mul(0x1000).ok_or_else(|| reject("segment overflow"))?)
+            .ok_or_else(|| reject("segment overflow"))?;
+        if start < ELF_MMAP_FLOOR || end > ELF_USER_TOP {
+            return Err(reject("segment is outside the user image range"));
+        }
+        if start < ELF_STACK_TOP && end > ELF_LINUX_STACK_BASE {
+            return Err(reject("segment overlaps the Linux stack region"));
+        }
+        if segments.iter().any(|&(s, e)| start < e && s < end) {
+            return Err(reject("load segments overlap"));
+        }
+        mapped_pages = mapped_pages
+            .checked_add(pages)
+            .ok_or_else(|| reject("image page overflow"))?;
+        if mapped_pages > ELF_MAX_IMAGE_PAGES {
+            return Err(reject("image exceeds page cap"));
+        }
+        if flags & 1 != 0 {
+            let exec_end = vaddr
+                .checked_add(memsz)
+                .ok_or_else(|| reject("segment entry range overflow"))?;
+            executable_ranges.push((vaddr, exec_end));
+        }
+        segments.push((start, end));
+    }
+    if segments.is_empty() {
+        return Err(reject("no loadable segments"));
+    }
+    if !executable_ranges
+        .iter()
+        .any(|&(start, end)| entry >= start && entry < end)
+    {
+        return Err(reject("entry point is outside an executable segment"));
+    }
+    Ok(())
+}
+
 fn encode_bundle(bundle: &Bundle) -> Result<Vec<u8>, XpmError> {
+    for record in &bundle.records {
+        validate_record(record)?;
+    }
     let manifest = encode_manifest(&bundle.manifest);
     if manifest.len() > MAX_MANIFEST_BYTES {
         return Err(XpmError::new("manifest exceeds size limit"));
@@ -1243,7 +1537,7 @@ fn decode_bundle(path: &Path) -> Result<Bundle, XpmError> {
             .to_string();
         validate_rel_path(&path, "record path")?;
         let mode = cursor.byte()?;
-        if mode != MODE_FILE && mode != MODE_DIR {
+        if !matches!(mode, MODE_FILE | MODE_DIR | MODE_EXEC) {
             return Err(XpmError::new("invalid record mode"));
         }
         let data_len = cursor.u64()?;
@@ -1263,6 +1557,7 @@ fn decode_bundle(path: &Path) -> Result<Bundle, XpmError> {
         }
         let data = cursor.take(data_len as usize)?.to_vec();
         let hash = cursor.array32()?;
+        validate_record_data(&path, mode, &data)?;
         records.push(Record {
             path,
             mode,
@@ -1281,7 +1576,7 @@ fn decode_bundle(path: &Path) -> Result<Bundle, XpmError> {
         }
     }
     let entry = records.iter().find(|record| record.path == manifest.entry);
-    if !matches!(entry, Some(record) if record.mode == MODE_FILE) {
+    if !matches!(entry, Some(record) if is_file_mode(record.mode)) {
         return Err(XpmError::new(
             "manifest entry is not a packaged regular file",
         ));
@@ -1452,6 +1747,36 @@ fn sha256(input: &[u8]) -> [u8; 32] {
     output
 }
 
+/// A minimal structurally valid static ELF64 x86-64 image for tests.
+#[cfg(test)]
+fn test_static_elf(size: usize) -> Vec<u8> {
+    assert!(size >= ELF_HEADER_SIZE + ELF_PHDR_SIZE);
+    let mut image = vec![0u8; size];
+    image[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    image[4] = 2;
+    image[5] = 1;
+    image[6] = 1;
+    image[7] = 0;
+    image[16..18].copy_from_slice(&2u16.to_le_bytes());
+    image[18..20].copy_from_slice(&62u16.to_le_bytes());
+    image[20..24].copy_from_slice(&1u32.to_le_bytes());
+    image[24..32].copy_from_slice(&0x40_0000u64.to_le_bytes());
+    image[32..40].copy_from_slice(&(ELF_HEADER_SIZE as u64).to_le_bytes());
+    image[52..54].copy_from_slice(&(ELF_HEADER_SIZE as u16).to_le_bytes());
+    image[54..56].copy_from_slice(&(ELF_PHDR_SIZE as u16).to_le_bytes());
+    image[56..58].copy_from_slice(&1u16.to_le_bytes());
+    let ph = ELF_HEADER_SIZE;
+    image[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes());
+    image[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes());
+    image[ph + 8..ph + 16].copy_from_slice(&0u64.to_le_bytes());
+    image[ph + 16..ph + 24].copy_from_slice(&0x40_0000u64.to_le_bytes());
+    image[ph + 24..ph + 32].copy_from_slice(&0x40_0000u64.to_le_bytes());
+    image[ph + 32..ph + 40].copy_from_slice(&(size as u64).to_le_bytes());
+    image[ph + 40..ph + 48].copy_from_slice(&(size as u64).to_le_bytes());
+    image[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    image
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1555,6 +1880,96 @@ mod tests {
         symlink("readme", dir.join("link")).unwrap();
         assert!(collect_bundle(&dir).is_err());
         cleanup(&dir, &out);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_entry_roundtrips_at_busybox_size() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, out) = fixture("executable");
+        let image = test_static_elf(165_664);
+        let start = dir.join("bin/start");
+        fs::write(&start, &image).unwrap();
+        let mut permissions = fs::metadata(&start).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&start, permissions).unwrap();
+
+        let bundle = collect_bundle(&dir).unwrap();
+        let record = bundle
+            .records
+            .iter()
+            .find(|record| record.path == "bin/start")
+            .unwrap();
+        assert_eq!(record.mode, MODE_EXEC);
+        assert_eq!(record.data.len(), 165_664);
+        let bytes = encode_bundle(&bundle).unwrap();
+        fs::write(&out, &bytes).unwrap();
+        let decoded = decode_bundle(&out).unwrap();
+        assert_eq!(decoded, bundle);
+        cleanup(&dir, &out);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_mode_requires_a_valid_static_elf() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(validate_record_data("bin/tool", MODE_EXEC, b"#!/bin/sh\n").is_err());
+        assert!(validate_record_data("bin/tool", MODE_EXEC, &test_static_elf(165_664)).is_ok());
+        assert!(validate_record_data("dir", MODE_DIR, b"x").is_err());
+        assert!(validate_record_data("file", MODE_FILE, b"any bytes").is_ok());
+
+        let (dir, out) = fixture("bad-exec");
+        let start = dir.join("bin/start");
+        fs::write(&start, b"#!/bin/sh\necho not-elf\n").unwrap();
+        let mut permissions = fs::metadata(&start).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&start, permissions).unwrap();
+        assert!(collect_bundle(&dir).is_err());
+        cleanup(&dir, &out);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn export_directory_handle_survives_path_swap_without_escaping() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("bound-handle");
+        let actual = dir.join("dest");
+        let moved = dir.join("moved");
+        let outside = dir.join("outside");
+        fs::create_dir(&actual).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let handle = DirHandle::open(&actual, "export destination").unwrap();
+        fs::rename(&actual, &moved).unwrap();
+        symlink(&outside, &actual).unwrap();
+
+        handle.create_file(OsStr::new("safe"), b"inside", false).unwrap();
+        handle.create_child(OsStr::new("sub"), "export subdirectory").unwrap();
+        assert_eq!(fs::read(moved.join("safe")).unwrap(), b"inside");
+        assert!(moved.join("sub").is_dir());
+        assert!(!outside.join("safe").exists());
+        assert!(!outside.join("sub").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bound_file_creation_refuses_symlinks_and_existing_entries() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("bound-file");
+        let target = dir.join("target");
+        fs::write(&target, b"original").unwrap();
+        let dest = dir.join("dest");
+        fs::create_dir(&dest).unwrap();
+        let handle = DirHandle::open(&dest, "export destination").unwrap();
+        symlink(&target, dest.join("link")).unwrap();
+        assert!(handle.create_file(OsStr::new("link"), b"new", false).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        fs::write(dest.join("existing"), b"old").unwrap();
+        assert!(handle.create_file(OsStr::new("existing"), b"new", false).is_err());
+        assert_eq!(fs::read(dest.join("existing")).unwrap(), b"old");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1724,6 +2139,80 @@ mod store_tests {
         assert!(ensure_store(&store).is_err());
         assert!(store_gc(&store).is_err());
         assert_eq!(fs::read(&outside_link).unwrap(), b"linked object");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn store_export_restores_executable_mode_at_busybox_size() {
+        let root = td("exec-export");
+        let store = root.join("store");
+        store_init(&store).unwrap();
+        let image = test_static_elf(165_664);
+        let record = Record {
+            path: "bin/busybox".into(),
+            mode: MODE_EXEC,
+            hash: sha256(&image),
+            data: image.clone(),
+        };
+        let mut manifest = Manifest {
+            name: "demo".into(),
+            version: "1".into(),
+            abi: "xero-1".into(),
+            entry: "bin/busybox".into(),
+            requires: vec!["console.read".into()],
+            hash: [0; 32],
+        };
+        manifest.hash = root_hash(std::slice::from_ref(&record)).unwrap();
+        let bundle_path = root.join("executable.xpm");
+        fs::write(
+            &bundle_path,
+            encode_bundle(&Bundle {
+                manifest,
+                records: vec![record],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        store_import(&bundle_path, &store).unwrap();
+        store_activate("demo", "1", &store).unwrap();
+
+        let out = root.join("out");
+        store_export("demo", &out, &store).unwrap();
+        let exported = out.join("bin/busybox");
+        assert_eq!(fs::read(&exported).unwrap(), image);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&exported).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_export_refuses_symlinked_destinations() {
+        use std::os::unix::fs::symlink;
+        let root = td("export-symlink");
+        let store = root.join("store");
+        store_init(&store).unwrap();
+        let bundle = bundle_file(&root, "1", b"bytes");
+        store_import(&bundle, &store).unwrap();
+        store_activate("demo", "1", &store).unwrap();
+
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), b"outside data").unwrap();
+        let link = root.join("out-link");
+        symlink(&outside, &link).unwrap();
+        assert!(store_export("demo", &link, &store).is_err());
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"outside data");
+
+        let nonempty = root.join("nonempty");
+        fs::create_dir(&nonempty).unwrap();
+        symlink(&outside, nonempty.join("sneaky")).unwrap();
+        assert!(store_export("demo", &nonempty, &store).is_err());
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"outside data");
         let _ = fs::remove_dir_all(root);
     }
 

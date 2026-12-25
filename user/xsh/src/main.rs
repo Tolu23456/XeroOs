@@ -10,24 +10,33 @@
 //! echo <words...>
 //! cat <file...>
 //! run <file> [args...]
+//! linux <file> [args...]
 //! ```
 //!
-//! `run` reads a static ELF into a mapped memory object, spawns it with the
-//! shell's directory handle and the requested `argv`, waits, and reports the
-//! exit status. The script buffer is fixed, so a script cannot grow without a
-//! bound.
+//! `run` loads a native static ELF into a mapped memory object, spawns it with
+//! the shell's directory handle and the requested `argv`, waits, and reports
+//! the exit status. `linux` loads a Linux-personality executable the same way
+//! and passes the shell's directory handle as the child's root capability, so
+//! the pinned busybox (`bin/xh`) and any other Linux ELF run without gaining
+//! authority beyond the shell's subtree. The image buffer is a fixed 192 KiB
+//! (the kernel's own spawn ceiling), so a larger or empty file is refused
+//! rather than truncated. The script buffer is fixed too, so a script cannot
+//! grow without a bound.
 
 use libxero::{
     close, job_create, job_kill, map, memory_create, open, print, println, read,
-    spawn_fds_args_in, unmap, wait, write, BootInfo, MAX_ARGS,
+    spawn_elf_linux_args, spawn_fds_args_in, unmap, wait, write, BootInfo, MAX_ARGS,
 };
 
 const O_READ: u64 = 1;
 const SCRIPT_MAX: usize = 2048;
 /// The kernel refuses one file I/O larger than this.
 const IO_CHUNK: usize = 1024;
-const IMAGE_BYTES: usize = 64 * 1024;
-const IMAGE_PAGES: u64 = 16;
+/// The kernel's `MAX_IMAGE_BYTES` ceiling. The pinned busybox is 165,664
+/// bytes, so 64 KiB was not enough; 192 KiB is the largest image `SYS_SPAWN_ELF`
+/// accepts and 48 pages cover it exactly.
+const IMAGE_BYTES: usize = 192 * 1024;
+const IMAGE_PAGES: u64 = 48;
 /// A free address between the static image (`0x400000`) and the stack.
 const IMAGE_ADDR: u64 = 0x0100_0000;
 const EMPTY: &[u8] = b"";
@@ -76,6 +85,8 @@ fn dispatch(dir: u64, tokens: &[&[u8]]) -> i32 {
         cat(dir, &tokens[1..])
     } else if *command == b"run" {
         run(dir, &tokens[1..])
+    } else if *command == b"linux" {
+        linux(dir, &tokens[1..])
     } else {
         let _ = write(b"xsh: unknown command ");
         let _ = write(command);
@@ -147,6 +158,14 @@ fn cat(dir: u64, args: &[&[u8]]) -> i32 {
 }
 
 fn run(dir: u64, args: &[&[u8]]) -> i32 {
+    run_loaded(dir, args, false)
+}
+
+fn linux(dir: u64, args: &[&[u8]]) -> i32 {
+    run_loaded(dir, args, true)
+}
+
+fn run_loaded(dir: u64, args: &[&[u8]], linux: bool) -> i32 {
     if args.is_empty() {
         usage();
         return 2;
@@ -172,16 +191,31 @@ fn run(dir: u64, args: &[&[u8]]) -> i32 {
     let file = match open(dir, args[0], O_READ) {
         Ok(file) => file,
         Err(_) => {
-            let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
-            let _ = close(memory);
+            release_image(memory);
             let _ = write(b"xsh: run: open failed\n");
             return 1;
         }
     };
     let mut len = 0;
+    let mut too_large = false;
     loop {
         if len == IMAGE_BYTES {
-            break;
+            // The buffer is exactly full. A file that ends here is valid; one
+            // with another byte waiting is over the kernel's image cap and is
+            // refused instead of silently truncated.
+            let mut probe = [0u8; 1];
+            match read(file, &mut probe) {
+                Ok(0) => break,
+                Ok(_) => {
+                    too_large = true;
+                    break;
+                }
+                Err(_) => {
+                    let _ = close(file);
+                    release_image(memory);
+                    return 1;
+                }
+            }
         }
         let want = core::cmp::min(IMAGE_BYTES - len, IO_CHUNK);
         match read(file, &mut image[len..len + want]) {
@@ -189,17 +223,20 @@ fn run(dir: u64, args: &[&[u8]]) -> i32 {
             Ok(count) => len += count,
             Err(_) => {
                 let _ = close(file);
-                let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
-                let _ = close(memory);
+                release_image(memory);
                 return 1;
             }
         }
     }
     let _ = close(file);
+    if too_large {
+        release_image(memory);
+        let _ = write(b"xsh: run: image too large\n");
+        return 1;
+    }
 
     if len == 0 {
-        let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
-        let _ = close(memory);
+        release_image(memory);
         let _ = write(b"xsh: run: empty image\n");
         return 1;
     }
@@ -211,19 +248,25 @@ fn run(dir: u64, args: &[&[u8]]) -> i32 {
     let job = match job_create(b"xsh-run", u64::MAX, u64::MAX, u64::MAX) {
         Ok(job) => job,
         Err(code) => {
-            let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
-            let _ = close(memory);
+            release_image(memory);
             print!("xsh: run: job failed ({})\n", code);
             return 1;
         }
     };
 
-    let process = match spawn_fds_args_in(&image[..len], job, &[dir], args) {
+    let spawned = if linux {
+        // `dir` is the shell's only filesystem capability. The kernel installs
+        // it as the Linux child's root, so absolute paths such as `/bin/xh`
+        // resolve inside the same subtree and nowhere else.
+        spawn_elf_linux_args(&image[..len], job, dir, args)
+    } else {
+        spawn_fds_args_in(&image[..len], job, &[dir], args)
+    };
+    let process = match spawned {
         Ok(process) => process,
         Err(code) => {
             let _ = close(job);
-            let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
-            let _ = close(memory);
+            release_image(memory);
             print!("xsh: run: spawn failed ({})\n", code);
             return 1;
         }
@@ -235,8 +278,7 @@ fn run(dir: u64, args: &[&[u8]]) -> i32 {
     let _ = job_kill(job);
     let _ = close(process);
     let _ = close(job);
-    let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
-    let _ = close(memory);
+    release_image(memory);
     match status {
         Ok(code) => {
             println!("xsh: child exit {}", code);
@@ -251,6 +293,11 @@ fn run(dir: u64, args: &[&[u8]]) -> i32 {
             1
         }
     }
+}
+
+fn release_image(memory: u64) {
+    let _ = unmap(IMAGE_ADDR, IMAGE_PAGES);
+    let _ = close(memory);
 }
 
 fn run_script(dir: u64, name: &[u8]) -> i32 {
@@ -349,5 +396,5 @@ fn trim(mut line: &[u8]) -> &[u8] {
 }
 
 fn usage() {
-    let _ = write(b"xsh: usage: xsh script <file> | echo <words> | cat <file> | run <file> [args]\n");
+    let _ = write(b"xsh: usage: xsh script <file> | echo <words> | cat <file> | run <file> [args] | linux <file> [args]\n");
 }

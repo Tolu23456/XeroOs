@@ -632,7 +632,10 @@ the console control/multiport queues.
   including `.bss`. The file is capped at 192 KiB (`MAX_IMAGE_BYTES`), the
   same as the flat spawn path — raised for the 165,664-byte pinned busybox;
   the 64-page mapping ceiling is unchanged and busybox maps 43 pages. File ranges must be inside the image, page-congruent,
-  and `p_filesz <= p_memsz`; segment page ranges must not overlap.
+  and `p_filesz <= p_memsz`; segment page ranges must not overlap. A
+  segment's page range must start at or above `MMAP_FLOOR`, end at or below
+  `USER_TOP`, and stay out of both the native stack and the 16-page Linux
+  stack region.
 - **Rights:** each segment is mapped with exactly its header rights. x86 has no
   per-page read bit, so `PF_R` is required; `PF_W` selects a writable mapping;
   a segment without `PF_X` is mapped `NX`. A `PF_W | PF_X` segment is refused
@@ -773,13 +776,18 @@ the console control/multiport queues.
 - **Library:** `BootInfo`, `ArgBlock`, `spawn_elf_args`, `spawn_fds_args`, and
   `exec_args`. The no-argument wrappers call the same paths with an empty list.
 - **Shell:** `user/xsh` runs a script file because there is no ring-3 console
-  input. Built-ins are `echo`, `cat`, and `run`; `run` maps a granted
-  `MemoryObject`, reads a static ELF in 1 KiB chunks (the kernel's
-  `MAX_FILE_IO`), spawns it with the directory handle and `argv`, waits, and
-  reports the status. Domain 20's `shellprobe` passes `["xsh", "script",
-  "boot.sh"]`, the script executes `echo`, `cat hello`, and `run child alpha
-  beta`, and the child prints `xsh-child: argc=3 argv: child alpha beta`.
-  Monitor line: `shell  : ok (argv, exec child)`.
+  input. Built-ins are `echo`, `cat`, `run`, and `linux`; `run` and `linux`
+  share one loader that maps a fixed 192 KiB / 48-page image range, reads a
+  static ELF through the kernel's `MAX_IMAGE_BYTES` ceiling with a one-byte
+  overflow probe, spawns it with the shell directory handle and `argv`, waits,
+  and reports the status. `run` keeps native spawn semantics; `linux` spawns
+  with `PERSONALITY_LINUX | PERSONALITY_LINUX_ROOT` and passes the shell's
+  directory handle in `r9` as the child's Linux root. Domain 20's `shellprobe`
+  passes `["xsh", "script", "boot.sh"]`; the script executes `echo`, `cat
+  hello`, `run child alpha beta`, and `linux bin/xh bb.sh`, so the native child
+  prints `xsh-child: argc=3 argv: child alpha beta` and busybox prints
+  `xero: shell busybox ok` and `xero: shell busybox cat ok`. Monitor line:
+  `shell  : ok (argv, exec child)`.
 - **Still absent:** `SYS_FORK`, an environment, quoting/pipes/redirection, and
   interactive input. Arguments carry data, not authority; `spawn_fds` remains
   the only way to give a child a handle.
@@ -790,7 +798,11 @@ the console control/multiport queues.
   and `SYS_EXEC` (41) marks the domain; `SYS_PERSONALITY` (43) reads it back
   and has no set operation. A fresh image starts with `r8` zero, so the bit is
   only ever set by a caller that asks for it. The personality is a `u8` on the
-  domain, inherited by `fork` and kept by `exec`.
+  domain, inherited by `fork` and kept by `exec`. `PERSONALITY_LINUX_ROOT`
+  (bit 62) on `SYS_SPAWN_ELF` names a caller-held `LOOKUP` directory handle in
+  `r9` that is installed as the Linux child's root; it is rejected with
+  `EINVAL` without bit 63 or for a non-directory handle, and `SYS_EXEC` masks
+  bit 62 off because exec keeps the installed root.
 - **One trap:** the syscall entry checks ring 3 and the personality, then calls
   `linux::dispatch` instead of the native dispatch. Because the check precedes
   the read of `rax`, the two number spaces cannot collide: a Linux program
@@ -804,7 +816,10 @@ the console control/multiport queues.
   `/dev/null`, a `Cap` on an open file or directory, or one end of a pipe;
   `root` is the directory absolute paths resolve against and survives `exec`
   except for close-on-exec slots. An fd grants no authority the domain did not
-  already hold, and the last close drops the capability with it.
+  already hold, and the last close drops the capability with it. `xsh`'s
+  `linux` built-in binds the child's root to the shell's own directory
+  capability, so `/bin/xh` and its sibling redirectors resolve inside that
+  seeded subtree only.
 - **Initial stack:** `kernel/src/linux/start.rs` writes `argc`, `argv`, `envp`,
   and the auxiliary vector at a 16-byte-aligned `rsp`, one stack page at a
   time, with `AT_PAGESZ`, `AT_PHDR`, `AT_PHNUM`, `AT_RANDOM`, and `AT_ENTRY`
@@ -819,7 +834,9 @@ the console control/multiport queues.
   bounded 4 KiB ring whose EOF and `EPIPE` follow the live end counts.
   `/dev/null` and `/dev/tty` are matched as exact absolute paths after the
   root capability is asked and before ordinary resolution, so a domain with no
-  filesystem authority finds no devices either.
+  filesystem authority finds no devices either. `st_ino` reports a stable
+  monotonic node identity or a proxy-tagged authority identity, never a heap
+  pointer; console, null, and pipe ends use fixed synthetic inode values.
 - **Processes:** `fork`, `vfork`, and `clone` inherit the personality, the
   descriptor table, and the root; `execve` replaces the image in place and
   drains close-on-exec slots; `wait4` reports status or signal death; `kill`
@@ -833,11 +850,16 @@ the console control/multiport queues.
   512 KiB; ring-3 creations stay on the job's 64 KiB share. `writev`/`readv`
   gather and scatter iovec segments (musl stdio flushes through `writev(2)`).
 - **Signals and TLS:** `arch_prctl` records a per-thread FS base the scheduler
-  installs on every switch, `fork` carries into the child, and `execve` clears.
-  `rt_sigaction` takes the 32-byte Linux struct with `SA_RESTORER`,
-  `rt_sigreturn` restores the interrupted context, and `rt_sigprocmask` takes
-  an 8-byte set in `r10`, strips `SIGKILL`/`SIGSTOP`, and writes the old mask
-  back before applying the new one. Delivery is at the return-to-user boundary.
+  installs on every switch, `fork` carries into the child, and `execve` clears;
+  `ARCH_SET_FS` rejects a base at or above `USER_TOP` or unmapped in the calling
+  domain with `EPERM`. `rt_sigaction` takes the 32-byte Linux struct with
+  `SA_RESTORER` and stores `sa_mask` alongside the action (with
+  `SIGKILL`/`SIGSTOP` stripped), returning it on readback; delivery applies
+  that mask while the handler runs, and `rt_sigreturn` restores the context,
+  including on a `fork`ed child. `exec` clears every general-purpose register
+  in the replacement frame. `rt_sigprocmask` takes an 8-byte set in `r10`,
+  strips `SIGKILL`/`SIGSTOP`, and writes the old mask back before applying the
+  new one. Delivery is at the return-to-user boundary.
 - **Startup calls:** `getuid`/`getgid`/`geteuid`/`getegid` return `0`;
   `getppid` reports a weak parent or `0`; `set_tid_address` returns the tid and
   stores nothing; `set_robust_list` returns `0`; `rseq` returns `-ENOSYS`;
@@ -850,7 +872,9 @@ the console control/multiport queues.
   bits, and issuing `invlpg` per page. A hole refuses the whole run. The TLB
   shootdown happens outside the lock. `W^X` is enforced as in `mmap`; `PROT_NONE`
   degrades to read-only plus no-execute because x86 has no read-disable bit
-  below supervisor level.
+  below supervisor level. `mmap`, `munmap`, `brk`, and `mprotect` check lengths
+  and address spans with overflow-safe arithmetic before rounding or walking,
+  and `MAP_FIXED_NOREPLACE` refuses an occupied range with `EEXIST`.
 - **Proof:** `user/linuxprobe.S`, spawned by a native supervisor with
   `PERSONALITY_LINUX`, runs 47 stages (fail codes 1–79) covering the stack,
   number space, descriptors, files, pipes, processes, signals, TLS, the
@@ -858,6 +882,22 @@ the console control/multiport queues.
   console output), and `writev`/`readv`; it prints `linux-abi: misc ok (...)`
   and `linux-abi: busybox ok (...)`, and `make test` requires every marker on
   every boot.
+
+## Host package tooling (xpm)
+
+`tools/xpm` packs immutable native bundles (`xero-1`) and manages the host
+store. Record mode 3 marks an executable static ELF64 x86-64 image; packing
+validates the kernel loader's bounds (192 KiB, 16 program headers, 8 load
+segments, 64 mapped pages, W^X, address floor, stack non-overlap), and export
+restores `0755`. Mode 1 (regular file) and mode 2 (directory) remain
+compatible in format version 1. On Linux, packing walks opened directory
+handles and checks regular-file type, hard-link count, and executable
+classification on the opened descriptor, and export writes through directory
+handles created from the bound destination with
+`O_DIRECTORY | O_NOFOLLOW` and files with `O_CREAT | O_EXCL | O_NOFOLLOW`, so a
+symlink swap cannot redirect an exported record. The pinned 165,664-byte
+busybox packs, verifies, imports, activates, exports, and store-verifies as a
+mode 3 record byte for byte.
 
 ## Jobs, budgets, and kill (ADR-0038)
 

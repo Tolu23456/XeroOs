@@ -48,7 +48,7 @@ and records in strictly ascending bytewise UTF-8 path order. Each record is:
 ```text
 path length (u32)
 path bytes (UTF-8, slash-separated relative path)
-mode (u8: 1 regular file, 2 directory)
+mode (u8: 1 regular file, 2 directory, 3 executable)
 data length (u64)
 data bytes
 SHA-256(data) (32 bytes)
@@ -59,6 +59,23 @@ string. `xero.pkg` is metadata, not a record; its canonical copy is in the
 bundle manifest. The root hash is SHA-256 of the concatenation of the canonical
 record encodings, including each record's stored data hash. The manifest's
 `hash` is this root hash.
+
+Mode 3 marks an executable regular file. On Unix hosts `xpm pack` classifies a
+regular file as executable when any execute permission bit is set, and requires
+its contents to be a static x86-64 ELF image the xero loader accepts: at most
+192 KiB, ELF64 little-endian System V, `ET_EXEC`, `EM_X86_64`, bounded program
+headers, load segments and mapped pages (at most 64), readable non-W^X
+segments, page-congruent file offsets, addresses at or above `MMAP_FLOOR`, and
+no overlap with the native or 16-page Linux stack region. A non-ELF script with
+the execute bit set is rejected rather than silently losing its executable
+meaning. Mode 1 and 2 records keep their previous format and semantics, so
+existing version-1 bundles still inspect, verify, import, and export; the
+bundle format version remains 1. `xpm store export` recreates mode 3 files with
+permission `0755` and other files with `0644` (subject to the host umask being
+overridden by an explicit descriptor `fchmod`). The pinned 165,664-byte
+busybox packs as one mode 3 record and round-trips through inspect, verify,
+store import/activate/export, and store verify byte for byte, retaining its
+executable bit.
 
 No timestamp, host path, filesystem inode, map iteration order, or other host
 metadata is serialized. Records are sorted before encoding, so packing the same
@@ -71,8 +88,10 @@ Packing and decoding reject absolute paths, `..` or `.` components, empty
 components, backslashes, NUL, empty paths, duplicate paths, symlinks, and other
 non-regular entries. The current compile-time bounds are at most 4,096 records,
 64 MiB of aggregate file data, 4 KiB per path, and 64 KiB for the manifest.
-These bounds are constants in `tools/xpm/src/main.rs` so a host build can select
-its policy without changing the on-disk format.
+Executable records additionally carry the same static-ELF bounds the kernel
+loader enforces (192 KiB file, 16 program headers, 8 load segments, 64 mapped
+pages). These bounds are constants in `tools/xpm/src/main.rs` so a host build
+can select its policy without changing the on-disk format.
 
 `xpm verify` checks each record's data hash first, then recomputes the root hash
 and compares it with the manifest. It stops at the first mismatch, prints the
@@ -134,3 +153,16 @@ same-directory temporary files, `sync_all`, and rename. `gc` validates all
 reachable imported, active, and rollback generations before removing anything
 unreachable. Names and versions are single validated path components; exports
 revalidate bundle paths and write only regular files and directories.
+
+Export is bound to an opened destination directory rather than to a checked
+pathname. On Linux the destination is opened with `O_DIRECTORY | O_NOFOLLOW`,
+each intermediate directory is created and opened from its parent's bound
+handle with the same flags, and every file is created with
+`O_CREAT | O_EXCL | O_NOFOLLOW` relative to its bound parent. A concurrent
+symlink substitution at any component therefore fails instead of redirecting a
+write outside the destination. A symlinked or non-directory destination and a
+non-empty destination are refused, and the exported file mode is set on the
+opened descriptor. On Linux, packing also binds its walk to opened directory
+handles and checks regular-file type, hard-link count, and executable
+classification from the opened descriptor rather than from a path lookup;
+other Unix hosts keep the path-based fallback.

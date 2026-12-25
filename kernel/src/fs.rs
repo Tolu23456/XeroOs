@@ -174,6 +174,9 @@ pub struct Node {
     /// caller exists and are bounded by construction, so they start `false`
     /// and skip the refund.
     charged: bool,
+    /// Stable filesystem identity reported through the Linux personality's
+    /// `st_ino`. Monotonic per node, never a kernel address.
+    ino: u64,
     kind: Kind,
 }
 
@@ -183,6 +186,20 @@ struct Name {
 }
 
 static NEXT_TMPFS_MOUNT: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate one stable node identity. The block starts well above the small
+/// synthetic inode values used for `.`/`..`, directories' getdents cursors,
+/// and the console/device descriptors, so the namespaces cannot collide.
+fn next_node_ino() -> u64 {
+    static NEXT_NODE_INO: AtomicU64 = AtomicU64::new(1 << 32);
+    NEXT_NODE_INO.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Tag proxy-derived inodes so they never collide with tmpfs node identities
+/// or the small synthetic descriptor inodes.
+fn proxy_ino(authority: &Arc<crate::fsproxy::ProxyNode>, is_dir: bool) -> u64 {
+    (1u64 << 63) | ((authority.id() & ((1u64 << 62) - 1)) << 1) | u64::from(is_dir)
+}
 
 enum Kind {
     File {
@@ -206,6 +223,7 @@ impl Node {
             quota,
             mount,
             charged: false,
+            ino: next_node_ino(),
             kind: Kind::Dir {
                 entries: SpinLock::new(Vec::new()),
             },
@@ -233,6 +251,7 @@ impl Node {
             quota,
             mount,
             charged: false,
+            ino: next_node_ino(),
             kind: Kind::File {
                 data: SpinLock::new(data.to_vec()),
                 writable,
@@ -242,6 +261,11 @@ impl Node {
 
     pub fn is_dir(&self) -> bool {
         matches!(self.kind, Kind::Dir { .. })
+    }
+
+    /// Stable filesystem identity for `stat`/`fstat`.
+    pub fn inode(&self) -> u64 {
+        self.ino
     }
 
     fn has_name(&self, name: &[u8]) -> bool {
@@ -503,6 +527,22 @@ impl Dir {
 
     pub(crate) fn authority(&self) -> Option<&Arc<ProxyNode>> {
         self.authority.as_ref()
+    }
+
+    /// Stable inode number for this directory capability.
+    pub fn inode(&self) -> u64 {
+        self.path_inode(true)
+    }
+
+    /// Stable inode for a path looked up through this directory. Tmpfs paths
+    /// report their resolved node's identity directly; a server proxy has no
+    /// local node for the remote child, so the authority id names the viewed
+    /// directory and the kind bit keeps files distinct from directories.
+    pub fn path_inode(&self, is_dir: bool) -> u64 {
+        match &self.authority {
+            Some(authority) => proxy_ino(authority, is_dir),
+            None => self.node.inode(),
+        }
     }
 
     /// Resolve a relative path inside this subtree.
@@ -820,6 +860,14 @@ impl File {
 
     pub(crate) fn authority(&self) -> Option<&Arc<ProxyNode>> {
         self.authority.as_ref()
+    }
+
+    /// Stable inode number for this open file description.
+    pub fn inode(&self) -> u64 {
+        match &self.authority {
+            Some(authority) => proxy_ino(authority, false),
+            None => self.node.inode(),
+        }
     }
 
     /// Read up to `out.len()` bytes at the current offset and advance it.

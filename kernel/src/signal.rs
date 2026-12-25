@@ -351,10 +351,13 @@ fn enter_handler(
         return false;
     }
     thread.signals.on_stack |= switched;
+    // Linux blocks the delivered signal and every bit in the action's
+    // `sa_mask` while the handler runs; `sigreturn` restores the saved mask.
+    let action_mask = thread.domain.signal_mask(signal);
     thread
         .signals
         .blocked
-        .fetch_or(1 << signal, Ordering::AcqRel);
+        .fetch_or((1 << signal) | action_mask, Ordering::AcqRel);
 
     // Enter the handler. Only `rdi` and `rsi` carry arguments; the rest is
     // zeroed so a handler cannot rely on, or leak, the faulting execution.

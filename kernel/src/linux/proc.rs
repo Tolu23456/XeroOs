@@ -105,9 +105,9 @@ fn word(bytes: &[u8]) -> u64 {
 /// machinery: this translates Linux spellings into it and nothing else. The
 /// flags that machinery does not implement (`SA_SIGINFO`, `SA_NODEFER`,
 /// `SA_RESETHAND`, and the rest) are rejected rather than accepted and
-/// dropped, so a program can tell what it did not get. `sa_mask` is not
-/// stored: delivery blocks the signal it delivers and has no per-action
-/// mask.
+/// dropped, so a program can tell what it did not get. `sa_mask` is stored
+/// with the action and applied while its handler runs, so a handler can defer
+/// another signal for the duration of its own execution.
 pub fn rt_sigaction(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
     if frame.r10 != core::mem::size_of::<abi::types::SigSet>() as u64 {
         return abi::errno::fail(abi::errno::EINVAL) as u64;
@@ -128,7 +128,7 @@ pub fn rt_sigaction(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
         let handler = word(&raw[0..8]);
         let flags = word(&raw[8..16]);
         let restorer = word(&raw[16..24]);
-        // Bytes 24..32 are `sa_mask`, read only to have read them.
+        let action_mask = word(&raw[24..32]);
         const KNOWN: u64 =
             abi::signal::SA_RESTORER | abi::signal::SA_RESTART | abi::signal::SA_ONSTACK;
         if flags & !KNOWN != 0 {
@@ -137,7 +137,7 @@ pub fn rt_sigaction(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
         let stored = if handler == abi::signal::SIG_IGN {
             domain.set_signal_ignored(signal)
         } else if handler == abi::signal::SIG_DFL {
-            domain.set_signal_action(signal, 0, 0, 0)
+            domain.set_signal_action(signal, 0, 0, 0, 0)
         } else if flags & abi::signal::SA_RESTORER == 0 {
             // This kernel has no vdso trampoline: without the restorer the
             // handler could not return, so the request is refused.
@@ -148,7 +148,7 @@ pub fn rt_sigaction(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
             } else {
                 0
             };
-            domain.set_signal_action(signal, handler, restorer, kernel_flags)
+            domain.set_signal_action(signal, handler, restorer, kernel_flags, action_mask)
         };
         if let Err(code) = stored {
             return abi::errno::fail(super::errno(code)) as u64;
@@ -174,6 +174,7 @@ pub fn rt_sigaction(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
         raw[0..8].copy_from_slice(&handler.to_le_bytes());
         raw[8..16].copy_from_slice(&flags.to_le_bytes());
         raw[16..24].copy_from_slice(&restorer.to_le_bytes());
+        raw[24..32].copy_from_slice(&domain.signal_mask(signal).to_le_bytes());
         if let Err(code) = crate::user::copy_to_user(frame.rdx as usize, &raw) {
             return abi::errno::fail(super::errno(code)) as u64;
         }
@@ -201,10 +202,22 @@ pub fn rt_sigreturn(frame: &mut InterruptFrame, _domain: &Domain) -> u64 {
 /// state, so a program gains nothing but its own addressing mode; the
 /// scheduler reinstalls the recorded value on every switch, which is what
 /// makes it survive preemption and migration to another CPU.
-pub fn arch_prctl(frame: &mut InterruptFrame, _domain: &Domain) -> u64 {
+pub fn arch_prctl(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
     match frame.rdi {
         abi::syscall::ARCH_SET_FS => {
-            if frame.rsi >= crate::user::USER_TOP as u64 {
+            // The base must name the calling domain's own user memory. Linux
+            // otherwise lets a thread point `%fs` anywhere below the task
+            // limit and faults only on use; validating the page here turns a
+            // silent out-of-domain pointer into the same `EPERM` the top-of-
+            // range check reports, while still accepting any offset inside a
+            // mapped page (musl and the probe both point at a TLS slot, not a
+            // page boundary).
+            if frame.rsi >= crate::user::USER_TOP as u64
+                || (frame.rsi != 0
+                    && domain
+                        .translate(frame.rsi as usize)
+                        .is_none())
+            {
                 return abi::errno::fail(abi::errno::EPERM) as u64;
             }
             thread::set_fs_base(frame.rsi);
@@ -750,13 +763,26 @@ fn prepare(frame: &mut InterruptFrame, domain: &Domain) -> LResult<()> {
         domain.accounting_balanced(),
     );
 
-    // Resume ring 3 at the new entry on the stack the loader laid out. Exec
-    // does not return to the old image, but the general registers are not
-    // reset: Linux writes only `rip`, `rsp`, and the selectors on the way in,
-    // the values left behind belong to this same process at the same
-    // privilege, and a program that hands its replacement a descriptor in a
-    // register would otherwise lose it to a zero.
+    // Resume ring 3 at the new entry on the stack the loader laid out. The
+    // replacement image starts with no general registers inherited from the
+    // old image: Linux clears every GPR on exec, and leaving old values behind
+    // would let a new program read state its predecessor left in registers.
     frame.rip = entry as u64;
+    frame.rax = 0;
+    frame.rbx = 0;
+    frame.rcx = 0;
+    frame.rdx = 0;
+    frame.rbp = 0;
+    frame.rdi = 0;
+    frame.rsi = 0;
+    frame.r8 = 0;
+    frame.r9 = 0;
+    frame.r10 = 0;
+    frame.r11 = 0;
+    frame.r12 = 0;
+    frame.r13 = 0;
+    frame.r14 = 0;
+    frame.r15 = 0;
     // SAFETY: a ring-3 frame extends past `rflags` with the saved RSP and SS,
     // both of which are inside the stub's frame; the new stack is mapped.
     unsafe {

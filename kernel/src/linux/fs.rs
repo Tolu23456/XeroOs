@@ -350,6 +350,11 @@ fn write_at(domain: &Domain, fd: u64, ptr: usize, len: usize) -> LResult<u64> {
                             break;
                         }
                     }
+                    // A pipe write that made progress reports the partial
+                    // count, matching Linux: `write` may return fewer bytes
+                    // than requested and the caller learns why from the next
+                    // call, not from this one. Keeping the partial count here
+                    // is intentional; the error is not dropped silently.
                     Err(errno) if done != 0 => {
                         let _ = errno;
                         break;
@@ -968,8 +973,7 @@ fn stat_fd(domain: &Domain, fd: u64) -> LResult<abi::types::Stat> {
                 Some(proxy) => lerr(crate::fsproxy::stat_file(file, proxy))?,
                 None => file.stat(),
             };
-            let ino = (Arc::as_ptr(file) as usize as u64 >> 4) | 1;
-            Ok(make_stat(&meta, MetaKind::File, ino))
+            Ok(make_stat(&meta, MetaKind::File, file.inode()))
         }
         FdObject::Dir(open) => {
             if !open.cap.allows(Rights::NONE) {
@@ -980,8 +984,7 @@ fn stat_fd(domain: &Domain, fd: u64) -> LResult<abi::types::Stat> {
                 Some(proxy) => lerr(crate::fsproxy::stat(dir, proxy, &[]))?,
                 None => lerr(dir.stat(&[]))?,
             };
-            let ino = (Arc::as_ptr(dir) as usize as u64 >> 4) | 1;
-            Ok(make_stat(&meta, MetaKind::Dir, ino))
+            Ok(make_stat(&meta, MetaKind::Dir, dir.inode()))
         }
         FdObject::PipeRead(end) => {
             let meta = FsStat {
@@ -991,7 +994,7 @@ fn stat_fd(domain: &Domain, fd: u64) -> LResult<abi::types::Stat> {
                 children: 0,
             };
             let _ = end;
-            Ok(make_stat(&meta, MetaKind::Fifo, 1))
+            Ok(make_stat(&meta, MetaKind::Fifo, 5))
         }
         FdObject::PipeWrite(end) => {
             let meta = FsStat {
@@ -1001,7 +1004,7 @@ fn stat_fd(domain: &Domain, fd: u64) -> LResult<abi::types::Stat> {
                 children: 0,
             };
             let _ = end;
-            Ok(make_stat(&meta, MetaKind::Fifo, 1))
+            Ok(make_stat(&meta, MetaKind::Fifo, 6))
         }
     }
 }
@@ -1027,8 +1030,7 @@ fn stat_path(domain: &Domain, dirfd: i64, path: &[u8], flags: u64) -> LResult<ab
                 Some(proxy) => lerr(crate::fsproxy::stat(dir, proxy, &[]))?,
                 None => lerr(dir.stat(&[]))?,
             };
-            let ino = (Arc::as_ptr(dir) as usize as u64 >> 4) | 1;
-            return Ok(make_stat(&meta, MetaKind::Dir, ino));
+            return Ok(make_stat(&meta, MetaKind::Dir, dir.inode()));
         }
         return stat_fd(domain, dirfd as u64);
     }
@@ -1044,7 +1046,7 @@ fn stat_path(domain: &Domain, dirfd: i64, path: &[u8], flags: u64) -> LResult<ab
         } else {
             MetaKind::File
         };
-        let ino = ((Arc::as_ptr(&base.dir) as usize as u64) >> 4) | 1;
+        let ino = base.dir.path_inode(matches!(kind, MetaKind::Dir));
         return Ok(make_stat(&meta, kind, ino));
     }
     let node = lerr(base.dir.resolve(path))?;
@@ -1054,8 +1056,7 @@ fn stat_path(domain: &Domain, dirfd: i64, path: &[u8], flags: u64) -> LResult<ab
     } else {
         MetaKind::File
     };
-    let ino = (Arc::as_ptr(&node) as usize as u64 >> 4) | 1;
-    Ok(make_stat(&meta, kind, ino))
+    Ok(make_stat(&meta, kind, node.inode()))
 }
 
 /// `fstat(fd, statbuf)`.

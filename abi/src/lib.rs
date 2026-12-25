@@ -18,9 +18,11 @@
 //! logic: the kernel decides what each number does, and this file records only
 //! what the number *is*.
 //!
-//! Only the subset that xero implements (or is about to implement in M11) is
-//! present. Adding a number here is a claim that the kernel or a libc needs it,
-//! not a promise of compatibility.
+//! The number table includes Linux constants even where the kernel's Linux
+//! personality does not implement or dispatch them yet; entries documented as
+//! unimplemented return `ENOSYS`, never a silent success. Adding a number here
+//! is a claim that the kernel or a libc needs the name, not a promise of
+//! compatibility.
 
 #![no_std]
 

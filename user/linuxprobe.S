@@ -58,8 +58,9 @@ _start:
     /* An image reached through `execve` recognises itself from the argv its
        parent built: the original image was started with a single argument,
        and only the replacement carries the tag. What it then owes its parent
-       it reports through registers `execve` preserved, because Linux writes
-       only `rip`, `rsp`, and the selectors on the way in. */
+       it reports through the pipe descriptor the child moved to fixed fd 9
+       before the exec, because Linux clears the general registers on the way
+       in. */
     cld
     mov rsi, [rbp + 16]             /* argv[1] */
     test rsi, rsi
@@ -68,6 +69,10 @@ _start:
     mov ecx, 11                     /* "exec-child" plus its terminator */
     repe cmpsb
     jne .Lnot_exec
+    test r12, r12                   /* the old image's registers must be gone */
+    jnz stage34
+    test r15, r15
+    jnz stage34
     mov rdi, [rbp + 8]              /* argv[0]: the path it was started from */
     xor esi, esi                    /* O_RDONLY */
     xor edx, edx
@@ -86,7 +91,7 @@ _start:
     mov eax, 39                     /* getpid */
     syscall
     mov dword ptr [rsp - 4], eax    /* below the fresh stack pointer */
-    mov edi, r14d                   /* the inherited pipe write end */
+    mov edi, 9                      /* the inherited pipe write end at fd 9 */
     lea rsi, [rsp - 4]
     mov edx, 4
     mov eax, 1                      /* write */
@@ -232,6 +237,28 @@ _start:
     mov byte ptr [rbx], 0x77
     cmp byte ptr [rbx], 0x77
     jne stage8
+
+    /* A length near the top of the address space must be refused instead of
+       wrapping the page count and mapping a tiny region. */
+    xor edi, edi
+    mov rsi, -1
+    mov edx, 3
+    mov r10d, 0x22
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    cmp rax, -12                    /* ENOMEM */
+    jne stage8
+    /* munmap with a wrapping length is refused and leaves `rbx` mapped. */
+    mov rdi, rbx
+    mov rsi, -1
+    mov eax, 11
+    syscall
+    cmp rax, -22                    /* EINVAL */
+    jne stage9
+    cmp byte ptr [rbx], 0x77
+    jne stage9
 
     mov rdi, rbx
     mov esi, 0x1000
@@ -1635,7 +1662,8 @@ scan17_done:
     jle stage33
 
     /* 34. A descriptor survives `execve`: the child's pid crosses the
-          boundary through a pipe the parent handed it before the fork. */
+          boundary through a pipe the parent handed it before the fork, moved
+          to fixed fd 9 because the exec also clears the general registers. */
     lea rdi, [rsp + 32]             /* [read, write] */
     mov eax, 22                     /* pipe */
     syscall
@@ -1684,11 +1712,18 @@ scan17_done:
     jmp .Lafter34
 
 .Lchild34:
-    mov edi, r13d                   /* the read end must not outlive the fork:
-                                       the exec'd image closes the pipe by
-                                       holding the write end alone, in `r14` */
+    mov edi, r13d                   /* the read end must not outlive the fork */
     mov eax, 3
     syscall
+    mov edi, r14d                   /* put the write end at fixed fd 9 so it
+                                       survives the exec that clears registers */
+    mov esi, 9
+    mov eax, 33                     /* dup2 */
+    syscall
+    cmp rax, 9
+    jne stage34
+    mov r12, 0xfeedface             /* must read as zero after execve */
+    mov r15, 0x12345678
     lea rdi, [rip + path_exec]
     lea rsi, [rsp + 128]
     lea rdx, [rsp + 256]
@@ -1780,6 +1815,12 @@ scan17_done:
     syscall
     cmp rax, -1
     jne stage36
+    mov rdi, 0x1002
+    mov rsi, 0x1000                    /* unmapped low address: also EPERM */
+    mov eax, 158
+    syscall
+    cmp rax, -1
+    jne stage36
 
 .Lstage37:
     /* 37. `rt_sigaction` installs a handler with its restorer; `kill`
@@ -1793,7 +1834,7 @@ scan17_done:
     mov qword ptr [rsp + 168], 0x04000000 /* SA_RESTORER */
     lea rax, [rip + .Lsig_restorer]
     mov qword ptr [rsp + 176], rax        /* sa_restorer */
-    mov qword ptr [rsp + 184], 0          /* sa_mask */
+    mov qword ptr [rsp + 184], 0x81200    /* sa_mask: SIGUSR2 | SIGKILL | SIGSTOP */
     mov rdi, 10                           /* SIGUSR1 */
     lea rsi, [rsp + 160]
     xor edx, edx                          /* no oldact */
@@ -1818,6 +1859,8 @@ scan17_done:
     jz stage37
     lea rax, [rip + .Lsig_restorer]
     cmp qword ptr [rsp + 208], rax
+    jne stage37
+    cmp qword ptr [rsp + 216], 0x1000     /* mask stored; KILL/STOP stripped */
     jne stage37
     /* Deliver it to ourselves. */
     mov r12, 0x1122334455667788           /* must survive the round trip */
@@ -2168,6 +2211,17 @@ scan17_done:
     mov rdx, 0x1122334455667788
     cmp rax, rdx
     jne stage41b
+    /* MAP_FIXED_NOREPLACE on an occupied range is EEXIST, never relocated. */
+    mov rdi, r15
+    mov esi, 0x1000
+    mov edx, 3
+    mov r10d, 0x100022                  /* NOREPLACE | PRIVATE | ANONYMOUS */
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    cmp rax, -17                        /* EEXIST */
+    jne stage41b
     mov rdi, r15
     mov esi, 0x1000
     mov edx, 3                          /* writable again */
@@ -2201,6 +2255,13 @@ scan17_done:
     mov eax, 10
     syscall
     cmp rax, -12                        /* ENOMEM: no hole to skip */
+    jne stage41c
+    mov rdi, r15
+    mov rsi, -1                         /* huge length refused, no wrap */
+    mov edx, 1
+    mov eax, 10
+    syscall
+    cmp rax, -12                        /* ENOMEM */
     jne stage41c
     mov rdi, r15
     mov esi, 0x1000

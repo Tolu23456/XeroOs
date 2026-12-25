@@ -6,9 +6,10 @@
  * arguments `["xsh", "script", "boot.sh"]`, waits for status 0, then prints
  * `xero: shell ok`.
  *
- * The Rust shell reads the seeded script, executes `echo`, `cat`, and `run`,
- * and the run child prints its own argc/argv marker. A failure prints
- * `xero: shell FAIL <stage>` and exits nonzero.
+ * The Rust shell reads the seeded script, executes `echo`, `cat`, `run`, and
+ * `linux`: the run child prints its own argc/argv marker, and the Linux child
+ * reaches the pinned busybox shell through `/bin/xh` and prints its own
+ * markers. A failure prints `xero: shell FAIL <stage>` and exits nonzero.
  *
  * Layout: [rsp+0] inherited handle, [rsp+16] wait status, [rsp+24] fail byte,
  * [rsp+64] argument block (count plus two pointer/length pairs).

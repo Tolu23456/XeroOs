@@ -83,6 +83,10 @@ pub mod sys {
     pub const SPAWN_ELF: u64 = 40;
     pub const EXEC: u64 = 41;
     pub const SPAWN_FDS: u64 = 42;
+    /// `SYS_SPAWN_ELF` flag word bit 63: run the image under the Linux ABI.
+    pub const PERSONALITY_LINUX: u64 = 1 << 63;
+    /// `SYS_SPAWN_ELF` flag word bit 62: `r9` is the root directory handle.
+    pub const PERSONALITY_LINUX_ROOT: u64 = 1 << 62;
     pub const IRQ_WAIT: u64 = 16;
     pub const MMIO_MAP: u64 = 19;
     pub const DMA_MAP: u64 = 20;
@@ -833,6 +837,36 @@ pub fn spawn_elf_args(image: &[u8], args: &[&[u8]]) -> Result<u64> {
     // SAFETY: `image` is a live byte slice for `len`, and `block` is live for
     // the duration of the syscall.
     result(unsafe { syscall6(sys::SPAWN_ELF, ptr, len, 0, block.address(), 0, 0) })
+}
+
+/// Load a static ELF64 executable under the Linux ABI in `job`, rooted at the
+/// directory handle `root`.
+///
+/// The child runs in a Linux-personality domain whose absolute paths resolve
+/// through `root` (a live directory handle carrying `LOOKUP`) and whose
+/// stdout/stdin/stderr are the kernel console. `args` becomes the Linux
+/// `argc`/`argv` vector; `job` of `0` charges the caller's job.
+pub fn spawn_elf_linux_args(
+    image: &[u8],
+    job: u64,
+    root: u64,
+    args: &[&[u8]],
+) -> Result<u64> {
+    let block = ArgBlock::new(args)?;
+    let (ptr, len) = ptr_len(image);
+    // SAFETY: `image` and `block` are live for the call; the kernel validates
+    // `root`, the image bytes, and every user pointer before it acts.
+    result(unsafe {
+        syscall6(
+            sys::SPAWN_ELF,
+            ptr,
+            len,
+            job,
+            block.address(),
+            sys::PERSONALITY_LINUX | sys::PERSONALITY_LINUX_ROOT,
+            root,
+        )
+    })
 }
 
 /// Load a static ELF64 executable and clone `handles` into its table.

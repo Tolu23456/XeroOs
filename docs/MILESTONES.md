@@ -22,7 +22,10 @@ promise; it is an artifact.
 **Status:** M0–M11 are complete. M11's Linux syscall personality runs the
 pinned static musl busybox from ring 3 — `xh -c`, `ls`, `cat`, piping,
 fork/exec/wait, and console stdio — proved by `user/linuxprobe.S` (the image
-cap is 192 KiB for the 165,664-byte busybox). Memory objects map zero-copy
+cap is 192 KiB for the 165,664-byte busybox). `xsh` also runs Linux ELFs such
+as `/bin/xh` through `SYS_SPAWN_ELF`'s `PERSONALITY_LINUX_ROOT` flag, and the
+host `xpm` packer/store preserves executable static ELF records and round-trips
+the pinned busybox. Memory objects map zero-copy
 into several domains, capability handles transfer over endpoints, blocked IPC has
 deadlines, and a user-space ring over a shared page carries bulk records with
 only a small notification through the kernel. A kernel `Channel` object and
@@ -561,6 +564,40 @@ without it `ls` exited 0 with its listing still in userspace. Probe stages
 43–47 prove `xh -c`, `cat`, `ls` over a pipe, an `ls | cat` pipeline, the
 listing on the console, and a direct `writev`/`readv` roundtrip, printing
 `linux-abi: busybox ok (xh -c, ls, cat, pipes, console)`.
+
+M11f makes the busybox shell available through `xsh` and packages. `xsh` adds
+a `linux <file> [args...]` built-in alongside native `run`: both share one
+loader that maps a fixed 192 KiB / 48-page image range, reads through the
+kernel's `MAX_IMAGE_BYTES` ceiling with a one-byte overflow probe, and releases
+the image and job on every refusal. `linux` spawns the child with
+`PERSONALITY_LINUX | PERSONALITY_LINUX_ROOT` and `r9` set to the shell's
+directory capability, so absolute paths such as `/bin/xh` resolve inside the
+same subtree and nowhere else. The kernel validates bit 62 only with bit 63
+(and validates the `LOOKUP` directory capability) before installing it as the
+child's Linux root; `SYS_EXEC` masks bit 62 off because exec keeps its root.
+The shell probe seeds `bin/busybox`, `bin/xh`, `bin/ls`, `bin/cat`, `bb.sh`, and
+`busybox.txt`, runs `linux bin/xh bb.sh`, and prints
+`xero: shell busybox ok` and `xero: shell busybox cat ok`.
+
+`xpm` format version 1 gains record mode 3 for executable regular files while
+keeping modes 1 and 2 unchanged. On Unix packing classifies any execute-bit
+file as mode 3 and validates it as the static ELF64 x86-64 image the kernel
+accepts (192 KiB, bounded headers/segments/pages, W^X, address floor, stack
+non-overlap); inspect prints `exec`, verify/store/export preserve it, and export
+recreates it with mode `0755`. Store export now writes through directory
+handles opened from the bound destination with `O_DIRECTORY | O_NOFOLLOW` and
+creates files with `O_CREAT | O_EXCL | O_NOFOLLOW`, removing the check-then-
+write symlink race; tests cover the 165,664-byte busybox-sized record and
+symlink swaps.
+
+The security-audit follow-up fixes the Linux boundary findings: checked
+arithmetic in `mmap`/`munmap`/`brk`/`mprotect`, `MAP_FIXED_NOREPLACE`, ELF
+image-floor and Linux-stack overlap rejection, `sa_mask` storage/blocking/
+readback with `SIGKILL`/`SIGSTOP` stripping, `arch_prctl` address validation,
+zeroed general registers on `exec`, stable monotonic/proxy-tagged `st_ino`
+values, ABI `ENOSYS` annotations, and explicit pipe partial-write semantics.
+The probe checks these from ring 3; `user/linuxprobe.S` and `user/shellprobe.S`
+markers are required by `make test`.
 
 After M12: SMP scaling, interrupt remapping, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.

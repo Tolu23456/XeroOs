@@ -201,6 +201,8 @@ pub struct Domain {
     signal_handlers: [AtomicU64; crate::signal::SIGNAL_SLOTS],
     signal_restorers: [AtomicU64; crate::signal::SIGNAL_SLOTS],
     signal_flags: [AtomicU64; crate::signal::SIGNAL_SLOTS],
+    /// Per-action blocked mask (`sa_mask`), indexed by signal number.
+    signal_masks: [AtomicU64; crate::signal::SIGNAL_SLOTS],
     focus_seq: AtomicU64,
     reclaimed: AtomicUsize,
     /// Accounting evidence from this domain's last successful `SYS_EXEC`.
@@ -265,6 +267,7 @@ impl Domain {
             signal_handlers: core::array::from_fn(|_| AtomicU64::new(0)),
             signal_restorers: core::array::from_fn(|_| AtomicU64::new(0)),
             signal_flags: core::array::from_fn(|_| AtomicU64::new(0)),
+            signal_masks: core::array::from_fn(|_| AtomicU64::new(0)),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
             exec_before: AtomicUsize::new(0),
@@ -349,6 +352,7 @@ impl Domain {
             signal_handlers: core::array::from_fn(|_| AtomicU64::new(0)),
             signal_restorers: core::array::from_fn(|_| AtomicU64::new(0)),
             signal_flags: core::array::from_fn(|_| AtomicU64::new(0)),
+            signal_masks: core::array::from_fn(|_| AtomicU64::new(0)),
             focus_seq: AtomicU64::new(1),
             reclaimed: AtomicUsize::new(0),
             exec_before: AtomicUsize::new(0),
@@ -382,6 +386,7 @@ impl Domain {
         handler: u64,
         restorer: u64,
         flags: u64,
+        mask: u64,
     ) -> Result<(), u64> {
         if !crate::signal::supported(signal) {
             return Err(crate::user::EINVAL);
@@ -393,6 +398,7 @@ impl Domain {
             self.signal_handlers[signal as usize].store(0, Ordering::Release);
             self.signal_restorers[signal as usize].store(0, Ordering::Release);
             self.signal_flags[signal as usize].store(0, Ordering::Release);
+            self.signal_masks[signal as usize].store(0, Ordering::Release);
             return Ok(());
         }
         // `1` is the conventional "ignore" action. A fault signal cannot be
@@ -403,8 +409,12 @@ impl Domain {
         if !crate::signal::valid_address(handler) || !crate::signal::valid_address(restorer) {
             return Err(crate::user::EINVAL);
         }
+        // `SIGKILL` and `SIGSTOP` cannot be blocked by a handler mask.
+        // Signal 19 is Linux `SIGSTOP`.
+        let mask = mask & !((1u64 << crate::signal::SIGKILL) | (1u64 << 19));
         self.signal_restorers[signal as usize].store(restorer, Ordering::Release);
         self.signal_flags[signal as usize].store(flags, Ordering::Release);
+        self.signal_masks[signal as usize].store(mask, Ordering::Release);
         self.signal_handlers[signal as usize].store(handler, Ordering::Release);
         Ok(())
     }
@@ -423,8 +433,14 @@ impl Domain {
         }
         self.signal_restorers[signal as usize].store(0, Ordering::Release);
         self.signal_flags[signal as usize].store(0, Ordering::Release);
+        self.signal_masks[signal as usize].store(0, Ordering::Release);
         self.signal_handlers[signal as usize].store(1, Ordering::Release);
         Ok(())
+    }
+
+    /// The `sa_mask` stored with `signal`'s installed handler.
+    pub fn signal_mask(&self, signal: u64) -> u64 {
+        self.signal_masks[signal as usize].load(Ordering::Acquire)
     }
 
     /// The installed handler for `signal`, or zero for the default action.
@@ -458,6 +474,9 @@ impl Domain {
             slot.store(0, Ordering::Release);
         }
         for slot in &self.signal_flags {
+            slot.store(0, Ordering::Release);
+        }
+        for slot in &self.signal_masks {
             slot.store(0, Ordering::Release);
         }
     }
@@ -1323,7 +1342,10 @@ impl Domain {
         if pages == 0 {
             return Ok(());
         }
-        let Some(end) = virt.checked_add(pages * 0x1000) else {
+        let Some(span) = pages.checked_mul(0x1000) else {
+            return Err(crate::cap::ENOMEM);
+        };
+        let Some(end) = virt.checked_add(span) else {
             return Err(crate::cap::ENOMEM);
         };
         if end > crate::user::USER_TOP {
@@ -1487,6 +1509,10 @@ impl Domain {
             );
             child.signal_flags[slot].store(
                 self.signal_flags[slot].load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            child.signal_masks[slot].store(
+                self.signal_masks[slot].load(Ordering::Relaxed),
                 Ordering::Relaxed,
             );
         }

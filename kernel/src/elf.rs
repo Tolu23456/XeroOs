@@ -280,7 +280,12 @@ pub fn parse(image: &[u8]) -> Result<Image, u64> {
         let end = start
             .checked_add(pages.checked_mul(0x1000).ok_or(EINVAL)?)
             .ok_or(EINVAL)?;
-        if start < 0x1000 || end > USER_TOP {
+        if start < crate::linux::layout::MMAP_FLOOR || end > USER_TOP {
+            return Err(EINVAL);
+        }
+        // Refuse the native stack and the Linux personality's wider stack at
+        // parse time, not only when a mapping later notices the overlap.
+        if start < STACK_TOP && end > crate::linux::layout::LINUX_STACK_BASE {
             return Err(EINVAL);
         }
         if start < STACK_TOP && end > STACK_BASE {

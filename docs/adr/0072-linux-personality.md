@@ -1,6 +1,6 @@
 # ADR-0072: the Linux syscall personality
 
-- **Status:** implemented (M11a–M11e; the pinned static busybox runs)
+- **Status:** implemented (M11a–M11f; the pinned static busybox runs standalone and through `xsh`)
 - **Date:** 2026-12-25
 - **Builds on:** ADR-0025, ADR-0039, ADR-0040, ADR-0041, ADR-0054, ADR-0055, ADR-0061, ADR-0063
 - **Adds:** `PERSONALITY_LINUX` on `SYS_SPAWN_ELF` (40) and `SYS_EXEC` (41), `SYS_PERSONALITY` (43), and the Linux number space under the same `syscall` entry
@@ -240,6 +240,70 @@ pinned busybox (165,664 bytes) is copied into the loader buffer at `execve`;
 the mapped-page ceiling (`MAX_IMAGE_PAGES` = 64 pages) is unchanged and
 busybox maps 43 pages.
 
+### 14. `SYS_SPAWN_ELF` can install a caller-held directory as the Linux root
+
+Bit 62 of the `SYS_SPAWN_ELF` flag word is `PERSONALITY_LINUX_ROOT`. It is
+valid only together with `PERSONALITY_LINUX` (bit 63); without the personality
+it is rejected with `EINVAL` rather than ignored. When set, `r9` is a handle
+the caller already holds with `LOOKUP`, and the object it names must be a
+directory capability. The kernel resolves that handle before copying the image,
+and installs a clone of the same capability as the child's Linux root, so
+absolute paths in the new process resolve inside that subtree and nowhere else.
+No ambient root is created and the caller's authority is not widened: the
+child receives exactly the directory subtree the caller could already name.
+When bit 62 is clear, `r9` is ignored as before; `SYS_EXEC` masks bit 62 off
+before decoding `r8`, because an existing Linux process keeps the root it was
+spawned with and only bit 63 selects the personality.
+
+`user/xsh` exposes this as its `linux <file> [args...]` built-in. Its shared
+`run` loader maps a fixed 192 KiB / 48-page image buffer, reads up to the
+kernel's `MAX_IMAGE_BYTES` ceiling, probes one byte past a full buffer so an
+over-sized file is refused instead of truncated, and releases the mapping and
+job on every failure path. Native `run` keeps its original semantics and
+spawns with the shell directory handle; `linux` uses
+`libxero::spawn_elf_linux_args` (bit 63 plus bit 62 and the shell directory
+handle in `r9`). The shell therefore runs the seeded `/bin/xh` redirector and
+the pinned busybox with only the shell's own subtree as root. The shell probe's
+seeded tree adds `bin/busybox`, `bin/xh`, `bin/ls`, `bin/cat`, `bb.sh`, and
+`busybox.txt`; its script runs `linux bin/xh bb.sh`, which prints
+`xero: shell busybox ok` and `xero: shell busybox cat ok` through busybox's
+`sh` and `cat` applets.
+
+### 15. Audit hardening in the Linux boundary
+
+The security audit found no verified ring-3 escape, but closed every
+overflow and validation gap it reached from the Linux ABI:
+
+- **Memory:** `mmap` rejects a length above the 16,384-page cap before rounding
+  so `len + 0xFFF` cannot wrap, and checks fixed-address spans with
+  `checked_add`; `MAP_FIXED_NOREPLACE` is honored and returns `EEXIST` on an
+  occupied range instead of replacing it. `munmap` and `mprotect` bound their
+  lengths and checked address spans before walking, `brk` checks both rounding
+  and its window, and `Domain::protect_region` checks its page span.
+- **ELF:** `parse` rejects any segment whose page range starts below
+  `MMAP_FLOOR`, ends above `USER_TOP`, or overlaps the 16-page Linux stack
+  region, before a child or exec detach can touch the address space.
+- **Execution and signals:** `exec` clears every general-purpose register in
+  the replacement frame, not only `rip`/`rsp`; the probe moves its pipe write
+  end to fixed fd 9 across `execve` and checks old registers are zero. The
+  action's `sa_mask` is stored alongside the handler (with `SIGKILL` and
+  `SIGSTOP` stripped), applied while the handler runs, returned by
+  `rt_sigaction` readback, copied by `fork`, and cleared with the action.
+  `arch_prctl(ARCH_SET_FS)` returns `EPERM` for a base at or above `USER_TOP`
+  or one that is not mapped in the calling domain, while still accepting an
+  in-page TLS offset.
+- **Metadata and ABI:** `st_ino` is a stable monotonic node identity (monotonic
+  high block plus node counter) or a proxy-tagged authority identity, never a
+  kernel heap pointer; console, null, and pipe ends have fixed synthetic inode
+  values 1, 3, 5, and 6. Defined-but-undispatched Linux numbers are annotated in
+  `abi` as returning `ENOSYS`, and a pipe write that transfers a partial count
+  documents that Linux-shaped partial result rather than dropping it silently.
+- **Build pin:** `kernel/build.rs` verifies the embedded busybox is exactly
+  165,664 bytes with the pinned SHA-256 before copying it into the kernel
+  image, so an environment override or stale path cannot substitute another
+  binary. Pinning the host compiler and source hashes inside
+  `tools/busybox/build.sh` remains the kilo-owned supply-chain follow-up.
+
 ## Verification
 
 `user/linuxprobe.S` is a static assembly ELF spawned by a native supervisor
@@ -248,9 +312,11 @@ child's domain rather than of the kernel's boot path. It is written in
 assembly on purpose: a libc would hide the two things being proved.
 
 Stages 1–38 (fail codes 1–47) cover the Linux initial stack and auxv, the
-number space, `brk`/`mmap`/`munmap` with W^X refusal, the descriptor table and
-filesystem syscalls, pipes, `fork`/`clone`/`execve`/`wait4`/`kill`, and
-`arch_prctl`/`rt_sigaction`/`rt_sigreturn`.
+number space, `brk`/`mmap`/`munmap` with W^X refusal and overflow probes, the
+descriptor table and filesystem syscalls, pipes, `fork`/`clone`/`execve`/
+`wait4`/`kill`, and `arch_prctl`/`rt_sigaction`/`rt_sigreturn` including the
+stored `sa_mask` readback, `SIGKILL`/`SIGSTOP` stripping, and zeroed registers
+after `execve`.
 
 Stages 39–42 (fail codes 48–63) cover this ADR's additions:
 
@@ -265,7 +331,8 @@ Stages 39–42 (fail codes 48–63) cover this ADR's additions:
   offset 0. The file is unlinked afterwards.
 - **41** — `mprotect` makes a writable page read-only with its contents
   intact and writable again; `PROT_WRITE|PROT_EXEC` is `EACCES`; an unaligned
-  start is `EINVAL`; a range with a hole is `ENOMEM`.
+  start is `EINVAL`; a range with a hole is `ENOMEM`; an overflowing length is
+  refused; and `MAP_FIXED_NOREPLACE` on an occupied page is `EEXIST`.
 - **42** — `rt_sigprocmask` returns the old mask, a `SIG_SETMASK` asking for
   `SIGKILL|SIGSTOP|SIGUSR1` keeps only `SIGUSR1`, a `kill` while that signal
   is blocked leaves the handler unentered, and unblocking delivers it at the
@@ -297,6 +364,9 @@ the errno table, the unknown-code fallback, and the personality encoding.
   symlinks. An unimplemented number is `-ENOSYS`.
 - No stopped state, so `SIGSTOP` cannot be delivered and no mask may hold it.
 - No reparenting to init: a dead parent leaves `getppid` reporting `0`.
+- No process groups: `wait4` with `pid <= 0` means "any child" and cannot
+  select a group; this is the documented reason pid 0 and negative pids
+  collapse.
 - No entropy pool: `getrandom` bytes are deterministic per boot within the
   derivation, and are not a secret from anything running on the machine.
 - `PROT_NONE` cannot revoke read. `RLIMIT_*` other than `RLIMIT_NOFILE` are

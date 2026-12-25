@@ -217,6 +217,17 @@ pub const SYS_SPAWN_FDS: u64 = 42;
 /// arguments never sets bit 63 by accident.
 pub const PERSONALITY_LINUX: u64 = 1 << 63;
 
+/// `SYS_SPAWN_ELF` flag word bit 62: install `r9` as the child's Linux root.
+///
+/// The root is a directory capability the caller already holds with `LOOKUP`;
+/// the kernel validates it and clones the same grant into the child's Linux
+/// descriptor table, so the child resolves every absolute path inside that
+/// subtree and never gains an ambient root. The bit is valid only together
+/// with [`PERSONALITY_LINUX`] on `SYS_SPAWN_ELF`; without the personality it
+/// is rejected rather than ignored. `SYS_EXEC` ignores it: an existing Linux
+/// process keeps the root it was spawned with.
+pub const PERSONALITY_LINUX_ROOT: u64 = 1 << 62;
+
 /// Largest handle list `SYS_SPAWN_FDS` accepts.
 const MAX_INHERIT: usize = 8;
 
@@ -349,7 +360,12 @@ static XSH_CHILD_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/xsh_ch
 
 /// Script the shell probe executes. `run child ...` proves that the child got
 /// three arguments through the new bootstrap ABI.
-const SHELL_SCRIPT: &[u8] = b"echo xero: shell argv ok\ncat hello\nrun child alpha beta\n";
+const SHELL_SCRIPT: &[u8] = b"echo xero: shell argv ok\ncat hello\nrun child alpha beta\nlinux bin/xh bb.sh\n";
+/// The busybox script the shell's `linux` built-in runs through the seeded
+/// `/bin/xh` redirector. It proves the pinned shell applet parsed the script
+/// under the Linux personality and the `/bin/cat` redirector reached the same
+/// busybox: `cat` prints both markers from `busybox.txt`.
+const SHELL_BUSYBOX_SCRIPT: &[u8] = b"cat busybox.txt\n";
 
 static PINGS: AtomicU64 = AtomicU64::new(0);
 static RING3_OK: AtomicBool = AtomicBool::new(false);
@@ -1884,13 +1900,42 @@ pub fn dispatch(frame: &mut InterruptFrame) {
             frame.rax = match job {
                 Err(code) => code,
                 Ok(job) => {
-                    let personality = personality_from(frame.r8);
-                    match read_image(frame.rdi as usize, len) {
-                        Ok(image) => match spawn_elf(&image, job, &args, personality) {
-                            Ok(handle) => handle,
+                    let flags = frame.r8;
+                    if flags & PERSONALITY_LINUX_ROOT != 0 && flags & PERSONALITY_LINUX == 0 {
+                        EINVAL
+                    } else {
+                        let root = if flags & PERSONALITY_LINUX_ROOT != 0 {
+                            match current_domain().cap(frame.r9, Rights::LOOKUP) {
+                                Ok(cap) => {
+                                    if cap.object.dir().is_some() {
+                                        Ok(Some(cap))
+                                    } else {
+                                        Err(EINVAL)
+                                    }
+                                }
+                                Err(code) => Err(code),
+                            }
+                        } else {
+                            Ok(None)
+                        };
+                        match root {
                             Err(code) => code,
-                        },
-                        Err(code) => code,
+                            Ok(root) => match read_image(frame.rdi as usize, len) {
+                                Ok(image) => {
+                                    let personality = personality_from(flags);
+                                    let spawned = if personality == crate::linux::Personality::Linux {
+                                        spawn_elf_linux(&image, job, &args, root)
+                                    } else {
+                                        spawn_elf(&image, job, &args, personality)
+                                    };
+                                    match spawned {
+                                        Ok(handle) => handle,
+                                        Err(code) => code,
+                                    }
+                                }
+                                Err(code) => code,
+                            },
+                        }
                     }
                 }
             };
@@ -1981,6 +2026,7 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                             frame.rdx,
                             frame.r10,
                             frame.r8,
+                            0,
                         ) {
                             Ok(()) => 0,
                             Err(code) => code,
@@ -2054,7 +2100,11 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 }
             };
 
-            let personality = personality_from(frame.r8);
+            // `SYS_SPAWN_ELF`'s root bit (62) is a spawn option, not a
+            // disposition: exec inherits the domain's installed root and only
+            // bit 63 selects the personality. Ignoring bit 62 keeps callers
+            // that put ordinary values in `r8` backward compatible.
+            let personality = personality_from(frame.r8 & !PERSONALITY_LINUX_ROOT);
 
             let domain = current_domain();
             let before = domain.charged();
@@ -4993,6 +5043,27 @@ pub extern "C" fn shell(_arg: usize) -> ! {
     let (base, _tmp) = crate::fs::seed();
     base.add_file(b"boot.sh", SHELL_SCRIPT, false);
     base.add_file(b"child", XSH_CHILD_IMAGE, false);
+    base.add_file(b"bb.sh", SHELL_BUSYBOX_SCRIPT, false);
+    base.add_file(
+        b"busybox.txt",
+        b"xero: shell busybox ok\nxero: shell busybox cat ok\n",
+        false,
+    );
+    // `xsh linux bin/xh bb.sh` opens `bin/xh` from the shell's directory and
+    // passes that directory as the Linux child's root capability. The child's
+    // `/bin/xh` redirector therefore finds `/bin/busybox`, and the shell's
+    // `/bin/cat` lookup finds the sibling redirector, all inside this subtree.
+    // Busybox and its redirectors are fixed kernel content too large for the
+    // shell job's share, so they charge the separate seed ceiling and stay
+    // read-only.
+    let bin = base.add_dir(b"bin");
+    let seed_quota = Arc::new(crate::job::FsQuota::with_ceiling(
+        crate::job::MAX_SEED_FS_BYTES,
+    ));
+    bin.add_file_seeded(b"busybox", BUSYBOX_ELF, seed_quota.clone());
+    bin.add_file_seeded(b"xh", XHSTUB_ELF, seed_quota.clone());
+    bin.add_file_seeded(b"ls", BBSTUB_ELF, seed_quota.clone());
+    bin.add_file_seeded(b"cat", BBSTUB_ELF, seed_quota);
 
     let domain = current_domain();
     let base = crate::fs::Dir::new(base).expect("shell: base directory");
