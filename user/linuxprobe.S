@@ -31,13 +31,20 @@
  *   5. The calls a static libc makes before `main` are implemented and behave:
  *      the identity and resource queries, `/dev/null` and `/dev/tty`,
  *      `pread64` reading at an offset without moving the position,
+ *      `readv`/`writev` gathering and scattering segments over a pipe,
  *      `mprotect` changing what a page is really mapped with — including the
  *      `W^X` refusal `mmap` makes — and `rt_sigprocmask`, where a signal
  *      blocked across a `kill` stays pending and is delivered at the boundary
  *      that unblocks it.
+ *   6. A real static musl binary runs: the pinned busybox is exec'd through
+ *      `/bin/sh` as `sh -c`, which PATH-searches and execs `ls` and `cat`
+ *      through the redirector ELFs, pipes one listing into `cat`, and writes
+ *      one script straight to the console. The probe reads the piped output
+ *      back and compares it byte for byte, so the marker means the applets
+ *      ran and printed, not merely that the shell exited.
  *
- * On failure the probe exits with the stage number; the supervisor prints it.
- * On success it prints three markers and exits 0.
+ * On failure the probe exits with the stage's fail code; the supervisor
+ * prints it. On success it prints six markers and exits 0.
  */
 
 .intel_syntax noprefix
@@ -2266,6 +2273,445 @@ scan17_done:
     cmp qword ptr [rip + sig_hits], 10  /* delivered at the boundary */
     jne stage42c
 
+.Lstage43:
+    /* 43. The pinned busybox runs as a real process. `sh -c` reaches the
+           shell through the redirector, the shell execs `cat` the same
+           way, and the output returns through a pipe the probe reads
+           after `wait4`. The content is compared byte for byte, so a
+           shell that ran but printed nothing still fails. */
+    lea rax, [rip + path_sh]
+    mov qword ptr [rsp + 0], rax
+    lea rax, [rip + arg_dash_c]
+    mov qword ptr [rsp + 8], rax
+    lea rax, [rip + script_cat]
+    mov qword ptr [rsp + 16], rax
+    mov qword ptr [rsp + 24], 0         /* argv = {sh, -c, script, NULL} */
+    mov qword ptr [rsp + 32], 0         /* envp = {NULL}: ash supplies PATH */
+    lea rdi, [rsp + 40]
+    mov eax, 22                         /* pipe */
+    syscall
+    test rax, rax
+    jnz stage43
+    mov r13d, dword ptr [rsp + 40]      /* the read end */
+    mov r14d, dword ptr [rsp + 44]      /* the write end */
+    mov eax, 57                         /* fork */
+    syscall
+    test rax, rax
+    js stage43
+    jz .Lchild43
+    mov r12, rax
+    mov edi, r14d                       /* the parent reads alone: the write
+                                           end dies with the child */
+    mov eax, 3                          /* close */
+    syscall
+    test rax, rax
+    jnz stage43
+    mov rdi, r12
+    lea rsi, [rsp + 48]                 /* status */
+    xor edx, edx                        /* no options */
+    xor r10, r10                        /* no rusage */
+    xor r8, r8
+    mov eax, 61                         /* wait4 */
+    syscall
+    cmp rax, r12
+    jne stage43
+    cmp dword ptr [rsp + 48], 0         /* `sh -c ...` exited successfully */
+    jne stage43
+    xor r15, r15
+.Lread43:
+    mov edi, r13d
+    lea rsi, [rsp + 64]
+    add rsi, r15
+    mov edx, 256
+    sub rdx, r15
+    jz .Lcheck43
+    xor eax, eax                        /* read */
+    syscall
+    test rax, rax
+    js stage43
+    jz .Lcheck43                        /* EOF: every write end is gone */
+    add r15, rax
+    jmp .Lread43
+.Lcheck43:
+    cmp r15, 11
+    jne .Ldump43
+    lea rdi, [rsp + 64]
+    lea rsi, [rip + exp_cat]
+    mov ecx, 11
+    repe cmpsb
+    jne .Ldump43
+    jmp .Lafter43
+.Ldump43:
+    /* Whatever came back goes to the console, so a mismatch shows up as
+       a diff in the boot log instead of a bare exit code. */
+    mov edi, 1
+    lea rsi, [rsp + 64]
+    mov rdx, r15
+    mov eax, 1
+    syscall
+    jmp stage43b
+.Lchild43:
+    mov edi, r13d                       /* the child reads nothing */
+    mov eax, 3                          /* close */
+    syscall
+    mov edi, r14d
+    mov esi, 1                          /* stdout becomes the pipe */
+    mov eax, 33                         /* dup2 */
+    syscall
+    test rax, rax
+    js stage43
+    mov edi, r14d                       /* the original end would hold EOF open */
+    mov eax, 3                          /* close */
+    syscall
+    lea rdi, [rip + path_sh]
+    lea rsi, [rsp + 0]
+    lea rdx, [rsp + 32]
+    mov eax, 59                         /* execve */
+    syscall
+    jmp stage43                         /* execve returned: nothing ran */
+.Lafter43:
+
+.Lstage44:
+    /* 44. The same chain for `ls`: the shell's PATH search execs the
+           redirector under the name it found, busybox dispatches on that
+           name, and the listing comes back newline-terminated. The applet
+           prints through musl stdio, so on a pipe the bytes only leave at
+           exit, through `writev` — this stage covers that flush as well as
+           the directory read. The directory read is replicated first, the
+           sequence musl's opendir/readdir issues — an anonymous mapping
+           for the 2048-byte buffer, the open with O_CLOEXEC — so a failure
+           to read /bin is reported by its own code instead of looking like
+           a shell or pipe problem. */
+    xor edi, edi
+    mov esi, 0x1000
+    mov edx, 3                         /* PROT_READ|PROT_WRITE */
+    mov r10, 0x22                      /* MAP_PRIVATE|MAP_ANONYMOUS */
+    mov r8, -1
+    xor r9, r9
+    mov eax, 9                         /* mmap */
+    syscall
+    cmp rax, -4096
+    ja stage44c
+    mov r15, rax                       /* where musl's heap buffer would be */
+    lea rdi, [rip + path_bin]
+    mov esi, 0x90000                   /* O_RDONLY|O_DIRECTORY|O_CLOEXEC */
+    xor edx, edx
+    mov eax, 2                         /* open */
+    syscall
+    test rax, rax
+    js stage44d
+    mov r12, rax
+    mov rdi, r12
+    mov rsi, r15
+    mov edx, 2048
+    mov eax, 217                       /* getdents64 */
+    syscall
+    test rax, rax
+    jns .Lpre44
+    /* The raw return goes to the console first: as two's complement it
+       names the errno the kernel answered with. */
+    mov qword ptr [rsp + 96], rax
+    mov edi, 1
+    lea rsi, [rsp + 96]
+    mov edx, 8
+    mov eax, 1
+    syscall
+    jmp stage44e
+.Lpre44:
+    jz stage44f                        /* no entries at all */
+    cmp rax, 152                       /* . .. busybox sh ls cat, seeded order */
+    jne stage44g
+    mov rdi, r12
+    mov eax, 3                         /* close */
+    syscall
+    mov rdi, r15
+    mov esi, 0x1000
+    mov eax, 11                        /* munmap */
+    syscall
+    lea rax, [rip + path_sh]
+    mov qword ptr [rsp + 0], rax
+    lea rax, [rip + arg_dash_c]
+    mov qword ptr [rsp + 8], rax
+    lea rax, [rip + script_ls]
+    mov qword ptr [rsp + 16], rax
+    mov qword ptr [rsp + 24], 0
+    mov qword ptr [rsp + 32], 0
+    lea rdi, [rsp + 40]
+    mov eax, 22                         /* pipe */
+    syscall
+    test rax, rax
+    jnz stage44
+    mov r13d, dword ptr [rsp + 40]
+    mov r14d, dword ptr [rsp + 44]
+    mov eax, 57                         /* fork */
+    syscall
+    test rax, rax
+    js stage44
+    jz .Lchild44
+    mov r12, rax
+    mov edi, r14d
+    mov eax, 3                          /* close */
+    syscall
+    test rax, rax
+    jnz stage44
+    mov rdi, r12
+    lea rsi, [rsp + 48]
+    xor edx, edx
+    xor r10, r10
+    xor r8, r8
+    mov eax, 61                         /* wait4 */
+    syscall
+    cmp rax, r12
+    jne stage44
+    cmp dword ptr [rsp + 48], 0
+    jne stage44
+    xor r15, r15
+.Lread44:
+    mov edi, r13d
+    lea rsi, [rsp + 64]
+    add rsi, r15
+    mov edx, 256
+    sub rdx, r15
+    jz .Lcheck44
+    xor eax, eax                        /* read */
+    syscall
+    test rax, rax
+    js stage44
+    jz .Lcheck44
+    add r15, rax
+    jmp .Lread44
+.Lcheck44:
+    cmp r15, 18
+    jne .Ldump44
+    lea rdi, [rsp + 64]
+    lea rsi, [rip + exp_ls]
+    mov ecx, 18
+    repe cmpsb
+    jne .Ldump44
+    jmp .Lafter44
+.Ldump44:
+    mov edi, 1
+    lea rsi, [rsp + 64]
+    mov rdx, r15
+    mov eax, 1
+    syscall
+    jmp stage44b
+.Lchild44:
+    mov edi, r13d
+    mov eax, 3                          /* close */
+    syscall
+    mov edi, r14d
+    mov esi, 1
+    mov eax, 33                         /* dup2 */
+    syscall
+    test rax, rax
+    js stage44
+    mov edi, r14d
+    mov eax, 3                          /* close */
+    syscall
+    lea rdi, [rip + path_sh]
+    lea rsi, [rsp + 0]
+    lea rdx, [rsp + 32]
+    mov eax, 59                         /* execve */
+    syscall
+    jmp stage44
+.Lafter44:
+
+.Lstage45:
+    /* 45. A pipeline through the same chain: `ls /bin | cat` makes the
+           shell fork twice more, wire its own pipe, and wait on both
+           sides before the outer `wait4` sees the status. The output
+           must be the same bytes as the unpiped listing. */
+    lea rax, [rip + path_sh]
+    mov qword ptr [rsp + 0], rax
+    lea rax, [rip + arg_dash_c]
+    mov qword ptr [rsp + 8], rax
+    lea rax, [rip + script_pipe]
+    mov qword ptr [rsp + 16], rax
+    mov qword ptr [rsp + 24], 0
+    mov qword ptr [rsp + 32], 0
+    lea rdi, [rsp + 40]
+    mov eax, 22                         /* pipe */
+    syscall
+    test rax, rax
+    jnz stage45
+    mov r13d, dword ptr [rsp + 40]
+    mov r14d, dword ptr [rsp + 44]
+    mov eax, 57                         /* fork */
+    syscall
+    test rax, rax
+    js stage45
+    jz .Lchild45
+    mov r12, rax
+    mov edi, r14d
+    mov eax, 3                          /* close */
+    syscall
+    test rax, rax
+    jnz stage45
+    mov rdi, r12
+    lea rsi, [rsp + 48]
+    xor edx, edx
+    xor r10, r10
+    xor r8, r8
+    mov eax, 61                         /* wait4 */
+    syscall
+    cmp rax, r12
+    jne stage45
+    cmp dword ptr [rsp + 48], 0
+    jne stage45
+    xor r15, r15
+.Lread45:
+    mov edi, r13d
+    lea rsi, [rsp + 64]
+    add rsi, r15
+    mov edx, 256
+    sub rdx, r15
+    jz .Lcheck45
+    xor eax, eax                        /* read */
+    syscall
+    test rax, rax
+    js stage45
+    jz .Lcheck45
+    add r15, rax
+    jmp .Lread45
+.Lcheck45:
+    cmp r15, 18
+    jne .Ldump45
+    lea rdi, [rsp + 64]
+    lea rsi, [rip + exp_ls]
+    mov ecx, 18
+    repe cmpsb
+    jne .Ldump45
+    jmp .Lafter45
+.Ldump45:
+    mov edi, 1
+    lea rsi, [rsp + 64]
+    mov rdx, r15
+    mov eax, 1
+    syscall
+    jmp stage45b
+.Lchild45:
+    mov edi, r13d
+    mov eax, 3                          /* close */
+    syscall
+    mov edi, r14d
+    mov esi, 1
+    mov eax, 33                         /* dup2 */
+    syscall
+    test rax, rax
+    js stage45
+    mov edi, r14d
+    mov eax, 3                          /* close */
+    syscall
+    lea rdi, [rip + path_sh]
+    lea rsi, [rsp + 0]
+    lea rdx, [rsp + 32]
+    mov eax, 59                         /* execve */
+    syscall
+    jmp stage45
+.Lafter45:
+
+.Lstage46:
+    /* 46. The `ls` chain with stdout left on the console: whatever the
+           listing is, the boot log captures it between here and the
+           markers, which is the console stdio the milestone bar asks
+           for — and it shows directly whether the shell's `ls` printed
+           anything at all. The probe still waits on the status, so a
+           silent shell fails even though text appeared. */
+    lea rax, [rip + path_sh]
+    mov qword ptr [rsp + 0], rax
+    lea rax, [rip + arg_dash_c]
+    mov qword ptr [rsp + 8], rax
+    lea rax, [rip + script_ls]
+    mov qword ptr [rsp + 16], rax
+    mov qword ptr [rsp + 24], 0
+    mov qword ptr [rsp + 32], 0
+    mov eax, 57                         /* fork */
+    syscall
+    test rax, rax
+    js stage46
+    jz .Lchild46
+    mov r12, rax
+    mov rdi, r12
+    lea rsi, [rsp + 48]                 /* status */
+    xor edx, edx
+    xor r10, r10
+    xor r8, r8
+    mov eax, 61                         /* wait4 */
+    syscall
+    cmp rax, r12
+    jne stage46
+    cmp dword ptr [rsp + 48], 0
+    jne stage46
+    jmp .Lstage47                       /* the vector roundtrip, then markers */
+.Lchild46:
+    lea rdi, [rip + path_sh]
+    lea rsi, [rsp + 0]
+    lea rdx, [rsp + 32]
+    mov eax, 59                         /* execve */
+    syscall
+    jmp stage46
+
+.Lstage47:
+    /* 47. `writev` and `readv` on a pipe: two segments gather in order and
+           scatter back into separate buffers, with the totals added across
+           segments. musl stdio flushes through `writev` (the `ls` stages
+           above), so this pins the vector contract directly. */
+    lea rdi, [rsp + 40]
+    mov eax, 22                         /* pipe */
+    syscall
+    test rax, rax
+    jnz stage47
+    mov r13d, dword ptr [rsp + 40]      /* read end */
+    mov r14d, dword ptr [rsp + 44]      /* write end */
+
+    lea rax, [rip + vec_ab]
+    mov qword ptr [rsp + 0], rax
+    mov qword ptr [rsp + 8], 2
+    lea rax, [rip + vec_cde]
+    mov qword ptr [rsp + 16], rax
+    mov qword ptr [rsp + 24], 3
+    mov edi, r14d
+    lea rsi, [rsp + 0]
+    mov edx, 2
+    mov eax, 20                         /* writev */
+    syscall
+    cmp rax, 5
+    jne stage47b
+
+    lea rax, [rsp + 128]
+    mov qword ptr [rsp + 32], rax
+    mov qword ptr [rsp + 40], 2
+    lea rax, [rsp + 160]
+    mov qword ptr [rsp + 48], rax
+    mov qword ptr [rsp + 56], 3
+    mov edi, r13d
+    lea rsi, [rsp + 32]
+    mov edx, 2
+    mov eax, 19                         /* readv */
+    syscall
+    cmp rax, 5
+    jne stage47c
+
+    lea rdi, [rsp + 128]
+    lea rsi, [rip + vec_ab]
+    mov ecx, 2
+    repe cmpsb
+    jne stage47d
+    lea rdi, [rsp + 160]
+    lea rsi, [rip + vec_cde]
+    mov ecx, 3
+    repe cmpsb
+    jne stage47d
+
+    mov edi, r13d
+    mov eax, 3                          /* close */
+    syscall
+    mov edi, r14d
+    mov eax, 3                          /* close */
+    syscall
+    jmp .Lafter35                       /* every stage passed: markers follow */
+
 .Lafter35:
     add rsp, 1024
     mov edi, 1
@@ -2286,6 +2732,11 @@ scan17_done:
     mov edi, 1
     lea rsi, [rip + misc_done]
     mov edx, misc_done_end - misc_done
+    mov eax, 1
+    syscall
+    mov edi, 1
+    lea rsi, [rip + busybox_done]
+    mov edx, busybox_done_end - busybox_done
     mov eax, 1
     syscall
     mov edi, 1
@@ -2428,6 +2879,52 @@ stage42b: mov edi, 62
 stage42c: mov edi, 63
           jmp fail
 
+/* Fail codes for stages 43-47. Codes 1-63 are taken: 1-35 are the stage
+   numbers themselves, 36-45 are stage 35's kill diagnostics, 46-47 are the
+   child of stage 38 reporting which inheritance failed, and 48-63 are the
+   stages 39-42 diagnostics. The busybox stages therefore start at 64: the
+   plain code in each is a syscall or exit-status refusal, and the `b` label
+   is a content mismatch, taken only after the dump above printed what
+   actually arrived on the pipe. */
+stage43:  mov edi, 64
+          jmp fail
+stage43b: mov edi, 65
+          jmp fail
+stage44:  mov edi, 66
+          jmp fail
+stage44b: mov edi, 67
+          jmp fail
+stage45:  mov edi, 68
+          jmp fail
+stage45b: mov edi, 69
+          jmp fail
+/* The directory-read prelude in stage 44: 71 is its mmap, 72 the open that
+   opendir would do, 73 a getdents64 error (the raw return was printed to
+   the console just before), 74 a listing with no entries, 75 a byte count
+   that is not the six-entry 152 the host build answers with. */
+stage44c: mov edi, 71
+          jmp fail
+stage44d: mov edi, 72
+          jmp fail
+stage44e: mov edi, 73
+          jmp fail
+stage44f: mov edi, 74
+          jmp fail
+stage44g: mov edi, 75
+          jmp fail
+stage46:  mov edi, 70
+          jmp fail
+/* Stage 47's vector roundtrip: 76 the pipe, 77 the writev total, 78 the
+   readv total, 79 the scattered bytes. */
+stage47:  mov edi, 76
+          jmp fail
+stage47b: mov edi, 77
+          jmp fail
+stage47c: mov edi, 78
+          jmp fail
+stage47d: mov edi, 79
+          jmp fail
+
 /* The handler pair. The kernel pushes the restorer as the handler's return
    address, so a plain `ret` reaches it, and `rt_sigreturn` takes the
    interrupted context back off the kernel. `rdi` carries the signal number. */
@@ -2455,6 +2952,9 @@ sig_done_end:
 misc_done:
     .ascii "linux-abi: misc ok (ids, prlimit, getrandom, dev/null, pread64, mprotect, sigprocmask)\n"
 misc_done_end:
+busybox_done:
+    .ascii "linux-abi: busybox ok (sh -c, ls, cat, pipes, console)\n"
+busybox_done_end:
 exec_hello:
     .ascii "linux-abi: exec-child\n"
 exec_hello_end:
@@ -2517,6 +3017,29 @@ path_dev_tty:
     .asciz "/dev/tty"
 path_pread:
     .asciz "/tmp/pread.txt"
+path_sh:
+    .asciz "/bin/sh"
+path_bin:
+    .asciz "/bin"
+arg_dash_c:
+    .asciz "-c"
+script_cat:
+    .asciz "cat /base/docs/readme"
+script_ls:
+    .asciz "ls /bin"
+script_pipe:
+    .asciz "ls /bin | cat"
+exp_cat:
+    .ascii "xero tmpfs\n"
+/* busybox ls prepends each entry while scanning, so the listing is the
+   reverse of the directory's readdir order; /bin is seeded busybox, sh,
+   ls, cat and a non-tty stdout gets one name per line. */
+exp_ls:
+    .ascii "cat\nls\nsh\nbusybox\n"
+vec_ab:
+    .ascii "ab"
+vec_cde:
+    .ascii "cde"
 name_keep:
     .asciz "keep"
 name_dotdot:

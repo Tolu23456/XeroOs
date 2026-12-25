@@ -38,7 +38,10 @@ pub const MAX_CHILDREN: usize = 16;
 /// Per-file limits alone are not enough: sixteen names per directory across a
 /// few writable directories would still let a ring-3 loop consume a large part
 /// of the kernel heap. This shared budget keeps the whole filesystem small.
-pub const MAX_TMPFS_BYTES: usize = 128 * 1024;
+/// Boot seeds count against it too — the Linux probe's `/bin` holds one copy
+/// of the pinned busybox — so the ceiling covers the fixed seed content plus
+/// at least the whole ring-3 share a job may add on top.
+pub const MAX_TMPFS_BYTES: usize = 512 * 1024;
 
 /// Nodes all tmpfs trees created by ring 3 may hold together.
 ///
@@ -299,7 +302,7 @@ impl Node {
     }
 
     /// Add a directory and return it.
-    fn add_dir(&self, name: &[u8]) -> Arc<Node> {
+    pub(crate) fn add_dir(&self, name: &[u8]) -> Arc<Node> {
         let node = Node::dir(name, self.quota.clone(), self.mount);
         self.entries()
             .expect("fs: add_dir on a file")
@@ -320,6 +323,21 @@ impl Node {
                 self.quota.clone(),
                 self.mount,
             ));
+    }
+
+    /// Add a read-only file charged to `quota` instead of this directory's
+    /// share.
+    ///
+    /// Boot seeding uses this for fixed kernel content too large for a job
+    /// share — the pinned busybox the Linux personality runs. The file is
+    /// read-only by construction, and nodes ring 3 creates still inherit the
+    /// directory's own quota, so a ring-3 workload can neither grow this
+    /// file nor charge anything to `quota`.
+    pub(crate) fn add_file_seeded(&self, name: &[u8], data: &[u8], quota: Arc<FsQuota>) {
+        self.entries()
+            .expect("fs: add_file_seeded on a file")
+            .lock()
+            .push(Node::file(name, data, false, quota, self.mount));
     }
 }
 

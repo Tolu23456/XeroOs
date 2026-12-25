@@ -52,7 +52,7 @@ const MAX_PHDRS: usize = 16;
 /// Segments accepted after ignoring non-`PT_LOAD` headers.
 const MAX_SEGMENTS: usize = 8;
 /// Pages one image may map, including its `.bss`. The file itself is capped at
-/// `sys::MAX_IMAGE_BYTES` (96 KiB), so this still adds a bounded BSS allowance.
+/// `sys::MAX_IMAGE_BYTES` (192 KiB), so this still adds a bounded BSS allowance.
 const MAX_IMAGE_PAGES: usize = 64;
 
 /// The child's four-page, non-executable stack. It sits just below `USER_TOP`,

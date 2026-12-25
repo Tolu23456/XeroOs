@@ -84,6 +84,16 @@ impl Limits {
 /// than the mount ceiling so at least two jobs always fit.
 pub const MAX_JOB_FS_BYTES: usize = 64 * 1024;
 
+/// Most tmpfs bytes a boot seed may reserve, charged against its own share.
+///
+/// Everything ring 3 can create or write stays on [`MAX_JOB_FS_BYTES`]:
+/// nodes a domain creates inherit the directory's quota, and the seeded
+/// files are read-only, so nothing ring 3 holds can reach this ceiling.
+/// It exists for fixed kernel content the image cannot shrink — the pinned
+/// busybox behind the Linux personality's `/bin` — without widening the
+/// per-job bound a ring-3 workload is held to.
+pub const MAX_SEED_FS_BYTES: usize = 256 * 1024;
+
 /// Most tmpfs nodes one job may own at once.
 ///
 /// Bytes alone do not bound a tree: a writable directory can nest empty
@@ -129,24 +139,36 @@ static JOBS: SpinLock<Vec<Weak<Job>>> = SpinLock::new(Vec::new());
 pub struct FsQuota {
     used: AtomicUsize,
     nodes: AtomicUsize,
+    /// Bytes this share may hold. A boot seed reserves against
+    /// [`MAX_SEED_FS_BYTES`]; every job share uses [`MAX_JOB_FS_BYTES`].
+    ceiling: usize,
 }
 
 impl FsQuota {
     pub fn new() -> Self {
+        Self::with_ceiling(MAX_JOB_FS_BYTES)
+    }
+
+    /// A share that may hold up to `ceiling` bytes.
+    ///
+    /// Only boot seeding uses a ceiling other than [`MAX_JOB_FS_BYTES`];
+    /// see there for why the seed bound is separate from the job bound.
+    pub fn with_ceiling(ceiling: usize) -> Self {
         Self {
             used: AtomicUsize::new(0),
             nodes: AtomicUsize::new(0),
+            ceiling,
         }
     }
 
-    /// Reserve `bytes` against this job's share, or refuse at the ceiling.
+    /// Reserve `bytes` against this share, or refuse at the ceiling.
     pub fn reserve(&self, bytes: usize) -> bool {
         let mut used = self.used.load(Ordering::Relaxed);
         loop {
             let Some(next) = used.checked_add(bytes) else {
                 return false;
             };
-            if next > MAX_JOB_FS_BYTES {
+            if next > self.ceiling {
                 return false;
             }
             match self.used.compare_exchange_weak(

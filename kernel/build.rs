@@ -54,6 +54,13 @@ fn main() {
     // the same loader a real Linux executable does.
     link_user_elf(&cc, &manifest, &out, "linuxprobe", &[]);
 
+    // The redirector the Linux probe seeds as `/bin/sh`, `/bin/ls`, and
+    // `/bin/cat`, plus the pinned busybox it re-execs (TASK-001). Symlinks
+    // are outside M11, so the three names are this tiny ELF and one shared
+    // copy of busybox.
+    link_user_elf(&cc, &manifest, &out, "bbstub", &[]);
+    copy_pinned_busybox(&manifest, &out);
+
     // The Rust user images are built by the Makefile's separate user workspace,
     // before cargo takes the kernel workspace lock. Build.rs only copies the
     // finished ELFs so `include_bytes!` can embed them; it never invokes cargo.
@@ -225,6 +232,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/execprobe.S");
     println!("cargo:rerun-if-changed=../user/rustprobe.S");
     println!("cargo:rerun-if-changed=../user/linuxprobe.S");
+    println!("cargo:rerun-if-changed=../user/bbstub.S");
     println!("cargo:rerun-if-changed=../user/shellprobe.S");
     println!("cargo:rerun-if-changed=../user/xsh/src/main.rs");
     println!("cargo:rerun-if-changed=../user/xsh_child/src/main.rs");
@@ -254,6 +262,29 @@ fn copy_user_elf(
     let dest = out.join(file);
     fs::copy(&source, &dest).expect("failed to copy the Rust user ELF");
     println!("cargo:rerun-if-env-changed={env_var}");
+    println!("cargo:rerun-if-changed={}", source.display());
+    dest
+}
+
+/// Copy the pinned busybox binary (TASK-001) into `OUT_DIR` for
+/// `include_bytes!`.
+///
+/// Unlike the Rust user ELFs this is not rebuilt by the Makefile: the pin is
+/// `tools/busybox/` itself (its `.config` and `build.sh`), so the kernel build
+/// embeds whatever binary that pin produced and reruns when it changes.
+fn copy_pinned_busybox(manifest: &std::path::Path, out: &std::path::Path) -> PathBuf {
+    let source = env::var_os("XERO_BUSYBOX_ELF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest.join("../tools/busybox/busybox"));
+    assert!(
+        source.is_file(),
+        "missing pinned busybox {}; run tools/busybox/build.sh",
+        source.display()
+    );
+
+    let dest = out.join("busybox");
+    fs::copy(&source, &dest).expect("failed to copy the pinned busybox");
+    println!("cargo:rerun-if-env-changed=XERO_BUSYBOX_ELF");
     println!("cargo:rerun-if-changed={}", source.display());
     dest
 }

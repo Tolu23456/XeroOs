@@ -253,13 +253,15 @@ fn install_fd(domain: &Domain, fd: Fd) -> LResult<u64> {
 /// bounce buffer is not silently truncated; a nonblocking pipe may return a
 /// partial count after making progress, which is what POSIX allows.
 pub fn write(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
-    finish(write_impl(frame, domain))
+    finish(write_at(
+        domain,
+        frame.rdi,
+        frame.rsi as usize,
+        frame.rdx as usize,
+    ))
 }
 
-fn write_impl(frame: &mut InterruptFrame, domain: &Domain) -> LResult<u64> {
-    let fd = frame.rdi;
-    let ptr = frame.rsi as usize;
-    let len = frame.rdx as usize;
+fn write_at(domain: &Domain, fd: u64, ptr: usize, len: usize) -> LResult<u64> {
     let entry = get_fd(domain, fd)?;
     if len == 0 {
         return Ok(0);
@@ -363,13 +365,15 @@ fn write_impl(frame: &mut InterruptFrame, domain: &Domain) -> LResult<u64> {
 
 /// `read(fd, buf, count)`.
 pub fn read(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
-    finish(read_impl(frame, domain))
+    finish(read_at(
+        domain,
+        frame.rdi,
+        frame.rsi as usize,
+        frame.rdx as usize,
+    ))
 }
 
-fn read_impl(frame: &mut InterruptFrame, domain: &Domain) -> LResult<u64> {
-    let fd = frame.rdi;
-    let ptr = frame.rsi as usize;
-    let len = frame.rdx as usize;
+fn read_at(domain: &Domain, fd: u64, ptr: usize, len: usize) -> LResult<u64> {
     let entry = get_fd(domain, fd)?;
     if len == 0 {
         return Ok(0);
@@ -429,6 +433,110 @@ fn read_impl(frame: &mut InterruptFrame, domain: &Domain) -> LResult<u64> {
         }
         FdObject::PipeWrite(_) => Err(abi::errno::EBADF),
     }
+}
+
+/// At most this many `iovec` records in one `readv`/`writev`.
+const IOV_MAX: u64 = 1024;
+/// One x86-64 `struct iovec`: a base pointer and a byte length.
+const IOV_SIZE: usize = 16;
+
+/// One `struct iovec` copied out of user memory.
+struct IoVec {
+    base: usize,
+    len: usize,
+}
+
+fn copy_iovec(ptr: usize) -> LResult<IoVec> {
+    let mut raw = [0u8; IOV_SIZE];
+    crate::user::copy_from_user(ptr, IOV_SIZE, &mut raw).map_err(super::errno)?;
+    let mut word = [0u8; 8];
+    word.copy_from_slice(&raw[..8]);
+    let base = u64::from_le_bytes(word) as usize;
+    word.copy_from_slice(&raw[8..]);
+    let len = u64::from_le_bytes(word) as usize;
+    Ok(IoVec { base, len })
+}
+
+/// `writev(fd, iov, iovcnt)` — gather-write from a list of buffers.
+///
+/// The records are copied from user memory before any of their buffers are
+/// touched, and the segments are written in order with `write`'s semantics.
+/// A short write ends the call. If an error arrives after bytes reached the
+/// descriptor, the total already written is returned; otherwise the error is
+/// reported, as Linux does.
+pub fn writev(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
+    finish(writev_impl(domain, frame.rdi, frame.rsi as usize, frame.rdx))
+}
+
+fn writev_impl(domain: &Domain, fd: u64, iov: usize, count: u64) -> LResult<u64> {
+    let _ = get_fd(domain, fd)?;
+    if count > IOV_MAX {
+        return Err(abi::errno::EINVAL);
+    }
+    let count = count as usize;
+    if count == 0 {
+        return Ok(0);
+    }
+    let bytes = count.checked_mul(IOV_SIZE).ok_or(abi::errno::EINVAL)?;
+    crate::user::validate_in(domain, iov, bytes, false).map_err(super::errno)?;
+    let mut total = 0u64;
+    for index in 0..count {
+        let vec = copy_iovec(iov + index * IOV_SIZE)?;
+        if vec.len == 0 {
+            continue;
+        }
+        match write_at(domain, fd, vec.base, vec.len) {
+            Ok(sent) => {
+                total += sent as u64;
+                if sent < vec.len as u64 {
+                    break;
+                }
+            }
+            Err(_) if total != 0 => break,
+            Err(code) => return Err(code),
+        }
+    }
+    Ok(total)
+}
+
+/// `readv(fd, iov, iovcnt)` — scatter-read into a list of buffers.
+///
+/// Segments are filled in order; a short read ends the call so an end of file
+/// or a partial pipe read never touches a later buffer. Like `writev`, an
+/// error after the first byte is reported as the count already delivered.
+pub fn readv(frame: &mut InterruptFrame, domain: &Domain) -> u64 {
+    finish(readv_impl(domain, frame.rdi, frame.rsi as usize, frame.rdx))
+}
+
+fn readv_impl(domain: &Domain, fd: u64, iov: usize, count: u64) -> LResult<u64> {
+    let _ = get_fd(domain, fd)?;
+    if count > IOV_MAX {
+        return Err(abi::errno::EINVAL);
+    }
+    let count = count as usize;
+    if count == 0 {
+        return Ok(0);
+    }
+    let bytes = count.checked_mul(IOV_SIZE).ok_or(abi::errno::EINVAL)?;
+    crate::user::validate_in(domain, iov, bytes, false).map_err(super::errno)?;
+    let mut total = 0u64;
+    for index in 0..count {
+        let vec = copy_iovec(iov + index * IOV_SIZE)?;
+        if vec.len == 0 {
+            continue;
+        }
+        match read_at(domain, fd, vec.base, vec.len) {
+            Ok(got) => {
+                total += got as u64;
+                if got < vec.len as u64 {
+                    break;
+                }
+            }
+            Err(_) if total != 0 => break,
+            Err(code) => return Err(code),
+        }
+    }
+    Ok(total)
 }
 
 /// `pread64(fd, buf, count, offset)` — read at `offset` without moving the

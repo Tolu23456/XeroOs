@@ -19,12 +19,10 @@ promise; it is an artifact.
 | M11 | Linux | Linux syscall personality, run busybox |
 | M12 | Network | virtio-net driver, TCP/IP server, sockets |
 
-**Status:** M0–M10 are complete, and M11 has the Linux syscall personality
-working end to end — stack, descriptors, files, pipes, processes, signals, TLS,
-and the startup calls a static musl libc makes — proved from ring 3 by
-`user/linuxprobe.S`. Running an unmodified busybox is not yet met: the pinned
-build exceeds the kernel-enforced 96 KiB image cap. Memory objects map
-zero-copy
+**Status:** M0–M11 are complete. M11's Linux syscall personality runs the
+pinned static musl busybox from ring 3 — `sh -c`, `ls`, `cat`, piping,
+fork/exec/wait, and console stdio — proved by `user/linuxprobe.S` (the image
+cap is 192 KiB for the 165,664-byte busybox). Memory objects map zero-copy
 into several domains, capability handles transfer over endpoints, blocked IPC has
 deadlines, and a user-space ring over a shared page carries bulk records with
 only a small notification through the kernel. A kernel `Channel` object and
@@ -546,10 +544,21 @@ yields. Probe stages 39–42 print
 `linux-abi: misc ok (ids, prlimit, getrandom, dev/null, pread64, mprotect,
 sigprocmask)`.
 
-Running an unmodified static busybox is the milestone's stated bar and is not
-yet met: the pinned build is 165,664 bytes against a kernel-enforced
-`MAX_IMAGE_BYTES` of 96 KiB, so the bar needs either a pruned build or a
-documented raise of the cap.
+M11e's final step embeds the pinned static musl busybox. `/bin/busybox` is
+that one fixed image and `/bin/sh`, `/bin/ls`, and `/bin/cat` are three tiny
+redirector ELFs (`user/bbstub.S`) that re-exec it with `argv` untouched, so
+busybox dispatches on the name the shell PATH-searched without symlinks. The
+busybox image is 165,664 bytes, so `MAX_IMAGE_BYTES` rises from 96 KiB to
+192 KiB for the whole copy `execve` makes; the 64-page mapping ceiling is
+unchanged (busybox maps 43 pages). Seed files and dirs are charged to a
+separate `MAX_SEED_FS_BYTES` (256 KiB) ceiling and `MAX_TMPFS_BYTES` rises to
+512 KiB, so ring-3 jobs keep their own 64 KiB share. `writev`/`readv` gather
+and scatter iovec segments over the existing descriptors, because musl stdio
+flushes buffered output with `writev(2)` — without it `ls` exited 0 with its
+listing still in userspace. Probe stages 43–47 prove `sh -c`, `cat`, `ls` over
+a pipe, an `ls | cat` pipeline, the listing on the console, and a direct
+`writev`/`readv` roundtrip, printing `linux-abi: busybox ok (sh -c, ls, cat,
+pipes, console)`.
 
 After M12: SMP scaling, interrupt remapping, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.

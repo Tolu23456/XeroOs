@@ -1,6 +1,6 @@
 # ADR-0072: the Linux syscall personality
 
-- **Status:** implemented (M11a–M11e; busybox proof pending the image-size decision)
+- **Status:** implemented (M11a–M11e; the pinned static busybox runs)
 - **Date:** 2026-12-25
 - **Builds on:** ADR-0025, ADR-0039, ADR-0040, ADR-0041, ADR-0054, ADR-0055, ADR-0061, ADR-0063
 - **Adds:** `PERSONALITY_LINUX` on `SYS_SPAWN_ELF` (40) and `SYS_EXEC` (41), `SYS_PERSONALITY` (43), and the Linux number space under the same `syscall` entry
@@ -209,6 +209,32 @@ satisfied by a path that resolves, because this filesystem keeps no read or
 execute bit. Being permissive in the direction the filesystem cannot contradict
 is safe: a check cannot grant anything the open it predicts would not grant.
 
+### 12. `readv`/`writev` gather and scatter across the same descriptors
+
+`writev` and `readv` copy at most 1024 sixteen-byte `struct iovec` records out
+of user memory first, validate the record array as one readable range, and
+then apply the same per-descriptor operations `write` and `read` use to each
+non-empty segment in order. A short transfer ends the call, and an error after
+the first byte moved returns the count already transferred rather than
+discarding it, matching Linux's partial-result rule. The vectors are needed by
+the runtime, not optional polish: musl stdio flushes buffered output with
+`writev(2)`, so without it busybox `ls` printed nothing while still exiting 0.
+
+### 13. The pinned busybox is seeded behind three redirector ELFs
+
+The Linux probe's root carries one fixed copy of the pinned static busybox at
+`/bin/busybox` and three small redirector images at `/bin/sh`, `/bin/ls`, and
+`/bin/cat`. Each stub re-execs `/bin/busybox` with `argv` and `envp` untouched;
+busybox dispatches on `basename(argv[0])`, so the applet sees the name the
+shell PATH-searched even though tmpfs has no symlinks (and the stub exits 127
+if the re-exec fails). Seeded files and directories are charged to a separate
+boot-seed quota (`MAX_SEED_FS_BYTES` = 256 KiB) with its own ceiling, while
+ring-3 creations stay on the job's 64 KiB share, and `MAX_TMPFS_BYTES` rises to
+512 KiB to hold the seeds plus user headroom. The image cap `MAX_IMAGE_BYTES`
+rises to 192 KiB because the whole pinned busybox (165,664 bytes) is copied
+into the loader buffer at `execve`; the mapped-page ceiling
+(`MAX_IMAGE_PAGES` = 64 pages) is unchanged and busybox maps 43 pages.
+
 ## Verification
 
 `user/linuxprobe.S` is a static assembly ELF spawned by a native supervisor
@@ -240,10 +266,25 @@ Stages 39–42 (fail codes 48–63) cover this ADR's additions:
   is blocked leaves the handler unentered, and unblocking delivers it at the
   return-to-user boundary of the call that unblocked it.
 
+Stages 43–47 (fail codes 64–79) run the pinned static busybox:
+
+- **43** — `sh -c 'cat /base/docs/readme'` through the redirectors, compared
+  byte for byte over a pipe.
+- **44** — first a raw musl-shaped `open`/`getdents64(…, 2048)` on `/bin`
+  checking the six-record size, then `sh -c 'ls /bin'` over a pipe compared
+  byte for byte; this also exercises musl stdio's `writev` flush.
+- **45** — `sh -c 'ls /bin | cat'`, a shell-built pipeline, with the same
+  expected bytes.
+- **46** — `sh -c 'ls /bin'` with stdout left on the console, so the listing
+  appears in the boot log.
+- **47** — direct `writev`/`readv` roundtrip over a pipe: two segments written
+  and scattered back into two buffers.
+
 The monitor prints `linux-abi: misc ok (ids, prlimit, getrandom, dev/null,
-pread64, mprotect, sigprocmask)` when all four pass, and `make test` requires
-it on every boot. The kernel self-test asserts the errno table, the
-unknown-code fallback, and the personality encoding.
+pread64, mprotect, sigprocmask)` when stages 39–42 pass and `linux-abi:
+busybox ok (sh -c, ls, cat, pipes, console)` when stages 43–47 pass, and
+`make test` requires both markers on every boot. The kernel self-test asserts
+the errno table, the unknown-code fallback, and the personality encoding.
 
 ## Limits
 
@@ -258,6 +299,8 @@ unknown-code fallback, and the personality encoding.
 - A partially covered `mprotect` does not update the recorded flags of a run
   it only partly covers, so a later `fork` re-installs the uncovered pages of
   that run with the run's original flags.
-- The image is capped at `MAX_IMAGE_BYTES` (96 KiB). The pinned busybox build
-  is larger, so running it needs either a pruned build or a documented raise
-  of that cap; this ADR records the cap as it stands and not the resolution.
+- The image is capped at `MAX_IMAGE_BYTES` (192 KiB). The pinned busybox is
+  165,664 bytes and is copied whole at `execve`; the 64-page mapped ceiling
+  (`MAX_IMAGE_PAGES`) is unchanged and busybox maps 43 pages. Seeded files are
+  charged to a separate `MAX_SEED_FS_BYTES` (256 KiB) quota and tmpfs is capped
+  at `MAX_TMPFS_BYTES` (512 KiB).

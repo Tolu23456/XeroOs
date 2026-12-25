@@ -629,8 +629,9 @@ the console control/multiport queues.
   a bounded buffer and parses the kernel copy; no user pointer is dereferenced.
 - **Accepted image:** ELF64, little-endian, `ET_EXEC`, `EM_X86_64`, 1–16
   program headers, at most 8 `PT_LOAD` segments, and at most 64 mapped pages
-  including `.bss`. The file is capped at 96 KiB, the same `MAX_IMAGE_BYTES` as
-  the flat spawn path. File ranges must be inside the image, page-congruent,
+  including `.bss`. The file is capped at 192 KiB (`MAX_IMAGE_BYTES`), the
+  same as the flat spawn path — raised for the 165,664-byte pinned busybox;
+  the 64-page mapping ceiling is unchanged and busybox maps 43 pages. File ranges must be inside the image, page-congruent,
   and `p_filesz <= p_memsz`; segment page ranges must not overlap.
 - **Rights:** each segment is mapped with exactly its header rights. x86 has no
   per-page read bit, so `PF_R` is required; `PF_W` selects a writable mapping;
@@ -810,10 +811,11 @@ the console control/multiport queues.
   present. A Linux process gets sixteen stack pages (`LINUX_STACK_PAGES`)
   instead of four, and anonymous mappings stop one page below the stack base
   (`MMAP_TOP`) so heap and mappings cannot meet without exhausting frames.
-- **Files and pipes:** `open`/`openat`, `read`, `write`, `close`, `lseek`,
-  `stat`/`fstat`/`lstat`/`newfstatat`, `getdents64`, `mkdir`/`rmdir`, `unlink`,
-  `rename`, `readlink`, `getcwd`, `fcntl`, `dup`/`dup2`/`dup3`, `access`, and
-  `pread64` run against the same capabilities the native ABI uses. Pipes are a
+- **Files and pipes:** `open`/`openat`, `read`, `write`, `readv`/`writev`,
+  `close`, `lseek`, `stat`/`fstat`/`lstat`/`newfstatat`, `getdents64`,
+  `mkdir`/`rmdir`, `unlink`, `rename`, `readlink`, `getcwd`, `fcntl`,
+  `dup`/`dup2`/`dup3`, `access`, and `pread64` run against the same
+  capabilities the native ABI uses. Pipes are a
   bounded 4 KiB ring whose EOF and `EPIPE` follow the live end counts.
   `/dev/null` and `/dev/tty` are matched as exact absolute paths after the
   root capability is asked and before ordinary resolution, so a domain with no
@@ -822,6 +824,13 @@ the console control/multiport queues.
   descriptor table, and the root; `execve` replaces the image in place and
   drains close-on-exec slots; `wait4` reports status or signal death; `kill`
   reaches a pid; `getpid` is stable.
+- **Busybox proof:** the probe root seeds `/bin/busybox` (the pinned
+  165,664-byte static musl build) plus redirector ELFs at `/bin/sh`, `/bin/ls`,
+  and `/bin/cat` that re-exec `/bin/busybox` with `argv` untouched so busybox
+  dispatches on the name the shell PATH-searched. Seeds are charged to a
+  separate `MAX_SEED_FS_BYTES` (256 KiB) ceiling with `MAX_TMPFS_BYTES` at
+  512 KiB; ring-3 creations stay on the job's 64 KiB share. `writev`/`readv`
+  gather and scatter iovec segments (musl stdio flushes through `writev(2)`).
 - **Signals and TLS:** `arch_prctl` records a per-thread FS base the scheduler
   installs on every switch, `fork` carries into the child, and `execve` clears.
   `rt_sigaction` takes the 32-byte Linux struct with `SA_RESTORER`,
@@ -842,10 +851,12 @@ the console control/multiport queues.
   degrades to read-only plus no-execute because x86 has no read-disable bit
   below supervisor level.
 - **Proof:** `user/linuxprobe.S`, spawned by a native supervisor with
-  `PERSONALITY_LINUX`, runs 42 stages (fail codes 1–63) covering the stack,
-  number space, descriptors, files, pipes, processes, signals, TLS, and the
-  startup calls, and prints `linux-abi: misc ok (...)`; `make test` requires
-  every marker on every boot.
+  `PERSONALITY_LINUX`, runs 47 stages (fail codes 1–79) covering the stack,
+  number space, descriptors, files, pipes, processes, signals, TLS, the
+  startup calls, the pinned static busybox (`sh -c`, `ls`, `cat`, pipelines,
+  console output), and `writev`/`readv`; it prints `linux-abi: misc ok (...)`
+  and `linux-abi: busybox ok (...)`, and `make test` requires every marker on
+  every boot.
 
 ## Jobs, budgets, and kill (ADR-0038)
 

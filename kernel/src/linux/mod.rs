@@ -172,6 +172,8 @@ pub fn dispatch(frame: &mut InterruptFrame) {
     frame.rax = match frame.rax {
         abi::syscall::READ => fs::read(frame, domain),
         abi::syscall::WRITE => fs::write(frame, domain),
+        abi::syscall::READV => fs::readv(frame, domain),
+        abi::syscall::WRITEV => fs::writev(frame, domain),
         abi::syscall::MPROTECT => mem::mprotect(frame, domain),
         abi::syscall::PREAD64 => fs::pread64(frame, domain),
         abi::syscall::ACCESS => fs::access(frame, domain),

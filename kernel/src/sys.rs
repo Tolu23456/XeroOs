@@ -258,12 +258,13 @@ const SPAWN_IN_BLOCK_BYTES: usize = 48;
 /// Largest memory object, in pages (4 MiB), so one request cannot exhaust the
 /// allocator.
 const MAX_MEMORY_PAGES: usize = 1024;
-/// Largest process image accepted by the image syscalls (96 KiB).
+/// Largest process image accepted by the image syscalls (192 KiB).
 ///
 /// This also bounds the one heap copy a user-supplied image costs. The loader's
 /// mapped-page cap (256 KiB) remains the real bound on address space, so this is
-/// only the file-size headroom a service image needs.
-pub(crate) const MAX_IMAGE_BYTES: usize = 96 * 1024;
+/// only the file-size headroom a service image needs — headroom the pinned
+/// busybox (165,664 bytes) is what forced upward from 96 KiB.
+pub(crate) const MAX_IMAGE_BYTES: usize = 192 * 1024;
 /// Frames a spawned service may hold before it must free something.
 ///
 /// A forked child starts with the same budget as the service it was copied
@@ -328,6 +329,12 @@ static EXEC_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/execp
 /// Ring-3 Rust userland probe. It embeds the ELF from `user/rust_hello`.
 static RUST_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustprobe.bin"));
 static LINUX_PROBE_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linuxprobe.elf"));
+
+/// The pinned busybox (TASK-001) the Linux probe seeds as `/bin/busybox`.
+static BUSYBOX_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/busybox"));
+
+/// The redirector the probe seeds as `/bin/sh`, `/bin/ls`, and `/bin/cat`.
+static BBSTUB_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bbstub.elf"));
 
 /// Ring-3 POSIX-layer probe. It embeds the ELF from `user/posixprobe`.
 static POSIX_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/posixprobe.bin"));
@@ -4866,6 +4873,20 @@ pub extern "C" fn linuxprobe(_arg: usize) -> ! {
     if let Some(tmp) = root_node.child(b"tmp") {
         tmp.add_file(b"exec.elf", LINUX_PROBE_ELF, false);
     }
+    // The busybox stages exec `/bin/sh`, `/bin/ls`, and `/bin/cat`. Symlinks
+    // are outside M11, so the three names are the redirector ELF, which
+    // re-execs the one embedded busybox copy under the name it was found by;
+    // `/bin/busybox` is that copy. The copy is fixed kernel content too large
+    // for a job share, so it reserves against the seed ceiling — the probe's
+    // own creates inherit these directories' job quota and cannot reach it.
+    let bin = root_node.add_dir(b"bin");
+    let seed_quota = Arc::new(crate::job::FsQuota::with_ceiling(
+        crate::job::MAX_SEED_FS_BYTES,
+    ));
+    bin.add_file_seeded(b"busybox", BUSYBOX_ELF, seed_quota.clone());
+    bin.add_file_seeded(b"sh", BBSTUB_ELF, seed_quota.clone());
+    bin.add_file_seeded(b"ls", BBSTUB_ELF, seed_quota.clone());
+    bin.add_file_seeded(b"cat", BBSTUB_ELF, seed_quota);
     let root_dir = crate::fs::Dir::new(root_node).expect("linuxprobe: root directory");
     let root_object = Object::try_arc(|| Object::Dir(Arc::new(root_dir)))
         .expect("linuxprobe: root object budget");
