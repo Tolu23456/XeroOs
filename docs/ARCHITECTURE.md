@@ -783,6 +783,70 @@ the console control/multiport queues.
   interactive input. Arguments carry data, not authority; `spawn_fds` remains
   the only way to give a child a handle.
 
+## Linux syscall personality (M11, ADR-0072)
+
+- **Selection:** `PERSONALITY_LINUX` (bit 63 of `r8`) on `SYS_SPAWN_ELF` (40)
+  and `SYS_EXEC` (41) marks the domain; `SYS_PERSONALITY` (43) reads it back
+  and has no set operation. A fresh image starts with `r8` zero, so the bit is
+  only ever set by a caller that asks for it. The personality is a `u8` on the
+  domain, inherited by `fork` and kept by `exec`.
+- **One trap:** the syscall entry checks ring 3 and the personality, then calls
+  `linux::dispatch` instead of the native dispatch. Because the check precedes
+  the read of `rax`, the two number spaces cannot collide: a Linux program
+  cannot reach a native syscall by number, nor a native program a Linux one.
+  An unimplemented number returns `-ENOSYS`, never a silent zero.
+- **Errors:** `linux::errno` maps each kernel-internal code the personality can
+  produce to its Linux value and falls back to `EIO`, so a Linux program never
+  sees a number only xero defines. `abi::errno::fail` negates it for `rax`.
+- **Authority:** the descriptor table (`kernel/src/linux/fd.rs`) is bounded to
+  64 slots and allocated only for a Linux domain. A slot holds the console,
+  `/dev/null`, a `Cap` on an open file or directory, or one end of a pipe;
+  `root` is the directory absolute paths resolve against and survives `exec`
+  except for close-on-exec slots. An fd grants no authority the domain did not
+  already hold, and the last close drops the capability with it.
+- **Initial stack:** `kernel/src/linux/start.rs` writes `argc`, `argv`, `envp`,
+  and the auxiliary vector at a 16-byte-aligned `rsp`, one stack page at a
+  time, with `AT_PAGESZ`, `AT_PHDR`, `AT_PHNUM`, `AT_RANDOM`, and `AT_ENTRY`
+  present. A Linux process gets sixteen stack pages (`LINUX_STACK_PAGES`)
+  instead of four, and anonymous mappings stop one page below the stack base
+  (`MMAP_TOP`) so heap and mappings cannot meet without exhausting frames.
+- **Files and pipes:** `open`/`openat`, `read`, `write`, `close`, `lseek`,
+  `stat`/`fstat`/`lstat`/`newfstatat`, `getdents64`, `mkdir`/`rmdir`, `unlink`,
+  `rename`, `readlink`, `getcwd`, `fcntl`, `dup`/`dup2`/`dup3`, `access`, and
+  `pread64` run against the same capabilities the native ABI uses. Pipes are a
+  bounded 4 KiB ring whose EOF and `EPIPE` follow the live end counts.
+  `/dev/null` and `/dev/tty` are matched as exact absolute paths after the
+  root capability is asked and before ordinary resolution, so a domain with no
+  filesystem authority finds no devices either.
+- **Processes:** `fork`, `vfork`, and `clone` inherit the personality, the
+  descriptor table, and the root; `execve` replaces the image in place and
+  drains close-on-exec slots; `wait4` reports status or signal death; `kill`
+  reaches a pid; `getpid` is stable.
+- **Signals and TLS:** `arch_prctl` records a per-thread FS base the scheduler
+  installs on every switch, `fork` carries into the child, and `execve` clears.
+  `rt_sigaction` takes the 32-byte Linux struct with `SA_RESTORER`,
+  `rt_sigreturn` restores the interrupted context, and `rt_sigprocmask` takes
+  an 8-byte set in `r10`, strips `SIGKILL`/`SIGSTOP`, and writes the old mask
+  back before applying the new one. Delivery is at the return-to-user boundary.
+- **Startup calls:** `getuid`/`getgid`/`geteuid`/`getegid` return `0`;
+  `getppid` reports a weak parent or `0`; `set_tid_address` returns the tid and
+  stores nothing; `set_robust_list` returns `0`; `rseq` returns `-ENOSYS`;
+  `prlimit64` enforces `RLIMIT_NOFILE` and reports other limits as
+  `RLIM_INFINITY`; `getrandom` returns bounded timer-and-address bytes because
+  there is no entropy pool.
+- **`mprotect`:** `paging::protect_pages_in` verifies every page of the range
+  is present before writing any of them, then rewrites only the permission bits
+  of each leaf under one paging-lock acquisition, keeping frame, A/D, and cache
+  bits, and issuing `invlpg` per page. A hole refuses the whole run. The TLB
+  shootdown happens outside the lock. `W^X` is enforced as in `mmap`; `PROT_NONE`
+  degrades to read-only plus no-execute because x86 has no read-disable bit
+  below supervisor level.
+- **Proof:** `user/linuxprobe.S`, spawned by a native supervisor with
+  `PERSONALITY_LINUX`, runs 42 stages (fail codes 1–63) covering the stack,
+  number space, descriptors, files, pipes, processes, signals, TLS, and the
+  startup calls, and prints `linux-abi: misc ok (...)`; `make test` requires
+  every marker on every boot.
+
 ## Jobs, budgets, and kill (ADR-0038)
 
 - **Attribution:** every `Domain` is constructed with exactly one `Arc<Job>`,
@@ -1160,7 +1224,10 @@ rounds of 256 calls, so timer ticks are filtered out).
 2. POSIX library layer (`libxero::posix`, implemented in M10). It provides a
    per-process descriptor table, path resolution inside a root capability,
    and standard `open/read/write/close` semantics.
-3. Linux syscall personality for real Linux ELF binaries.
+3. Linux syscall personality for real Linux ELF binaries — implemented in M11
+   for the static-musl surface a shell needs ([ADR-0072](adr/0072-linux-personality.md)).
+   `clone3`, `epoll`, `futex`, `io_uring`, `signalfd`, `mount`, `/proc`, and
+   symlinks are still `-ENOSYS`.
 
 ## Non-goals (for now)
 

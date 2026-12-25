@@ -19,7 +19,12 @@ promise; it is an artifact.
 | M11 | Linux | Linux syscall personality, run busybox |
 | M12 | Network | virtio-net driver, TCP/IP server, sockets |
 
-**Status:** M0–M10 are complete. Memory objects map zero-copy
+**Status:** M0–M10 are complete, and M11 has the Linux syscall personality
+working end to end — stack, descriptors, files, pipes, processes, signals, TLS,
+and the startup calls a static musl libc makes — proved from ring 3 by
+`user/linuxprobe.S`. Running an unmodified busybox is not yet met: the pinned
+build exceeds the kernel-enforced 96 KiB image cap. Memory objects map
+zero-copy
 into several domains, capability handles transfer over endpoints, blocked IPC has
 deadlines, and a user-space ring over a shared page carries bulk records with
 only a small notification through the kernel. A kernel `Channel` object and
@@ -472,6 +477,79 @@ for a bad read-out pointer. The monitor reports
 `signals-altstack: ok (onstack, nesting, clear)`. There is still no
 `sigaction` struct, `SA_RESTART`, `SA_NODEFER`, or `SIGKILL`. See
 [ADR-0056](adr/0056-alternate-signal-stacks.md).
+
+M11 gives a domain a second ABI under the same trap. A `PERSONALITY_LINUX` bit
+on `SYS_SPAWN_ELF` and `SYS_EXEC` selects it, `SYS_PERSONALITY` reports it with
+no way to set it, and the dispatcher reads it before it reads `rax`, so a Linux
+program cannot reach a native syscall by guessing its number and a native
+program cannot reach a Linux one. Failure arrives as `-errno` through a table
+that maps every kernel-internal code the personality can produce and falls back
+to `EIO` for one it does not know; an unimplemented number is `-ENOSYS`, never
+a silent zero. The `xero-abi` crate holds the numbers, errno values, and
+structure layouts so the kernel and the program read one definition. The
+initial stack is the Linux contract — `argc`, `argv`, `envp`, auxiliary vector,
+16-byte-aligned `rsp` — written one stack page at a time, and a Linux process
+gets sixteen stack pages because a static libc spends more than the native four
+on `stdio` buffers and a signal frame. See [ADR-0072](adr/0072-linux-personality.md).
+
+M11b adds the descriptor table: a bounded (64-slot) per-domain table allocated
+only for a Linux domain, where each slot holds the console, `/dev/null`, a
+capability on an open file or directory, or one end of a pipe, and `root` is
+what an absolute path resolves against. An fd grants no authority the domain
+did not already receive, and closing the last descriptor drops the capability
+and its revocation lineage with it. On top of it sit the filesystem syscalls
+(`open`/`openat`, `read`, `write`, `close`, `lseek`, `stat`/`fstat`/`lstat`,
+`newfstatat`, `getdents64`, `mkdir`/`rmdir`, `unlink`, `rename`, `readlink`,
+`getcwd`, `fcntl`, `dup`/`dup2`/`dup3`) and anonymous pipes, where EOF and
+`EPIPE` are decided by the number of live ends rather than by who wrote last.
+The `linux-abi: files ok` marker proves open, read, write, stat, directory
+iteration, and a pipe from ring 3.
+
+M11c adds the process lifecycle: `fork`, `vfork`, and `clone` build a child
+domain that inherits the personality, the descriptor table, and the installed
+root; `execve` replaces the image in place while keeping descriptors except
+those marked close-on-exec; `wait4` reports an exit status or a signal death;
+`kill` reaches a pid; and `getpid` is stable across all of it. The probe proves
+a pid crossing a pipe into an `exec`'d image and back, so the same bytes run
+once as the parent and once as the replacement.
+
+M11d adds per-thread TLS and Linux signal delivery. `arch_prctl`
+(`ARCH_SET_FS`/`ARCH_GET_FS`) records an FS base that the scheduler installs
+into `IA32_FS_BASE` on every switch, that `fork` carries into the child entry,
+and that `execve` clears for the new image. `rt_sigaction` takes the 32-byte
+Linux struct with `SA_RESTORER`; delivery runs at the return-to-user boundary,
+the handler observes the signal in `rdi`, and `rt_sigreturn` resumes the
+interrupted context with registers and mask intact. `SIG_IGN` drops a pending
+signal without entering anything.
+
+M11e closes the gap a static musl libc shows in a strace. Identity calls
+report the one user this system has; `getppid` reads a weak parent and reports
+`0` when it is gone rather than reparenting to an init this kernel does not
+have; `rt_sigprocmask` takes an 8-byte set with the size in `r10`, strips
+`SIGKILL` and `SIGSTOP`, and writes the old mask back before applying the new
+one; `set_tid_address` returns the tid and stores nothing, `set_robust_list`
+succeeds, and `rseq` reports `-ENOSYS`, which musl reads as "no restartable
+sequences"; `prlimit64` enforces `RLIMIT_NOFILE` through the same 64-slot
+ceiling and reports every other limit as unbounded rather than faking
+enforcement; `getrandom` returns timer-and-address bytes because there is no
+entropy pool yet. `/dev/null` and `/dev/tty` are matched as exact absolute
+paths before ordinary resolution, after the root capability is asked, so a
+domain with no filesystem authority finds no devices either. `access` predicts
+the open against that same capability, `pread64` reads at an offset in `r10`
+without moving the descriptor's position, and `mprotect` rewrites the
+permission bits of every page in a range under one paging-lock acquisition —
+refusing a run with a hole rather than changing it halfway, keeping frame,
+accessed, dirty, and cache bits, enforcing `W^X` exactly as `mmap` does, and
+issuing the TLB shootdown outside the lock. It cannot revoke read: `PROT_NONE`
+degrades to read-only plus no-execute, the same thing `mmap(PROT_NONE)` already
+yields. Probe stages 39–42 print
+`linux-abi: misc ok (ids, prlimit, getrandom, dev/null, pread64, mprotect,
+sigprocmask)`.
+
+Running an unmodified static busybox is the milestone's stated bar and is not
+yet met: the pinned build is 165,664 bytes against a kernel-enforced
+`MAX_IMAGE_BYTES` of 96 KiB, so the bar needs either a pruned build or a
+documented raise of the cap.
 
 After M12: SMP scaling, interrupt remapping, live service upgrade, snapshots, Linux ABI
 coverage, and performance hardening.
