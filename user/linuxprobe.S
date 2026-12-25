@@ -37,7 +37,7 @@
  *      blocked across a `kill` stays pending and is delivered at the boundary
  *      that unblocks it.
  *   6. A real static musl binary runs: the pinned busybox is exec'd through
- *      `/bin/sh` as `sh -c`, which PATH-searches and execs `ls` and `cat`
+ *      `/bin/xh` as `xh -c`, which PATH-searches and execs `ls` and `cat`
  *      through the redirector ELFs, pipes one listing into `cat`, and writes
  *      one script straight to the console. The probe reads the piped output
  *      back and compares it byte for byte, so the marker means the applets
@@ -2274,18 +2274,18 @@ scan17_done:
     jne stage42c
 
 .Lstage43:
-    /* 43. The pinned busybox runs as a real process. `sh -c` reaches the
+    /* 43. The pinned busybox runs as a real process. `xh -c` reaches the
            shell through the redirector, the shell execs `cat` the same
            way, and the output returns through a pipe the probe reads
            after `wait4`. The content is compared byte for byte, so a
            shell that ran but printed nothing still fails. */
-    lea rax, [rip + path_sh]
+    lea rax, [rip + path_xh]
     mov qword ptr [rsp + 0], rax
     lea rax, [rip + arg_dash_c]
     mov qword ptr [rsp + 8], rax
     lea rax, [rip + script_cat]
     mov qword ptr [rsp + 16], rax
-    mov qword ptr [rsp + 24], 0         /* argv = {sh, -c, script, NULL} */
+    mov qword ptr [rsp + 24], 0         /* argv = {xh, -c, script, NULL} */
     mov qword ptr [rsp + 32], 0         /* envp = {NULL}: ash supplies PATH */
     lea rdi, [rsp + 40]
     mov eax, 22                         /* pipe */
@@ -2315,7 +2315,7 @@ scan17_done:
     syscall
     cmp rax, r12
     jne stage43
-    cmp dword ptr [rsp + 48], 0         /* `sh -c ...` exited successfully */
+    cmp dword ptr [rsp + 48], 0         /* `xh -c ...` exited successfully */
     jne stage43
     xor r15, r15
 .Lread43:
@@ -2363,7 +2363,7 @@ scan17_done:
     mov edi, r14d                       /* the original end would hold EOF open */
     mov eax, 3                          /* close */
     syscall
-    lea rdi, [rip + path_sh]
+    lea rdi, [rip + path_xh]
     lea rsi, [rsp + 0]
     lea rdx, [rsp + 32]
     mov eax, 59                         /* execve */
@@ -2419,7 +2419,7 @@ scan17_done:
     jmp stage44e
 .Lpre44:
     jz stage44f                        /* no entries at all */
-    cmp rax, 152                       /* . .. busybox sh ls cat, seeded order */
+    cmp rax, 152                       /* . .. busybox xh ls cat, seeded order */
     jne stage44g
     mov rdi, r12
     mov eax, 3                         /* close */
@@ -2428,7 +2428,7 @@ scan17_done:
     mov esi, 0x1000
     mov eax, 11                        /* munmap */
     syscall
-    lea rax, [rip + path_sh]
+    lea rax, [rip + path_xh]
     mov qword ptr [rsp + 0], rax
     lea rax, [rip + arg_dash_c]
     mov qword ptr [rsp + 8], rax
@@ -2509,7 +2509,7 @@ scan17_done:
     mov edi, r14d
     mov eax, 3                          /* close */
     syscall
-    lea rdi, [rip + path_sh]
+    lea rdi, [rip + path_xh]
     lea rsi, [rsp + 0]
     lea rdx, [rsp + 32]
     mov eax, 59                         /* execve */
@@ -2522,7 +2522,7 @@ scan17_done:
            shell fork twice more, wire its own pipe, and wait on both
            sides before the outer `wait4` sees the status. The output
            must be the same bytes as the unpiped listing. */
-    lea rax, [rip + path_sh]
+    lea rax, [rip + path_xh]
     mov qword ptr [rsp + 0], rax
     lea rax, [rip + arg_dash_c]
     mov qword ptr [rsp + 8], rax
@@ -2603,7 +2603,7 @@ scan17_done:
     mov edi, r14d
     mov eax, 3                          /* close */
     syscall
-    lea rdi, [rip + path_sh]
+    lea rdi, [rip + path_xh]
     lea rsi, [rsp + 0]
     lea rdx, [rsp + 32]
     mov eax, 59                         /* execve */
@@ -2618,7 +2618,7 @@ scan17_done:
            for — and it shows directly whether the shell's `ls` printed
            anything at all. The probe still waits on the status, so a
            silent shell fails even though text appeared. */
-    lea rax, [rip + path_sh]
+    lea rax, [rip + path_xh]
     mov qword ptr [rsp + 0], rax
     lea rax, [rip + arg_dash_c]
     mov qword ptr [rsp + 8], rax
@@ -2645,7 +2645,7 @@ scan17_done:
     jne stage46
     jmp .Lstage47                       /* the vector roundtrip, then markers */
 .Lchild46:
-    lea rdi, [rip + path_sh]
+    lea rdi, [rip + path_xh]
     lea rsi, [rsp + 0]
     lea rdx, [rsp + 32]
     mov eax, 59                         /* execve */
@@ -2953,7 +2953,7 @@ misc_done:
     .ascii "linux-abi: misc ok (ids, prlimit, getrandom, dev/null, pread64, mprotect, sigprocmask)\n"
 misc_done_end:
 busybox_done:
-    .ascii "linux-abi: busybox ok (sh -c, ls, cat, pipes, console)\n"
+    .ascii "linux-abi: busybox ok (xh -c, ls, cat, pipes, console)\n"
 busybox_done_end:
 exec_hello:
     .ascii "linux-abi: exec-child\n"
@@ -3017,8 +3017,8 @@ path_dev_tty:
     .asciz "/dev/tty"
 path_pread:
     .asciz "/tmp/pread.txt"
-path_sh:
-    .asciz "/bin/sh"
+path_xh:
+    .asciz "/bin/xh"
 path_bin:
     .asciz "/bin"
 arg_dash_c:
@@ -3032,10 +3032,10 @@ script_pipe:
 exp_cat:
     .ascii "xero tmpfs\n"
 /* busybox ls prepends each entry while scanning, so the listing is the
-   reverse of the directory's readdir order; /bin is seeded busybox, sh,
+   reverse of the directory's readdir order; /bin is seeded busybox, xh,
    ls, cat and a non-tty stdout gets one name per line. */
 exp_ls:
-    .ascii "cat\nls\nsh\nbusybox\n"
+    .ascii "cat\nls\nxh\nbusybox\n"
 vec_ab:
     .ascii "ab"
 vec_cde:

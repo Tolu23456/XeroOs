@@ -54,11 +54,13 @@ fn main() {
     // the same loader a real Linux executable does.
     link_user_elf(&cc, &manifest, &out, "linuxprobe", &[]);
 
-    // The redirector the Linux probe seeds as `/bin/sh`, `/bin/ls`, and
-    // `/bin/cat`, plus the pinned busybox it re-execs (TASK-001). Symlinks
-    // are outside M11, so the three names are this tiny ELF and one shared
-    // copy of busybox.
+    // The redirectors the Linux probe seeds as `/bin/xh`, `/bin/ls`, and
+    // `/bin/cat`, plus the pinned busybox they re-exec (TASK-001). Symlinks
+    // are outside M11, so the names are tiny redirector ELFs in front of one
+    // shared copy of busybox. `xhstub` presents the `sh` applet name to
+    // busybox; `bbstub` passes argv through for `ls` and `cat`.
     link_user_elf(&cc, &manifest, &out, "bbstub", &[]);
+    link_user_elf(&cc, &manifest, &out, "xhstub", &[]);
     copy_pinned_busybox(&manifest, &out);
 
     // The Rust user images are built by the Makefile's separate user workspace,
@@ -233,6 +235,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/rustprobe.S");
     println!("cargo:rerun-if-changed=../user/linuxprobe.S");
     println!("cargo:rerun-if-changed=../user/bbstub.S");
+    println!("cargo:rerun-if-changed=../user/xhstub.S");
     println!("cargo:rerun-if-changed=../user/shellprobe.S");
     println!("cargo:rerun-if-changed=../user/xsh/src/main.rs");
     println!("cargo:rerun-if-changed=../user/xsh_child/src/main.rs");

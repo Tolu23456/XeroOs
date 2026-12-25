@@ -333,8 +333,10 @@ static LINUX_PROBE_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linuxp
 /// The pinned busybox (TASK-001) the Linux probe seeds as `/bin/busybox`.
 static BUSYBOX_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/busybox"));
 
-/// The redirector the probe seeds as `/bin/sh`, `/bin/ls`, and `/bin/cat`.
+/// The redirectors the probe seeds as `/bin/xh`, `/bin/ls`, and `/bin/cat`.
+/// `xhstub` presents `argv[0] = "sh"` to busybox; `bbstub` serves `ls`/`cat`.
 static BBSTUB_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bbstub.elf"));
+static XHSTUB_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/xhstub.elf"));
 
 /// Ring-3 POSIX-layer probe. It embeds the ELF from `user/posixprobe`.
 static POSIX_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/posixprobe.bin"));
@@ -4873,18 +4875,19 @@ pub extern "C" fn linuxprobe(_arg: usize) -> ! {
     if let Some(tmp) = root_node.child(b"tmp") {
         tmp.add_file(b"exec.elf", LINUX_PROBE_ELF, false);
     }
-    // The busybox stages exec `/bin/sh`, `/bin/ls`, and `/bin/cat`. Symlinks
-    // are outside M11, so the three names are the redirector ELF, which
-    // re-execs the one embedded busybox copy under the name it was found by;
-    // `/bin/busybox` is that copy. The copy is fixed kernel content too large
-    // for a job share, so it reserves against the seed ceiling — the probe's
-    // own creates inherit these directories' job quota and cannot reach it.
+    // The busybox stages exec `/bin/xh`, `/bin/ls`, and `/bin/cat`. Symlinks
+    // are outside M11, so the three names are redirector ELFs. `/bin/xh`
+    // rewrites argv[0] to busybox's `sh` applet name; `/bin/ls` and
+    // `/bin/cat` pass it through. All three re-exec the one embedded busybox
+    // copy, `/bin/busybox`. The copy is fixed kernel content too large for a
+    // job share, so it reserves against the seed ceiling — the probe's own
+    // creates inherit these directories' job quota and cannot reach it.
     let bin = root_node.add_dir(b"bin");
     let seed_quota = Arc::new(crate::job::FsQuota::with_ceiling(
         crate::job::MAX_SEED_FS_BYTES,
     ));
     bin.add_file_seeded(b"busybox", BUSYBOX_ELF, seed_quota.clone());
-    bin.add_file_seeded(b"sh", BBSTUB_ELF, seed_quota.clone());
+    bin.add_file_seeded(b"xh", XHSTUB_ELF, seed_quota.clone());
     bin.add_file_seeded(b"ls", BBSTUB_ELF, seed_quota.clone());
     bin.add_file_seeded(b"cat", BBSTUB_ELF, seed_quota);
     let root_dir = crate::fs::Dir::new(root_node).expect("linuxprobe: root directory");

@@ -1,14 +1,16 @@
 /*
  * Redirector for the pinned busybox (M11).
  *
- * Symlinks are outside this milestone, so `/bin/sh`, `/bin/ls`, and
- * `/bin/cat` are this program instead: a handful of instructions that exec
- * the one embedded copy of busybox with `argv` untouched. busybox selects
- * its applet from `basename(argv[0])`, so the name the caller looked up
- * (`/bin/ls`) picks the same applet a symlink to the busybox binary would
- * have picked. `envp` passes through unchanged, and the descriptor table
- * survives `execve`, so a pipe wired before the first hop is still wired
- * when the applet runs.
+ * Symlinks are outside this milestone, so `/bin/xh`, `/bin/ls`, and
+ * `/bin/cat` are redirector ELFs instead. This one serves `/bin/ls` and
+ * `/bin/cat`: a handful of instructions that exec the one embedded copy of
+ * busybox with `argv` untouched. busybox selects its applet from
+ * `basename(argv[0])`, so the name the caller looked up (`/bin/ls`) picks the
+ * same applet a symlink to the busybox binary would have picked. (`/bin/xh`
+ * uses `xhstub.S` instead, because busybox's applet table knows `sh`, not
+ * `xh`.) `envp` passes through unchanged, and the descriptor table survives
+ * `execve`, so a pipe wired before the first hop is still wired when the
+ * applet runs.
  *
  * If the exec fails, the program exits 127 — the status a shell reads as
  * "command not found", which is what a missing busybox would have

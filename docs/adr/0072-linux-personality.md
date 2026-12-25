@@ -223,17 +223,22 @@ the runtime, not optional polish: musl stdio flushes buffered output with
 ### 13. The pinned busybox is seeded behind three redirector ELFs
 
 The Linux probe's root carries one fixed copy of the pinned static busybox at
-`/bin/busybox` and three small redirector images at `/bin/sh`, `/bin/ls`, and
-`/bin/cat`. Each stub re-execs `/bin/busybox` with `argv` and `envp` untouched;
-busybox dispatches on `basename(argv[0])`, so the applet sees the name the
-shell PATH-searched even though tmpfs has no symlinks (and the stub exits 127
-if the re-exec fails). Seeded files and directories are charged to a separate
-boot-seed quota (`MAX_SEED_FS_BYTES` = 256 KiB) with its own ceiling, while
-ring-3 creations stay on the job's 64 KiB share, and `MAX_TMPFS_BYTES` rises to
-512 KiB to hold the seeds plus user headroom. The image cap `MAX_IMAGE_BYTES`
-rises to 192 KiB because the whole pinned busybox (165,664 bytes) is copied
-into the loader buffer at `execve`; the mapped-page ceiling
-(`MAX_IMAGE_PAGES` = 64 pages) is unchanged and busybox maps 43 pages.
+`/bin/busybox` and three small redirector images at `/bin/xh`, `/bin/ls`, and
+`/bin/cat`. Symlinks are outside this milestone, so the names are ELF
+redirectors in front of the shared copy. The `/bin/xh` redirector
+(`user/xhstub.S`) replaces `argv[0]` with `"sh"` before exec'ing
+`/bin/busybox`, so xero's name for the shell still reaches busybox's `sh`
+applet even though the pinned applet table knows only `sh`/`ash`. The `ls` and
+`cat` redirectors (`user/bbstub.S`) re-exec it with `argv` and `envp` untouched,
+because busybox dispatches on `basename(argv[0])` and those names match the
+applets directly. All three exit 127 if the re-exec fails. Seeded files and
+directories are charged to a separate boot-seed quota (`MAX_SEED_FS_BYTES` =
+256 KiB) with its own ceiling, while ring-3 creations stay on the job's 64 KiB
+share, and `MAX_TMPFS_BYTES` rises to 512 KiB to hold the seeds plus user
+headroom. The image cap `MAX_IMAGE_BYTES` rises to 192 KiB because the whole
+pinned busybox (165,664 bytes) is copied into the loader buffer at `execve`;
+the mapped-page ceiling (`MAX_IMAGE_PAGES` = 64 pages) is unchanged and
+busybox maps 43 pages.
 
 ## Verification
 
@@ -268,21 +273,21 @@ Stages 39–42 (fail codes 48–63) cover this ADR's additions:
 
 Stages 43–47 (fail codes 64–79) run the pinned static busybox:
 
-- **43** — `sh -c 'cat /base/docs/readme'` through the redirectors, compared
+- **43** — `xh -c 'cat /base/docs/readme'` through the redirectors, compared
   byte for byte over a pipe.
 - **44** — first a raw musl-shaped `open`/`getdents64(…, 2048)` on `/bin`
-  checking the six-record size, then `sh -c 'ls /bin'` over a pipe compared
+  checking the six-record size, then `xh -c 'ls /bin'` over a pipe compared
   byte for byte; this also exercises musl stdio's `writev` flush.
-- **45** — `sh -c 'ls /bin | cat'`, a shell-built pipeline, with the same
+- **45** — `xh -c 'ls /bin | cat'`, a shell-built pipeline, with the same
   expected bytes.
-- **46** — `sh -c 'ls /bin'` with stdout left on the console, so the listing
+- **46** — `xh -c 'ls /bin'` with stdout left on the console, so the listing
   appears in the boot log.
 - **47** — direct `writev`/`readv` roundtrip over a pipe: two segments written
   and scattered back into two buffers.
 
 The monitor prints `linux-abi: misc ok (ids, prlimit, getrandom, dev/null,
 pread64, mprotect, sigprocmask)` when stages 39–42 pass and `linux-abi:
-busybox ok (sh -c, ls, cat, pipes, console)` when stages 43–47 pass, and
+busybox ok (xh -c, ls, cat, pipes, console)` when stages 43–47 pass, and
 `make test` requires both markers on every boot. The kernel self-test asserts
 the errno table, the unknown-code fallback, and the personality encoding.
 

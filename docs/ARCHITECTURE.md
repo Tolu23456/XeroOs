@@ -825,9 +825,10 @@ the console control/multiport queues.
   drains close-on-exec slots; `wait4` reports status or signal death; `kill`
   reaches a pid; `getpid` is stable.
 - **Busybox proof:** the probe root seeds `/bin/busybox` (the pinned
-  165,664-byte static musl build) plus redirector ELFs at `/bin/sh`, `/bin/ls`,
-  and `/bin/cat` that re-exec `/bin/busybox` with `argv` untouched so busybox
-  dispatches on the name the shell PATH-searched. Seeds are charged to a
+  165,664-byte static musl build) plus redirector ELFs at `/bin/xh`, `/bin/ls`,
+  and `/bin/cat`. `/bin/xh` rewrites `argv[0]` to `sh` so busybox's shell applet
+  runs under xero's name; `/bin/ls` and `/bin/cat` re-exec with `argv` untouched
+  so busybox dispatches on the PATH-searched name. Seeds are charged to a
   separate `MAX_SEED_FS_BYTES` (256 KiB) ceiling with `MAX_TMPFS_BYTES` at
   512 KiB; ring-3 creations stay on the job's 64 KiB share. `writev`/`readv`
   gather and scatter iovec segments (musl stdio flushes through `writev(2)`).
@@ -853,7 +854,7 @@ the console control/multiport queues.
 - **Proof:** `user/linuxprobe.S`, spawned by a native supervisor with
   `PERSONALITY_LINUX`, runs 47 stages (fail codes 1–79) covering the stack,
   number space, descriptors, files, pipes, processes, signals, TLS, the
-  startup calls, the pinned static busybox (`sh -c`, `ls`, `cat`, pipelines,
+  startup calls, the pinned static busybox (`xh -c`, `ls`, `cat`, pipelines,
   console output), and `writev`/`readv`; it prints `linux-abi: misc ok (...)`
   and `linux-abi: busybox ok (...)`, and `make test` requires every marker on
   every boot.
